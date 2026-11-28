@@ -8,7 +8,7 @@ import { ensureBubble, readBubble, setBubblePlugin, type Bubble } from "../core/
 import { withStorageLock } from "../core/lock";
 import { trustState } from "../core/trust";
 import { conversationFor, listConversations, readConversation } from "../core/conversations";
-import { availablePlugins, builtinPlugins, loadForCheck, pluginHash, type LoadedPlugin } from "../core/plugins";
+import { availablePlugins, builtinPlugins, loadForCheck, pluginHash, repoPluginsDir, type LoadedPlugin } from "../core/plugins";
 import { pluginTemplate } from "./template";
 
 type Out = (text: string) => void;
@@ -185,7 +185,7 @@ async function localPlugin(name: string, from: string | null, scope: Scope): Pro
   }
   const folder = from === null ? join(paths.plugins, name) : resolve(from);
   if (!existsSync(join(folder, "index.ts"))) {
-    const repo = join(scope.directory, ".orca", "plugins", name, "index.ts");
+    const repo = join(repoPluginsDir(scope.directory), name, "index.ts");
     if (from === null && existsSync(repo) && await trustState(scope.directory) === "trusted") {
       return scope.bubble === null ? fail("use --bubble to enable a repository plugin for its conversation") : ok(null);
     }
@@ -371,7 +371,7 @@ export async function runPlugin(args: string[], out: Out, ask: Ask, interactive:
     const present =
       builtinPlugins().some((p) => p.name === name) ||
       existsSync(join(paths.plugins, name, "index.ts")) ||
-      ((await trustState(directory)) === "trusted" && existsSync(join(directory, ".orca", "plugins", name, "index.ts")));
+      ((await trustState(directory)) === "trusted" && existsSync(join(repoPluginsDir(directory), name, "index.ts")));
     if (!present) {
       out(`no plugin ${name}\n`);
       return 1;

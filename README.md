@@ -11,7 +11,8 @@ absolute `~/.orca2/…` paths stored in its records (conversation `meta.json`, `
 `git worktree repair` in each worktree under `~/.orca/worktrees/`. It never runs on its own at startup. Then build
 the `orca` binary from the moved clone (`cd ~/.orca/.runtime/app && git pull --ff-only origin main && bun install
 --frozen-lockfile && bun run install:local`; an old `orca2 pull` cannot, it builds from `v2/`) and remove
-`~/.local/bin/orca2` by hand. A folder's own plugins now live in `.orca/plugins/` (was `.orca2/plugins/`).
+`~/.local/bin/orca2` by hand. A folder's own plugins now live in `.orca/plugins/`; an old `.orca2/plugins/` is still read
+(deprecated) while the folder has no `.orca/plugins/`.
 
 Install (a dedicated clone in `~/.orca/.runtime/app`, the compiled binary in `~/.local/bin/orca`), then update and
 tidy up:
@@ -198,7 +199,8 @@ runner, stop/remove hooks). Types: `src/core/plugins/types.ts`; the full guide i
 not shipped).
 
 - **Where**: orca ships no plugins. User plugins live in `~/.orca/plugins/`, outside this repository; a folder's
-  own in `.orca/plugins/` (unless the folder is untrusted).
+  own in `.orca/plugins/` (unless the folder is untrusted; a deprecated `.orca2/plugins/` is used when `.orca/plugins/`
+  does not exist).
 - **Imports**: a plugin imports `orca/plugin` (the types and helpers such as `definePlugin`, `writeAtomic`, `exec`,
   `z`) and, in its tests, `orca/plugin/testing`. The old `orca2/plugin` and `orca2/plugin/testing` still resolve
   to the same modules (deprecated aliases, so plugins written for orca2 keep loading); new plugins use `orca/plugin`. orca provides both when it loads a plugin, the installed binary

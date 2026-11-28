@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { readdir, realpath, stat } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { asRecord, errorMessage, fail, loadConfig, ok, paths, type Result } from "../../config";
@@ -10,6 +11,11 @@ import type { GuardInput } from "../tools/bash/guard";
 import { RoleRecord } from "../roles";
 import { registerPluginModules } from "./modules";
 import type { AfterTool, BeforeRequest, BeforeTool, Listener, OnInput, Plugin, PluginBackground, PluginEvent, PluginUi, Retention, Service } from "./types";
+
+export function repoPluginsDir(directory: string): string {
+  const current = join(directory, ".orca", "plugins"), deprecated = join(directory, ".orca2", "plugins");
+  return !existsSync(current) && existsSync(deprecated) ? deprecated : current;
+}
 
 export type PluginSource = "builtin" | "user" | "repo";
 
@@ -173,7 +179,7 @@ export async function availablePlugins(directory: string | null, trusted: boolea
     } catch (error) { problems.push({ name: builtin.name, dir: builtin.dir, problem: errorMessage(error) }); }
   }
   const roots: { root: string; source: PluginSource }[] = [{ root: paths.plugins, source: "user" }];
-  if (trusted && directory !== null) roots.push({ root: join(directory, ".orca", "plugins"), source: "repo" });
+  if (trusted && directory !== null) roots.push({ root: repoPluginsDir(directory), source: "repo" });
   const visited = new Set<string>();
   for (const { root, source } of roots) {
     const location = await realpath(root).catch(() => root);
