@@ -95,7 +95,7 @@ export function cleanReport(rows: CleanRow[], mode: ReportMode, colour: boolean)
     const shown = held.slice(0, 3).map(row => `${basename(row.path)} ${dim(`(${row.disposition.replace(/^(kept|partial):\s*/, "").split(";")[0] ?? ""})`)}`);
     lines.push(`  ${yellow("kept")} ${shown.join(dim(" · "))}${held.length > 3 ? dim(` · +${held.length - 3} more`) : ""}`);
   }
-  if (mode === "preview" && groups.size > 0) lines.push("", `${dim("  run ")}${bold("orca2 clean")}${dim(" to remove these")}`);
+  if (mode === "preview" && groups.size > 0) lines.push("", `${dim("  run ")}${bold("orca clean")}${dim(" to remove these")}`);
   return lines.join("\n");
 }
 
@@ -109,7 +109,7 @@ export async function cleanCommand(apply: boolean, io: CleanIO, clean: Clean = c
 }
 
 export async function runClean(args: string[], out: (text: string) => void): Promise<number> {
-  if (args.length > 3 || args.some(arg => !["--preview", "--apply", "--dry-run", "--json", "--yes", "-y"].includes(arg))) { out("usage: orca2 clean [--preview] [--yes] [--json]\n"); return 2; }
+  if (args.length > 3 || args.some(arg => !["--preview", "--apply", "--dry-run", "--json", "--yes", "-y"].includes(arg))) { out("usage: orca clean [--preview] [--yes] [--json]\n"); return 2; }
   const apply = !args.includes("--preview") && !args.includes("--dry-run");
   const yes = args.includes("--yes") || args.includes("-y");
   const colour = process.env.NO_COLOR === undefined;

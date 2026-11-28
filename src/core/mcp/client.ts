@@ -42,7 +42,7 @@ function open(server: Server, cwd: string): Live {
       reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 1000, maxReconnectionDelay: 1000, reconnectionDelayGrowFactor: 1 },
     });
   }
-  const client = new Client({ name: "orca2", version: "1.0.0" }, { capabilities: {} });
+  const client = new Client({ name: "orca", version: "1.0.0" }, { capabilities: {} });
   const ready = client.connect(transport, { timeout: CONNECT_MS }).catch((error: unknown) => {
     const output = said();
     throw new Error(`could not connect to MCP server ${server.name}: ${errorMessage(error)}${output !== "" ? `\nits output:\n${output}` : ""}`);

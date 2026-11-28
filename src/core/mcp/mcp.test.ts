@@ -14,10 +14,10 @@ import type { ToolContext } from "../tools/registry";
 import { runMcp } from "../../cli/mcp";
 
 let home: string, previous: string | undefined;
-beforeEach(async () => { previous = process.env.ORCA2_HOME; home = await mkdtemp(join(tmpdir(), "orca-mcp-")); process.env.ORCA2_HOME = home; });
+beforeEach(async () => { previous = process.env.ORCA_HOME; home = await mkdtemp(join(tmpdir(), "orca-mcp-")); process.env.ORCA_HOME = home; });
 afterEach(async () => {
   await disconnectServers();
-  if (previous === undefined) delete process.env.ORCA2_HOME; else process.env.ORCA2_HOME = previous;
+  if (previous === undefined) delete process.env.ORCA_HOME; else process.env.ORCA_HOME = previous;
   delete process.env.ORCA_TEST_MCP_TOKEN;
   await rm(home, { recursive: true, force: true });
 });
@@ -190,7 +190,7 @@ test("sign-in uses PKCE and checks state; tokens stay out of mcp.json, survive a
   try {
     write({ oauth: { url: `http://127.0.0.1:${server.port}/mcp` } });
     const s = usable("oauth");
-    expect(await failure(withServer("oauth", home, undefined, async () => true))).toContain("orca2 mcp login oauth");
+    expect(await failure(withServer("oauth", home, undefined, async () => true))).toContain("orca mcp login oauth");
     let callback: Promise<void> = Promise.resolve();
     const signedInResult = await loginServer(s, url => { callback = (async () => {
       const u = new URL(url); challenge = u.searchParams.get("code_challenge") ?? "";

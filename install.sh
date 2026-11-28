@@ -1,5 +1,5 @@
 #!/bin/sh
-orca2_install() (
+orca_install() (
   set -eu
   umask 022
 
@@ -10,14 +10,14 @@ orca2_install() (
     --help)
       echo 'usage: sh install.sh [--no-modify-path]'
       echo 'requires macOS or Linux, git, and Bun >= 1.4.2'
-      echo 'installs ~/.orca2/.runtime/app and ~/.local/bin/orca2; keeps saved state in ~/.orca2'
+      echo 'installs ~/.orca/.runtime/app and ~/.local/bin/orca; keeps saved state in ~/.orca'
       return ;;
-    *) echo "orca2 install: unknown option: $1" >&2; exit 1 ;;
+    *) echo "orca install: unknown option: $1" >&2; exit 1 ;;
   esac
-  [ "$#" -eq 0 ] || { echo 'orca2 install: too many arguments' >&2; exit 1; }
+  [ "$#" -eq 0 ] || { echo 'orca install: too many arguments' >&2; exit 1; }
   for dependency in git bun; do
     command -v "$dependency" >/dev/null 2>&1 || {
-      echo "orca2 install: missing $dependency; install it first (Bun: https://bun.sh)" >&2
+      echo "orca install: missing $dependency; install it first (Bun: https://bun.sh)" >&2
       exit 1
     }
   done
@@ -25,32 +25,32 @@ orca2_install() (
   bun - <<'JS'
 import { lstatSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-function fail(message) { console.error(`orca2 install: ${message}`); process.exit(1); }
+function fail(message) { console.error(`orca install: ${message}`); process.exit(1); }
 if (!['darwin', 'linux'].includes(process.platform)) fail('requires macOS or Linux');
 const [major, minor, patch] = Bun.version.split('.').map(Number);
 if (!(major > 1 || major === 1 && (minor > 4 || minor === 4 && patch >= 2))) fail('Bun 1.4.2 or newer is required; upgrade Bun first');
 if (!process.env.HOME) fail('HOME must be set');
 const home = realpathSync(process.env.HOME);
-for (const path of [home, join(home, '.orca2'), join(home, '.orca2', '.runtime'), join(home, '.local'), join(home, '.local', 'bin')]) {
+for (const path of [home, join(home, '.orca'), join(home, '.orca', '.runtime'), join(home, '.local'), join(home, '.local', 'bin')]) {
   let s;
   try { s = lstatSync(path); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
   if (!s.isDirectory() || s.isSymbolicLink() || s.uid !== process.getuid() || s.mode & 0o022)
     fail(`unsafe directory: ${path}; must be owned by you, not a symlink, and not group/world writable`);
 }
-const app = join(home, '.orca2', '.runtime', 'app');
-try { lstatSync(app); fail(`existing app at ${app}; use orca2 pull for updates`); }
+const app = join(home, '.orca', '.runtime', 'app');
+try { lstatSync(app); fail(`existing app at ${app}; use orca pull for updates`); }
 catch (error) { if (error.code !== 'ENOENT') throw error; }
-for (const name of ['orca2', '.orca2-install.json']) {
+for (const name of ['orca', '.orca-install.json']) {
   const path = join(home, '.local', 'bin', name);
-  try { lstatSync(path); if (name === 'orca2') fail(`existing ${path} (a launcher you made yourself?); remove it, then run this again`); }
+  try { lstatSync(path); if (name === 'orca') fail(`existing ${path} (a launcher you made yourself?); remove it, then run this again`); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
 }
 JS
 
-  mkdir -p -m 700 "$HOME/.orca2/.runtime"
-  echo 'orca2 install: downloading the app…'
-  GIT_TERMINAL_PROMPT=0 git clone --branch main --single-branch https://github.com/wabarurse/orca.git "$HOME/.orca2/.runtime/app"
-  cd "$HOME/.orca2/.runtime/app"
+  mkdir -p -m 700 "$HOME/.orca/.runtime"
+  echo 'orca install: downloading the app…'
+  GIT_TERMINAL_PROMPT=0 git clone --branch main --single-branch https://github.com/wabarurse/orca.git "$HOME/.orca/.runtime/app"
+  cd "$HOME/.orca/.runtime/app"
   bun install --frozen-lockfile
   bun run install:local
 
@@ -75,18 +75,18 @@ try {
     before = readFileSync(profile, 'utf8'); exists = true;
   } catch (error) { if (error.code !== 'ENOENT') throw error; }
   if (!before.split('\n').some(value => value.trim() === line)) {
-    writeFileSync(profile, `\n# orca2\n${line}\n`, { flag: exists ? 'a' : 'wx', mode: 0o644 });
-    console.log(`orca2 install: added PATH to ${profile}`);
+    writeFileSync(profile, `\n# orca\n${line}\n`, { flag: exists ? 'a' : 'wx', mode: 0o644 });
+    console.log(`orca install: added PATH to ${profile}`);
   }
 } catch (error) {
-  console.log(`orca2 install: ${error.message}; PATH was not changed. Add ~/.local/bin to PATH manually.`);
+  console.log(`orca install: ${error.message}; PATH was not changed. Add ~/.local/bin to PATH manually.`);
 }
 JS
   fi
-  echo 'orca2 installed. For this terminal, run:'
+  echo 'orca installed. For this terminal, run:'
   echo '  export PATH="$HOME/.local/bin:$PATH"'
-  echo 'Then open your project directory and run: orca2'
-  echo 'Existing settings, logins, bubbles and conversations are unchanged. Future updates: orca2 pull'
+  echo 'Then open your project directory and run: orca'
+  echo 'Existing settings, logins, bubbles and conversations are unchanged. Future updates: orca pull'
 )
 
-orca2_install "$@"
+orca_install "$@"

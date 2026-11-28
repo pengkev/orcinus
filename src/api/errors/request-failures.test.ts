@@ -446,8 +446,8 @@ describe("429 cooldown", () => {
   const messageOf = (value: unknown): string => value instanceof Error ? value.message : "";
   const root = mkdtempSync(join(tmpdir(), "orca-rate-limit-"));
   let previousHome: string | undefined;
-  beforeAll(() => { previousHome = process.env.ORCA2_HOME; process.env.ORCA2_HOME = root; });
-  afterAll(() => { if (previousHome === undefined) delete process.env.ORCA2_HOME; else process.env.ORCA2_HOME = previousHome; rmSync(root, { recursive: true, force: true }); });
+  beforeAll(() => { previousHome = process.env.ORCA_HOME; process.env.ORCA_HOME = root; });
+  afterAll(() => { if (previousHome === undefined) delete process.env.ORCA_HOME; else process.env.ORCA_HOME = previousHome; rmSync(root, { recursive: true, force: true }); });
   test("a 429 delays another instance of the same account, without blocking another account", async () => {
     await coordinatedTransport("a", async () => new Response(null, { status: 429, headers: { "retry-after": "0.06" } }))("https://example.test");
     let called = false;
@@ -494,7 +494,7 @@ describe("429 cooldown", () => {
   });
   test("a cooldown published by another agent process is shared without sharing profiles", async () => {
     const script = `import { coordinatedTransport } from ${JSON.stringify(import.meta.dir + "/rate-limit.ts")}; await coordinatedTransport('cross-process', async () => new Response(null, {status:429,headers:{'retry-after':'0.5'}}))('https://example.test');`;
-    const child = Bun.spawn([process.execPath, "-e", script], { env: { ...process.env, ORCA2_HOME: root }, stdout: "ignore", stderr: "pipe" });
+    const child = Bun.spawn([process.execPath, "-e", script], { env: { ...process.env, ORCA_HOME: root }, stdout: "ignore", stderr: "pipe" });
     expect(await child.exited).toBe(0);
     let called = false;
     const waiting = coordinatedTransport("cross-process", async () => { called = true; return new Response("ok"); })("https://example.test");

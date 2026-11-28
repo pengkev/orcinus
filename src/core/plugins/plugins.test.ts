@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { item, pluginContext, present, toolContext } from "orca2/plugin/testing";
+import { item, pluginContext, present, toolContext } from "orca/plugin/testing";
 import { z } from "zod";
 import { defineEvent, defineService, linksFor, listen } from ".";
 import { paths, saveConfig } from "../../config";
@@ -93,8 +93,8 @@ describe("loading and enabling plugins", () => {
     test("a folder's own plugins load only when it is trusted", async () => {
       registerBuiltins([]);
       const repo = join(home.path(), "repo");
-      mkdirSync(join(repo, ".orca2", "plugins", "local"), { recursive: true });
-      writeFileSync(join(repo, ".orca2", "plugins", "local", "index.ts"), `export default { name: "local", description: "l", tools: [], prompt: [], skills: [], storage: [], hooks: { beforeTool: [], afterTool: [], beforeRequest: [], onInput: [] }, bundles: [], ui: null, background: null };\n`);
+      mkdirSync(join(repo, ".orca", "plugins", "local"), { recursive: true });
+      writeFileSync(join(repo, ".orca", "plugins", "local", "index.ts"), `export default { name: "local", description: "l", tools: [], prompt: [], skills: [], storage: [], hooks: { beforeTool: [], afterTool: [], beforeRequest: [], onInput: [] }, bundles: [], ui: null, background: null };\n`);
       expect((await availablePlugins(repo, false)).plugins.has("local")).toBe(false);
       expect((await availablePlugins(repo, true)).plugins.get("local")?.source).toBe("repo");
     });
@@ -146,7 +146,7 @@ describe("plugin links", () => {
   test("plugins reach each other only through the core: services check their input, events reach every enabled listener, and nothing reaches a plugin that is off", async () => {
     registerBuiltins([builtin(sender), builtin(hearer), builtin(broken), builtin(base("off"))]);
     await saveConfig({ plugins: ["broken", "hearer", "sender"] });
-    const chat = await createConversation(mkdtempSync(join(tmpdir(), "orca2-links-")), "chat");
+    const chat = await createConversation(mkdtempSync(join(tmpdir(), "orca-links-")), "chat");
     const fromHearer = linksFor(chat.id, "hearer"), fromSender = linksFor(chat.id, "sender");
 
     expect(await fromHearer.call("sender", "echo", { text: "hi" })).toEqual({ ok: true, data: "sender echoes hi for hearer" });
@@ -169,7 +169,7 @@ describe("plugin links", () => {
 });
 
 describe("the example plugin end to end", () => {
-  const home = mkdtempSync(join(tmpdir(), "orca2-example-"));
+  const home = mkdtempSync(join(tmpdir(), "orca-example-"));
 
   test("pin, list and the tab, count and memory section agree", async () => {
     const conversation = await createConversation(home, "t");

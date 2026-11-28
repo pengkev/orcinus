@@ -29,7 +29,7 @@ function expand(text: string, where: string): Result<string> {
     if (value === undefined) { unset.first ??= name; return whole; }
     return value;
   });
-  return unset.first === null ? ok(out) : fail(`${where} uses \${${unset.first}}, which is not set in the environment orca2 was started from`);
+  return unset.first === null ? ok(out) : fail(`${where} uses \${${unset.first}}, which is not set in the environment orca was started from`);
 }
 function expandAll(values: Record<string, string>, where: string): Result<Record<string, string>> {
   const out: Record<string, string> = {};

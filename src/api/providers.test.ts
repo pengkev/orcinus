@@ -584,9 +584,9 @@ describe("usage accounting", () => {
   const logLine = z.object({ kind: z.string() });
   const parseLine = (line: string): unknown => JSON.parse(line);
   let home = "", prior: string | undefined;
-  afterEach(async () => { if (prior === undefined) delete process.env.ORCA2_HOME; else process.env.ORCA2_HOME = prior; if (home !== "") await rm(home, { recursive: true, force: true }); });
+  afterEach(async () => { if (prior === undefined) delete process.env.ORCA_HOME; else process.env.ORCA_HOME = prior; if (home !== "") await rm(home, { recursive: true, force: true }); });
   test("accounting includes foreground, summaries, tools, search and retries without recording payloads", async () => {
-    prior = process.env.ORCA2_HOME; home = await mkdtemp(join(tmpdir(), "orca-usage-")); process.env.ORCA2_HOME = home;
+    prior = process.env.ORCA_HOME; home = await mkdtemp(join(tmpdir(), "orca-usage-")); process.env.ORCA_HOME = home;
     const fake = fakeProvider([[text("private response")]]), original = fake.complete;
     fake.complete = async request => { recordRetry("anthropic", { attempt: 1, reason: "timeout" }); return { ...await original(request), inputTokens: 100, usage: { input: 100, cachedInput: 40, output: 10 } }; };
     const provider = metered({ ...fake, search: async () => ({ sources: [] }) });
@@ -605,7 +605,7 @@ describe("usage accounting", () => {
   });
 
   test("failure diagnostics identify the selected account and HTTP status without exposing payloads", async () => {
-    prior = process.env.ORCA2_HOME; home = await mkdtemp(join(tmpdir(), "orca-usage-error-")); process.env.ORCA2_HOME = home;
+    prior = process.env.ORCA_HOME; home = await mkdtemp(join(tmpdir(), "orca-usage-error-")); process.env.ORCA_HOME = home;
     const provider = metered({ ...fakeProvider([]), account: "anthropic:personal", complete: async () => { throw new ModelRequestError("exhausted", 429); } });
     await expect(provider.complete({ model: "test", messages: [], tools: [], maxTokens: 10, onText() {} })).rejects.toThrow("anthropic:personal: Provider rate limit");
     const events = (await readFile(join(home, "usage.jsonl"), "utf8")).trim().split("\n").map(parseLine);
@@ -613,8 +613,8 @@ describe("usage accounting", () => {
   });
 
   test("account-specific authentication guidance survives metering", async () => {
-    prior = process.env.ORCA2_HOME; home = await mkdtemp(join(tmpdir(), "orca-usage-auth-")); process.env.ORCA2_HOME = home;
+    prior = process.env.ORCA_HOME; home = await mkdtemp(join(tmpdir(), "orca-usage-auth-")); process.env.ORCA_HOME = home;
     const provider = metered({ ...fakeProvider([]), account: "openai:work", complete: async () => { throw new ModelRequestError("permanent", 401, "authentication"); } });
-    await expect(provider.complete({ model: "test", messages: [], tools: [], maxTokens: 10, onText() {} })).rejects.toThrow("Sign in again with: orca2 login openai work");
+    await expect(provider.complete({ model: "test", messages: [], tools: [], maxTokens: 10, onText() {} })).rejects.toThrow("Sign in again with: orca login openai work");
   });
 });

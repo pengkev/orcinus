@@ -1,4 +1,4 @@
-import { defineUi, type PluginUi } from "orca2/plugin";
+import { defineUi, type PluginUi } from "orca/plugin";
 import { readPins, shownPins, writePins } from "./store";
 
 const ui: PluginUi = defineUi({

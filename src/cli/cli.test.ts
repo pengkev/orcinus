@@ -18,7 +18,7 @@ import { PLUGIN_USAGE, runPlugin } from "./plugin";
 import { pull } from "./scripts/pull";
 import { pluginTemplate } from "./template";
 
-describe("orca2 skill and help", () => {
+describe("orca skill and help", () => {
   async function run(argv: string[]): Promise<{ code: number; text: string }> {
     const chunks: string[] = [];
     const write = process.stdout.write.bind(process.stdout);
@@ -26,7 +26,7 @@ describe("orca2 skill and help", () => {
     try { return { code: await main(argv), text: chunks.join("") }; } finally { process.stdout.write = write; }
   }
 
-  test("orca2 skill prints every usage line of orca2 help, plugin help and the mcp usage", async () => {
+  test("orca skill prints every usage line of orca help, plugin help and the mcp usage", async () => {
     const guide = await run(["skill"]);
     const help = await run(["help"]);
     expect(guide.code).toBe(0);
@@ -34,19 +34,19 @@ describe("orca2 skill and help", () => {
     const lines = [...help.text.split("\n"), ...PLUGIN_USAGE.split("\n"), ...MCP_USAGE.split("\n")].map(l => l.trim()).filter(l => l.length > 0 && l !== "usage:");
     expect(lines.length).toBeGreaterThan(20);
     for (const line of lines) expect(guide.text).toContain(line);
-    expect(USAGE).toContain("orca2 skill");
-    expect(guide.text).toContain("orca2 plugin update <name>");
-    expect(guide.text).toContain("orca2 daemon stop --conversation id, then the user reopens orca2.");
+    expect(USAGE).toContain("orca skill");
+    expect(guide.text).toContain("orca plugin update <name>");
+    expect(guide.text).toContain("orca daemon stop --conversation id, then the user reopens orca.");
   });
 
-  test("ensureBuiltinSkills installs the thin orca2 skill that runs orca2 skill", async () => {
+  test("ensureBuiltinSkills installs the thin orca skill that runs orca skill", async () => {
     const dirs = await ensureBuiltinSkills();
-    const dir = dirs.find(d => d.endsWith(join("skills", "orca2")));
+    const dir = dirs.find(d => d.endsWith(join("skills", "orca")));
     expect(dir).toBeDefined();
     const text = await Bun.file(join(dir ?? "", "SKILL.md")).text();
-    expect(text).toStartWith("---\nname: orca2\n");
-    expect(text).toContain("Run `orca2 skill`");
-    expect(text).toContain("orca2 help");
+    expect(text).toStartWith("---\nname: orca\n");
+    expect(text).toContain("Run `orca skill`");
+    expect(text).toContain("orca help");
     expect(dirs.some(d => d.endsWith(join("skills", "orca-plugin")))).toBe(true);
   });
 
@@ -72,8 +72,8 @@ describe("orca2 skill and help", () => {
   });
 });
 
-describe("orca2 plugin", () => {
-  const RESTART = "New agents load this now; a running chat keeps the plugin code, watchers and tabs it loaded until you run orca2 daemon stop --conversation <id> and reopen orca2.\n";
+describe("orca plugin", () => {
+  const RESTART = "New agents load this now; a running chat keeps the plugin code, watchers and tabs it loaded until you run orca daemon stop --conversation <id> and reopen orca.\n";
   const home = tempHome("plugin-cli");
   async function cli(...args: string[]) {
     let output = "";
@@ -139,7 +139,7 @@ describe("orca2 plugin", () => {
     ]);
     try {
       const repo = join(home.path(), "repo");
-      const other = join(repo, ".orca2", "plugins", "mirror");
+      const other = join(repo, ".orca", "plugins", "mirror");
       await mkdir(other, { recursive: true });
       await writeFile(join(other, "index.ts"), "throw Error('shadow plugin should not execute')");
       const result = await availablePlugins(repo, true);
@@ -201,7 +201,7 @@ describe("orca2 plugin", () => {
     const before = await loadConfig();
     expect((await cli("update", name)).output).toBe(`${name} is up to date\n`);
     await writeFile(join(dir, "note.txt"), "edited in place");
-    expect((await availablePlugins(null, false)).problems.find(p => p.name === name)?.problem).toBe(`not approved (changed): run orca2 plugin update ${name}`);
+    expect((await availablePlugins(null, false)).problems.find(p => p.name === name)?.problem).toBe(`not approved (changed): run orca plugin update ${name}`);
     expect(await cli("update", name)).toEqual({ code: 3, output: `Approval needed for ${name}. Use --yes to approve.\n` });
     expect((await cli("update", name, "--yes")).output).toBe(`Updated ${name}.\n${RESTART}`);
     const after = await loadConfig();
@@ -231,12 +231,12 @@ describe("orca2 plugin", () => {
 
     const fresh = await cli("update", "brief-never", "--yes");
     expect(fresh.code).toBe(1);
-    expect(fresh.output).toContain("orca2 plugin enable brief-never");
+    expect(fresh.output).toContain("orca plugin enable brief-never");
     const fixture = await loadForCheck(join(paths.plugins, name), name);
     if (!fixture.ok) throw new Error(fixture.error);
     registerBuiltins([{ name: "core-one", dir: "builtins/core-one", index: async () => ({ default: fixture.data.plugin }), ui: null, background: null }]);
     try {
-      expect(await cli("update", "core-one")).toEqual({ code: 1, output: "core-one is supplied by Orca and updates with orca2\n" });
+      expect(await cli("update", "core-one")).toEqual({ code: 1, output: "core-one is supplied by Orca and updates with orca\n" });
     } finally { registerBuiltins([]); }
     expect((await cli("update", name, "brief-two", "--from", work)).code).toBe(2);
     expect((await cli("update", name, "--global")).code).toBe(2);
@@ -246,30 +246,30 @@ describe("orca2 plugin", () => {
   test("a never-approved plugin still points to enable", async () => {
     registerBuiltins([]);
     await makePlugin("brief-unseen");
-    expect((await availablePlugins(null, false)).problems.find(p => p.name === "brief-unseen")?.problem).toBe("not approved (new): run orca2 plugin enable brief-unseen");
+    expect((await availablePlugins(null, false)).problems.find(p => p.name === "brief-unseen")?.problem).toBe("not approved (new): run orca plugin enable brief-unseen");
   });
 });
 
-describe("orca2 pull", () => {
+describe("orca pull", () => {
   const sink = (): { write: (text: string) => void; isTTY: boolean; text: () => string } => {
     let all = "";
     return { write: text => { all += text; }, isTTY: false, text: () => all };
   };
 
-  test("orca2 pull prints one line: moved, already up to date, or failed with the old binary kept; a successful pull starts the reload", async () => {
+  test("orca pull prints one line: moved, already up to date, or failed with the old binary kept; a successful pull starts the reload", async () => {
     const reloads: string[] = [];
     const reload = (binary: string): { ok: true; data: string } => { reloads.push(binary); return ok("log"); };
     const moved = sink(), err = sink();
-    expect(await pull(moved, err, false, async () => ok({ binary: "/b/orca2", from: "a".repeat(40), to: "b".repeat(40) }), reload)).toBe(0);
-    expect(moved.text()).toBe(`✓ orca2 aaaaaaa → bbbbbbb\n`);
+    expect(await pull(moved, err, false, async () => ok({ binary: "/b/orca", from: "a".repeat(40), to: "b".repeat(40) }), reload)).toBe(0);
+    expect(moved.text()).toBe(`✓ orca aaaaaaa → bbbbbbb\n`);
     const same = sink();
-    expect(await pull(same, err, false, async () => ok({ binary: "/b/orca2", from: "c".repeat(40), to: "c".repeat(40) }), reload)).toBe(0);
-    expect(same.text()).toBe(`✓ orca2 ccccccc is already up to date\n`);
-    expect(reloads).toEqual(["/b/orca2", "/b/orca2"]);
+    expect(await pull(same, err, false, async () => ok({ binary: "/b/orca", from: "c".repeat(40), to: "c".repeat(40) }), reload)).toBe(0);
+    expect(same.text()).toBe(`✓ orca ccccccc is already up to date\n`);
+    expect(reloads).toEqual(["/b/orca", "/b/orca"]);
     const failed = sink(), failedErr = sink();
     expect(await pull(failed, failedErr, false, async () => fail("harness checkout has dirty or untracked files"), reload)).toBe(1);
-    expect(failedErr.text()).toContain("✗ orca2 pull failed: harness checkout has dirty or untracked files");
-    expect(failedErr.text()).toContain("the installed orca2 was not replaced");
+    expect(failedErr.text()).toContain("✗ orca pull failed: harness checkout has dirty or untracked files");
+    expect(failedErr.text()).toContain("the installed orca was not replaced");
     expect(reloads.length).toBe(2);
   });
 });
@@ -277,21 +277,21 @@ describe("orca2 pull", () => {
 describe("install:local", () => {
   const binary = (dir: string, text: string): string => { const file = join(dir, `src-${crypto.randomUUID()}`); writeFileSync(file, text); chmodSync(file, 0o755); return file; };
 
-  test("install:local puts orca2 in ~/.local/bin with a receipt, replaces its own binary, and refuses one it did not install", async () => {
-    const home = realpathSync(mkdtempSync(join(tmpdir(), "orca2-install-")));
+  test("install:local puts orca in ~/.local/bin with a receipt, replaces its own binary, and refuses one it did not install", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "orca-install-")));
     const first = await withInstallation(home, false, installation => installation.replace(binary(home, "one")));
-    expect(first).toEqual({ ok: true, data: join(home, ".local", "bin", "orca2") });
-    expect(readFileSync(join(home, ".local", "bin", "orca2"), "utf8")).toBe("one");
+    expect(first).toEqual({ ok: true, data: join(home, ".local", "bin", "orca") });
+    expect(readFileSync(join(home, ".local", "bin", "orca"), "utf8")).toBe("one");
     const second = await withInstallation(home, true, installation => installation.replace(binary(home, "two")));
     expect(second.ok).toBe(true);
-    expect(readFileSync(join(home, ".local", "bin", "orca2"), "utf8")).toBe("two");
-    writeFileSync(join(home, ".local", "bin", "orca2"), "#!/bin/sh\nexec bun main.ts\n");
+    expect(readFileSync(join(home, ".local", "bin", "orca"), "utf8")).toBe("two");
+    writeFileSync(join(home, ".local", "bin", "orca"), "#!/bin/sh\nexec bun main.ts\n");
     const refused = await withInstallation(home, false, installation => installation.replace(binary(home, "three")));
     expect(refused.ok).toBe(false);
     expect(refused.ok ? "" : refused.error).toContain("refusing to overwrite unrelated or modified executable");
-    const fresh = mkdtempSync(join(tmpdir(), "orca2-install-"));
+    const fresh = mkdtempSync(join(tmpdir(), "orca-install-"));
     mkdirSync(join(fresh, ".local", "bin"), { recursive: true });
-    writeFileSync(join(fresh, ".local", "bin", "orca2"), "#!/bin/sh\n");
+    writeFileSync(join(fresh, ".local", "bin", "orca"), "#!/bin/sh\n");
     const launcher = await withInstallation(fresh, false, installation => installation.replace(binary(fresh, "x")));
     expect(launcher.ok ? "" : launcher.error).toContain("launcher script you wrote yourself");
   });

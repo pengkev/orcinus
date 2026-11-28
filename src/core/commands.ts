@@ -210,10 +210,10 @@ export const COMMANDS: CoreCommand[] = [
     run: async (args, ctx) => { const folder = args[0] ?? ctx.directory; await setTrust(folder, true); return ok(`trusted ${folder}`); } },
   { name: "untrust", args: "[folder]", description: "keep a folder's instructions, skills and plugins off", scoped: false, ask: null,
     run: async (args, ctx) => { const folder = args[0] ?? ctx.directory; await setTrust(folder, false); return ok(`untrusted ${folder}`); } },
-  { name: "plugins", args: "", description: "open the Plugins page (CLI: orca2 plugin list)", scoped: false, ask: null, run: null },
+  { name: "plugins", args: "", description: "open the Plugins page (CLI: orca plugin list)", scoped: false, ask: null, run: null },
   { name: "close", args: "", description: "close the TUI; the daemon and agents keep running", scoped: false, ask: null, run: null },
   { name: "close-tab", args: "", description: "close the chat's tab; the chat stays", scoped: false, ask: null, run: null },
-  { name: "help", args: "", description: "show the keys and commands (CLI: orca2 help)", scoped: false, ask: null, run: null },
+  { name: "help", args: "", description: "show the keys and commands (CLI: orca help)", scoped: false, ask: null, run: null },
   { name: "quit", args: "", description: "quit the TUI; the daemon and agents keep running (same as /close)", scoped: false, ask: null, run: null },
 ];
 
@@ -222,7 +222,7 @@ export const command = (name: string): CoreCommand | null => COMMANDS.find(c => 
 export const rejectsArguments = (c: CoreCommand, args: string[]): boolean => c.args.length === 0 && args.length > 0;
 
 export function commandUsage(c: CoreCommand): string {
-  return `orca2 ${c.name}${c.args.length > 0 ? ` ${c.args}` : ""}${c.scoped ? " [--conversation id]" : ""}`;
+  return `orca ${c.name}${c.args.length > 0 ? ` ${c.args}` : ""}${c.scoped ? " [--conversation id]" : ""}`;
 }
 
 export type PluginCommand = { plugin: string; name: string; description: string };

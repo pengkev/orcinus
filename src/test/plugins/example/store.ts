@@ -1,6 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { z, writeAtomic, type Result } from "orca2/plugin";
+import { z, writeAtomic, type Result } from "orca/plugin";
 
 const PinSchema = z.object({ id: z.string(), text: z.string(), by: z.string(), at: z.string() });
 const PinsSchema = z.array(PinSchema);

@@ -40,7 +40,7 @@ async function conversationArg(args: string[]): Promise<Result<string>> {
 }
 
 function refuse(error: string): number {
-  process.stderr.write(`orca2: ${error}\n`);
+  process.stderr.write(`orca: ${error}\n`);
   return 1;
 }
 
@@ -61,7 +61,7 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (command === "msg") {
     const text = args[0] ?? "";
-    if (text.length === 0) { out("usage: orca2 msg \"text\" [--conversation id]\n"); return 2; }
+    if (text.length === 0) { out("usage: orca msg \"text\" [--conversation id]\n"); return 2; }
     const picked = await conversationArg(args);
     if (!picked.ok) return refuse(picked.error);
     const conversation = picked.data;
@@ -73,7 +73,7 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (command === "delete") {
     const conversation = option(args, "--conversation");
-    if (conversation === null) { out("usage: orca2 delete --conversation <id>  (stops its agents, removes its folder, $ORCA_DATA and worktrees)\n"); return 2; }
+    if (conversation === null) { out("usage: orca delete --conversation <id>  (stops its agents, removes its folder, $ORCA_DATA and worktrees)\n"); return 2; }
     const removed = await removeConversation(conversation, out);
     if (!removed.ok) return refuse(removed.error);
     out(`deleted ${conversation}\n`);
@@ -95,7 +95,7 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (command === "bubble" && args[0] === "remove" && option(args, "--dir") === null) {
     const which = args[1];
-    if (which === undefined || args.length !== 2) { out("usage: orca2 bubble remove <name|id>\n"); return 2; }
+    if (which === undefined || args.length !== 2) { out("usage: orca bubble remove <name|id>\n"); return 2; }
     const removed = await removeUnusedBubble(which);
     if (!removed.ok) return refuse(removed.error);
     out(`removed ${removed.data.name} (${removed.data.id})\n`);
@@ -103,7 +103,7 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (command === "bubble") {
     const which = args[0], dir = option(args, "--dir");
-    if (which === undefined || which.startsWith("--") || dir === null) { out(`usage: orca2 bubble <name|id> --dir <folder>\n  ${BUBBLE_MERGE_USAGE}\n  orca2 bubble remove <name|id>\n`); return 2; }
+    if (which === undefined || which.startsWith("--") || dir === null) { out(`usage: orca bubble <name|id> --dir <folder>\n  ${BUBBLE_MERGE_USAGE}\n  orca bubble remove <name|id>\n`); return 2; }
     const matches = (await listBubbles()).filter(b => b.id === which || b.name === which);
     if (matches.length !== 1) return refuse(matches.length === 0 ? `no bubble ${which}` : `${matches.length} bubbles are named ${which}; use its id`);
     const target = matches[0];
@@ -120,7 +120,7 @@ export async function main(argv: string[]): Promise<number> {
     return runSpans(picked.data, args.includes("--json"), out);
   }
   if (command === "daemon") {
-    if (args[0] !== "stop") { out("usage: orca2 daemon stop [--conversation id]\n"); return 2; }
+    if (args[0] !== "stop") { out("usage: orca daemon stop [--conversation id]\n"); return 2; }
     const picked = await conversationArg(args.slice(1));
     if (!picked.ok) return refuse(picked.error);
     await stopDaemon(picked.data);
@@ -132,7 +132,7 @@ export async function main(argv: string[]): Promise<number> {
   if (command === "plugin") return runPlugin(args, out, ask, process.stdin.isTTY === true);
   if (command === "clean") return runClean(args, out);
   if (command === "pull") {
-    if (args.length > 0) { out("pull takes no arguments; it only updates ~/.orca2/.runtime/app\n"); return 2; }
+    if (args.length > 0) { out("pull takes no arguments; it only updates ~/.orca/.runtime/app\n"); return 2; }
     const colour = process.stdout.isTTY && process.env.NO_COLOR === undefined;
     return pull({ write: text => process.stdout.write(text), isTTY: process.stdout.isTTY }, { write: text => process.stderr.write(text), isTTY: process.stderr.isTTY }, colour);
   }
@@ -142,7 +142,7 @@ export async function main(argv: string[]): Promise<number> {
     return 0;
   }
   if (command === "skill") { out(await agentGuide(process.env.ORCA_CONVERSATION ?? null)); return 0; }
-  if (command === "version" || command === "--version") { out(`orca2 ${BUILD_ID}\n`); return 0; }
+  if (command === "version" || command === "--version") { out(`orca ${BUILD_ID}\n`); return 0; }
   if (command === "help" || command === "--help" || command === "-h") { out(`usage:\n  ${USAGE}\n`); return 0; }
   const core = command === undefined ? null : coreCommand(command);
   if (core !== null) return runCommand(core, args, out, text => { process.stderr.write(text); });
@@ -156,7 +156,7 @@ export async function main(argv: string[]): Promise<number> {
 
 if (import.meta.main) {
   main(process.argv.slice(2)).then(code => { process.exit(code); }, (error: unknown) => {
-    process.stderr.write(`orca2: ${errorMessage(error)}\n`);
+    process.stderr.write(`orca: ${errorMessage(error)}\n`);
     process.exit(1);
   });
 }

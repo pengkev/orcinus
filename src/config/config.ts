@@ -78,7 +78,7 @@ export async function loadConfig(): Promise<Config> {
     const table = Table.safeParse(parsed);
     return parseConfig(table.success ? table.data : {});
   } catch (error) {
-    const warning = `orca2: ignoring ${paths.config}: ${errorMessage(error)}`;
+    const warning = `orca: ignoring ${paths.config}: ${errorMessage(error)}`;
     if (warning !== warned) console.error(warning);
     warned = warning;
     return { ...defaults };

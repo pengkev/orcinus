@@ -15,6 +15,8 @@ type Out = (text: string) => void;
 type Ask = (question: string) => Promise<boolean>;
 const NAME = /^[a-z][a-z0-9-]{0,39}$/;
 const APP_ROOT = resolve(import.meta.dir, "../..");
+const pluginApi = [join(APP_ROOT, "src/core/plugins/api.ts")], pluginTesting = [join(APP_ROOT, "src/core/plugins/api-testing.ts")];
+const pluginPaths = { "orca/plugin": pluginApi, "orca/plugin/testing": pluginTesting, "orca2/plugin": pluginApi, "orca2/plugin/testing": pluginTesting };
 
 function option(args: string[], flag: string): string | null {
   const at = args.indexOf(flag);
@@ -52,12 +54,12 @@ export async function describePlugin(loaded: LoadedPlugin): Promise<Result<strin
 
 async function newPlugin(args: string[], out: Out): Promise<number> {
   const name = args[0] ?? "";
-  if (!NAME.test(name)) { out("usage: orca2 plugin new <name> [--dir <folder>]  (name: lowercase letters, digits, dashes)\n"); return 2; }
+  if (!NAME.test(name)) { out("usage: orca plugin new <name> [--dir <folder>]  (name: lowercase letters, digits, dashes)\n"); return 2; }
   const dir = resolve(option(args, "--dir") ?? join(paths.plugins, name));
   if (existsSync(dir)) { out(`${dir} already exists\n`); return 1; }
   await mkdir(join(dir, "skills"), { recursive: true });
   for (const [file, text] of Object.entries(pluginTemplate(name))) await writeFile(join(dir, file), text);
-  out(`created ${dir}\nnext: edit index.ts, then orca2 plugin check ${dir}\n`);
+  out(`created ${dir}\nnext: edit index.ts, then orca plugin check ${dir}\n`);
   return 0;
 }
 
@@ -72,9 +74,9 @@ export async function checkPlugin(args: string[], out: Out): Promise<number> {
   const dir = locate(target);
   if (dir === null) { out(`no plugin folder for ${JSON.stringify(target)} (a path, a user plugin or a built-in name)\n`); return 2; }
   const name = basename(dir);
-  const home = await mkdtemp(join(tmpdir(), "orca2-plugin-check-"));
-  const previous = process.env.ORCA2_HOME;
-  process.env.ORCA2_HOME = home;
+  const home = await mkdtemp(join(tmpdir(), "orca-plugin-check-"));
+  const previous = process.env.ORCA_HOME;
+  process.env.ORCA_HOME = home;
   let failures = 0;
   const fail = (text: string): void => { failures++; out(`FAIL ${text}\n`); };
   try {
@@ -93,21 +95,21 @@ export async function checkPlugin(args: string[], out: Out): Promise<number> {
       const config = join(home, "tsconfig.json");
       await writeFile(config, JSON.stringify({ compilerOptions: { lib: ["ESNext"], target: "ESNext", module: "Preserve", moduleResolution: "bundler", strict: true, noEmit: true, skipLibCheck: true,
         noUncheckedIndexedAccess: true, allowImportingTsExtensions: true, verbatimModuleSyntax: true, types: ["bun"], typeRoots: [join(APP_ROOT, "node_modules", "@types")],
-        paths: { "orca2/plugin": [join(APP_ROOT, "src/core/plugins/api.ts")], "orca2/plugin/testing": [join(APP_ROOT, "src/core/plugins/api-testing.ts")] } }, include: [join(dir, "**/*.ts"), join(APP_ROOT, "src/md.d.ts")] }));
-      const result = await run([process.execPath.endsWith("bun") ? process.execPath : Bun.which("bun") ?? process.execPath, tsc, "-p", config], dir, { ...process.env, ORCA2_HOME: home });
+        paths: pluginPaths }, include: [join(dir, "**/*.ts"), join(APP_ROOT, "src/md.d.ts")] }));
+      const result = await run([process.execPath.endsWith("bun") ? process.execPath : Bun.which("bun") ?? process.execPath, tsc, "-p", config], dir, { ...process.env, ORCA_HOME: home });
       if (result.code === 0) out("ok   types\n"); else fail(`types:\n${result.out}`);
-    } else out("skip types (no TypeScript next to this orca2)\n");
+    } else out("skip types (no TypeScript next to this orca)\n");
     const tests = (await readdir(dir, { recursive: true })).filter(file => String(file).endsWith(".test.ts") && !String(file).includes("node_modules"));
     const bun = process.execPath.endsWith("bun") ? process.execPath : Bun.which("bun");
     const preload = join(APP_ROOT, "src/core/plugins/preload.ts");
     if (tests.length > 0 && bun === null) out("skip tests (bun is not on PATH)\n");
-    else if (tests.length > 0 && !existsSync(preload)) out("skip tests (no orca2 source next to this orca2)\n");
+    else if (tests.length > 0 && !existsSync(preload)) out("skip tests (no orca source next to this orca)\n");
     else if (tests.length > 0 && bun !== null) {
-      const result = await run([bun, "test", "--preload", preload, ...tests.map(file => `./${String(file)}`)], dir, { ...process.env, ORCA2_HOME: home });
+      const result = await run([bun, "test", "--preload", preload, ...tests.map(file => `./${String(file)}`)], dir, { ...process.env, ORCA_HOME: home });
       if (result.code === 0) out(`ok   tests (${tests.length} file${tests.length === 1 ? "" : "s"})\n`); else fail(`tests:\n${result.out}`);
     } else out("note no tests (add <name>.test.ts beside index.ts)\n");
   } finally {
-    if (previous === undefined) delete process.env.ORCA2_HOME; else process.env.ORCA2_HOME = previous;
+    if (previous === undefined) delete process.env.ORCA_HOME; else process.env.ORCA_HOME = previous;
     await rm(home, { recursive: true, force: true });
   }
   out(failures === 0 ? `${name}: all checks passed\n` : `${name}: ${failures} check${failures === 1 ? "" : "s"} failed\n`);
@@ -130,7 +132,7 @@ async function pluginScope(args: string[], readOnly: boolean): Promise<Result<Sc
   const current = process.env.ORCA_CONVERSATION;
   const matches = current === undefined ? (await listConversations()).filter((c) => c.directory === cwd) : [];
   if (current === undefined && new Set(matches.map((c) => c.bubble ?? c.id)).size > 1)
-    return fail("multiple bubbles or chats use this directory; pass --bubble <id> from orca2 bubbles");
+    return fail("multiple bubbles or chats use this directory; pass --bubble <id> from orca bubbles");
   const conversation =
     current === undefined ? (matches[0] ?? (readOnly ? null : await conversationFor(cwd))) : await readConversation(current);
   if (current === undefined && conversation === null && readOnly) return ok({ bubble: null, directory: cwd });
@@ -144,7 +146,7 @@ async function pluginScope(args: string[], readOnly: boolean): Promise<Result<Sc
 }
 
 const namesInText = new Intl.ListFormat("en", { type: "conjunction" });
-const RESTART = "New agents load this now; a running chat keeps the plugin code, watchers and tabs it loaded until you run orca2 daemon stop --conversation <id> and reopen orca2.\n";
+const RESTART = "New agents load this now; a running chat keeps the plugin code, watchers and tabs it loaded until you run orca daemon stop --conversation <id> and reopen orca.\n";
 
 async function switches(names: string[], scope: Scope, state: "on" | "off" | null, out: Out): Promise<number> {
   const list = namesInText.format(names);
@@ -183,7 +185,7 @@ async function localPlugin(name: string, from: string | null, scope: Scope): Pro
   }
   const folder = from === null ? join(paths.plugins, name) : resolve(from);
   if (!existsSync(join(folder, "index.ts"))) {
-    const repo = join(scope.directory, ".orca2", "plugins", name, "index.ts");
+    const repo = join(scope.directory, ".orca", "plugins", name, "index.ts");
     if (from === null && existsSync(repo) && await trustState(scope.directory) === "trusted") {
       return scope.bubble === null ? fail("use --bubble to enable a repository plugin for its conversation") : ok(null);
     }
@@ -269,10 +271,10 @@ async function update(names: string[], flags: string[], out: Out, ask: Ask, inte
   const current: string[] = [];
   const config = await loadConfig();
   for (const name of names) {
-    if (builtinPlugins().some(p => p.name === name)) { out(`${name} is supplied by Orca and updates with orca2\n`); return 1; }
+    if (builtinPlugins().some(p => p.name === name)) { out(`${name} is supplied by Orca and updates with orca\n`); return 1; }
     const dest = join(paths.plugins, name);
     if (!existsSync(join(dest, "index.ts"))) {
-      out(`${name} is not an installed plugin; install it with orca2 plugin enable ${name} --from <folder>\n`); return 1;
+      out(`${name} is not an installed plugin; install it with orca plugin enable ${name} --from <folder>\n`); return 1;
     }
     const folder = from === null ? dest : resolve(from);
     if (!existsSync(join(folder, "index.ts"))) { out(`no plugin ${name} at ${folder}\n`); return 1; }
@@ -288,15 +290,15 @@ async function update(names: string[], flags: string[], out: Out, ask: Ask, inte
   return 0;
 }
 
-export const PLUGIN_USAGE = `orca2 plugin list [--bubble [id] | --global] [--json]
-  orca2 plugin show <name> [--bubble [id] | --global] [--json]
-  orca2 plugin config <name> [--set <key> <JSON> | --unset <key>] [--bubble [id] | --global]
-  orca2 plugin new <name> [--dir <folder>]
-  orca2 plugin check <name|folder>
-  orca2 plugin enable <name> [name ...] [--from <folder>] [--bubble [id] | --global] [--yes]
-  orca2 plugin update <name> [name ...] [--from <folder>] [--yes]
-  orca2 plugin disable <name> [--bubble [id] | --global]
-  orca2 plugin inherit <name> --bubble [id]
+export const PLUGIN_USAGE = `orca plugin list [--bubble [id] | --global] [--json]
+  orca plugin show <name> [--bubble [id] | --global] [--json]
+  orca plugin config <name> [--set <key> <JSON> | --unset <key>] [--bubble [id] | --global]
+  orca plugin new <name> [--dir <folder>]
+  orca plugin check <name|folder>
+  orca plugin enable <name> [name ...] [--from <folder>] [--bubble [id] | --global] [--yes]
+  orca plugin update <name> [name ...] [--from <folder>] [--yes]
+  orca plugin disable <name> [--bubble [id] | --global]
+  orca plugin inherit <name> --bubble [id]
   Inside an agent, the default scope is the current conversation's bubble. --yes approves the installed content for non-interactive use.
   After changing an installed plugin, update re-approves it (copying --from first) and keeps it on or off as it was.`;
 
@@ -369,7 +371,7 @@ export async function runPlugin(args: string[], out: Out, ask: Ask, interactive:
     const present =
       builtinPlugins().some((p) => p.name === name) ||
       existsSync(join(paths.plugins, name, "index.ts")) ||
-      ((await trustState(directory)) === "trusted" && existsSync(join(directory, ".orca2", "plugins", name, "index.ts")));
+      ((await trustState(directory)) === "trusted" && existsSync(join(directory, ".orca", "plugins", name, "index.ts")));
     if (!present) {
       out(`no plugin ${name}\n`);
       return 1;

@@ -47,7 +47,7 @@ export function oauthProvider(s: Target, interactive?: { redirect: string; state
     tokens: async () => (await load(s)).tokens,
     saveTokens: async tokens => save(s, { tokens, redirect: await redirect() }),
     redirectToAuthorization: url => {
-      if (interactive === undefined) throw new Error(`MCP server ${s.name} needs a sign-in; run: orca2 mcp login ${s.name}`);
+      if (interactive === undefined) throw new Error(`MCP server ${s.name} needs a sign-in; run: orca mcp login ${s.name}`);
       interactive.show(url.href);
     },
     saveCodeVerifier: value => { verifier = value; },

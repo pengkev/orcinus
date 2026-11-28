@@ -50,14 +50,14 @@ async function reloadOne(conversation: string, o: ReloadOptions): Promise<string
   await request(conversation, "stop");
   const deadline = o.now() + o.waitMs;
   while (pidAlive(pid)) {
-    if (o.now() >= deadline) return "still running after the update wait; no process was killed. Run orca2 pull again after it finishes";
+    if (o.now() >= deadline) return "still running after the update wait; no process was killed. Run orca pull again after it finishes";
     await o.sleep(250);
   }
   if (await daemonPid(conversation) === null) await o.start(conversation);
   const startedBy = o.now() + o.startWaitMs;
   let running = await readStatus(conversation);
   while ((running === null || running.state === "stopped" || running.run === old.run) && o.now() < startedBy) { await o.sleep(100); running = await readStatus(conversation); }
-  if (running === null || running.state === "stopped" || running.build !== o.build) return `replacement build not confirmed (${running?.build ?? "not running"}); run orca2 pull again to retry`;
+  if (running === null || running.state === "stopped" || running.build !== o.build) return `replacement build not confirmed (${running?.build ?? "not running"}); run orca pull again to retry`;
   o.write(`${conversation}: running ${running.build}; conversation and queued input retained`);
   return null;
 }

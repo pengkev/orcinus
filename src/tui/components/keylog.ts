@@ -1,6 +1,6 @@
 import { appendFileSync } from "node:fs";
 
-export const KEYLOG_ENV = "ORCA2_KEYLOG";
+export const KEYLOG_ENV = "ORCA_KEYLOG";
 
 export function keyLogPath(env: Record<string, string | undefined> = process.env): string | null {
   const path = env[KEYLOG_ENV];

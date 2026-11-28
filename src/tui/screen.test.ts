@@ -267,16 +267,16 @@ describe("terminal notifications", () => {
 
   describe("notification sequences", () => {
     test("OSC 9 carries 'title: body', OSC 777 notify;title;body, OSC 99 title, body and focus, BEL alone", () => {
-      expect(notification("iterm2", "orca2", "chat: done", 1)).toEqual(["\x1b]9;orca2: chat: done\x07"]);
-      expect(notification("iterm2_with_bell", "orca2", "chat: done", 1)).toEqual(["\x1b]9;orca2: chat: done\x07", "\x07"]);
-      expect(notification("ghostty", "orca2", "chat: done", 1)).toEqual(["\x1b]777;notify;orca2;chat: done\x07"]);
-      expect(notification("kitty", "orca2", "chat: done", 42)).toEqual([
-        "\x1b]99;i=42:d=0:p=title;orca2\x1b\\",
+      expect(notification("iterm2", "orca", "chat: done", 1)).toEqual(["\x1b]9;orca: chat: done\x07"]);
+      expect(notification("iterm2_with_bell", "orca", "chat: done", 1)).toEqual(["\x1b]9;orca: chat: done\x07", "\x07"]);
+      expect(notification("ghostty", "orca", "chat: done", 1)).toEqual(["\x1b]777;notify;orca;chat: done\x07"]);
+      expect(notification("kitty", "orca", "chat: done", 42)).toEqual([
+        "\x1b]99;i=42:d=0:p=title;orca\x1b\\",
         "\x1b]99;i=42:p=body;chat: done\x1b\\",
         "\x1b]99;i=42:d=1:a=focus;\x1b\\",
       ]);
-      expect(notification("terminal_bell", "orca2", "chat: done", 1)).toEqual(["\x07"]);
-      expect(notification("notifications_disabled", "orca2", "chat: done", 1)).toEqual([]);
+      expect(notification("terminal_bell", "orca", "chat: done", 1)).toEqual(["\x07"]);
+      expect(notification("notifications_disabled", "orca", "chat: done", 1)).toEqual([]);
     });
 
     test("the body is one plain line: escapes and control characters go, it is shortened, a title loses its semicolons", () => {
@@ -294,15 +294,15 @@ describe("terminal notifications", () => {
 
   describe("OSC 7501 program status and OSC 9;4 progress", () => {
     test("state and app first, then kind, progress and base64 title and msg, as Claude Code writes them", () => {
-      const working = programStatus({ state: "working", title: "orca2 · chat", msg: "working · chat", progress: null });
-      expect(working.startsWith("\x1b]7501;state=working:app=orca2:title=")).toBe(true);
+      const working = programStatus({ state: "working", title: "orca · chat", msg: "working · chat", progress: null });
+      expect(working.startsWith("\x1b]7501;state=working:app=orca:title=")).toBe(true);
       expect(working.endsWith("\x07")).toBe(true);
-      expect(decode("title", working)).toBe("orca2 · chat");
+      expect(decode("title", working)).toBe("orca · chat");
       expect(decode("msg", working)).toBe("working · chat");
       const blocked = programStatus({ state: "blocked", kind: "question", progress: 140.4, title: null, msg: "1 question waiting" });
-      expect(blocked.startsWith("\x1b]7501;state=blocked:app=orca2:kind=question:progress=100:msg=")).toBe(true);
-      expect(programStatus({ state: "idle", title: null, msg: null })).toBe("\x1b]7501;state=idle:app=orca2\x07");
-      expect(programStatus({ state: "done", title: null, msg: "" })).toBe("\x1b]7501;state=done:app=orca2\x07");
+      expect(blocked.startsWith("\x1b]7501;state=blocked:app=orca:kind=question:progress=100:msg=")).toBe(true);
+      expect(programStatus({ state: "idle", title: null, msg: null })).toBe("\x1b]7501;state=idle:app=orca\x07");
+      expect(programStatus({ state: "done", title: null, msg: "" })).toBe("\x1b]7501;state=done:app=orca\x07");
       expect(programStatus({ state: "clear" })).toBe("\x1b]7501;state=clear\x07");
     });
 
@@ -345,14 +345,14 @@ describe("alerts", () => {
       alerts.turn({ ...chat, busy: true, error: null, gist: "" });
       alerts.turn({ ...chat, busy: false, error: null, gist: "PR opened" });
       alerts.turn({ ...chat, busy: false, error: null, gist: "PR opened" });
-      expect(notices(sent)).toEqual(["\x1b]777;notify;orca2;fix login: PR opened\x07"]);
+      expect(notices(sent)).toEqual(["\x1b]777;notify;orca;fix login: PR opened\x07"]);
     });
 
     test("a failed turn says so", () => {
       const { alerts, sent } = harness({ TERM_PROGRAM: "iTerm.app" });
       alerts.turn({ ...chat, busy: true, error: null, gist: "" });
       alerts.turn({ ...chat, busy: false, error: "rate limited", gist: "" });
-      expect(sent).toContain("\x1b]9;orca2: fix login: turn failed: rate limited\x07");
+      expect(sent).toContain("\x1b]9;orca: fix login: turn failed: rate limited\x07");
     });
 
     test("questions notify when their count rises, plugin notices once each, neither on the first read", () => {
@@ -363,8 +363,8 @@ describe("alerts", () => {
       alerts.notices(chat, [{ id: "m1", from: "pr-watch", text: "old" }]);
       alerts.notices(chat, [{ id: "m1", from: "pr-watch", text: "old" }, { id: "m2", from: "pr-watch", text: "PR #3 merged" }]);
       expect(notices(sent)).toEqual([
-        "\x1b]777;notify;orca2;fix login: 2 questions waiting for you\x07",
-        "\x1b]777;notify;orca2;fix login: pr-watch: PR #3 merged\x07",
+        "\x1b]777;notify;orca;fix login: 2 questions waiting for you\x07",
+        "\x1b]777;notify;orca;fix login: pr-watch: PR #3 merged\x07",
       ]);
     });
 
@@ -411,7 +411,7 @@ describe("alerts", () => {
       alerts.configure(true, "nonsense");
       alerts.turn({ ...chat, busy: true, error: null, gist: "" });
       alerts.turn({ ...chat, busy: false, error: null, gist: "y" });
-      expect(sent).toContain("\x1b]777;notify;orca2;fix login: y\x07");
+      expect(sent).toContain("\x1b]777;notify;orca;fix login: y\x07");
     });
 
     test("the gist is the reply's first paragraph without markdown marks", () => {

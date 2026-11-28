@@ -2,7 +2,7 @@ import type { Key } from "./keys";
 import type { Screen, ScreenAction } from "./screen-view";
 import { basename } from "node:path";
 
-export const repositoryTitle = (directory: string): string => basename(directory) !== "" ? `orca2 · ${basename(directory)}` : "orca2";
+export const repositoryTitle = (directory: string): string => basename(directory) !== "" ? `orca · ${basename(directory)}` : "orca";
 
 export type Terminal = {
   cols: number;

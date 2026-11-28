@@ -19,7 +19,7 @@ export async function mutate(path: string, expected: unknown, transform: (old: s
     if (!change.ok) return change;
     const { text: next, report } = change.data;
     if (Buffer.byteLength(next) > MAX_FILE) return fail("write exceeds 2 MiB");
-    const staged = join(dirname(path), `.orca2-write-${crypto.randomUUID()}`);
+    const staged = join(dirname(path), `.orca-write-${crypto.randomUUID()}`);
     try {
       await writeFile(staged, next, { flag: "wx", mode: 0o600 });
       if (old !== null) {

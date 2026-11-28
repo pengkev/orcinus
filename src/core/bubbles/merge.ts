@@ -26,12 +26,12 @@ export type MergePlan = {
 type Staged = { plan: MergePlan; nodes: MemoryNode[]; renames: Map<string, string>; lines: BehaviorLine[]; moving: Conversation[] };
 type Busy = { conversation: string; what: string };
 
-export const UNDETECTED = "an open TUI with no running orchestrator or agent is not detected; close orca2 on both bubbles' chats before merging";
+export const UNDETECTED = "an open TUI with no running orchestrator or agent is not detected; close orca on both bubbles' chats before merging";
 
 export async function findBubble(which: string): Promise<Result<Bubble>> {
   const matches = (await listBubbles()).filter(b => b.id === which || b.name === which);
   const found = matches[0];
-  if (matches.length > 1) return fail(`${matches.length} bubbles are named ${which}; use its id (orca2 bubbles)`);
+  if (matches.length > 1) return fail(`${matches.length} bubbles are named ${which}; use its id (orca bubbles)`);
   return found === undefined ? fail(`no bubble ${which}`) : ok(found);
 }
 
@@ -202,7 +202,7 @@ export async function mergeBubbles(fromName: string, intoName: string, options: 
   if (from.data.id === into.data.id) return fail("a bubble cannot be merged into itself");
   return withStorageLock(join(paths.runtime, "bubble-merge-lock"), async (): Promise<Result<MergePlan>> => {
     const busy = await busyChats([from.data.id, into.data.id]);
-    if (busy.length > 0 && !options.dryRun) return fail(`a bubble is in use; stop these first (orca2 daemon stop --conversation id):\n${busy.map(b => `  ${b.conversation}: ${b.what}`).join("\n")}`);
+    if (busy.length > 0 && !options.dryRun) return fail(`a bubble is in use; stop these first (orca daemon stop --conversation id):\n${busy.map(b => `  ${b.conversation}: ${b.what}`).join("\n")}`);
     const fresh = [await readBubble(from.data.id), await readBubble(into.data.id)];
     const [f, i] = fresh;
     if (f === null || f === undefined || i === null || i === undefined) return fail("a bubble disappeared while merging");
@@ -228,7 +228,7 @@ export function renderMerge(plan: MergePlan, dryRun: boolean): string {
     `chats re-pointed: ${list(plan.conversations)}`,
     `plugins: on ${list(plan.plugins.on)}; off ${list(plan.plugins.off)}; conflicts kept as in ${into.name}: ${list(plan.plugins.conflicts)}`,
     `plugin data: ${plan.data.copied.length} files copied (${list(plan.data.copied)}); ${plan.data.clashes.length} clashes skipped (${list(plan.data.clashes)})`,
-    dryRun ? `${from.name} would be kept as "${plan.backupName}", with no chats` : `${from.name} is kept as "${plan.backupName}", with no chats; remove it with: orca2 bubble remove ${from.id}`,
+    dryRun ? `${from.name} would be kept as "${plan.backupName}", with no chats` : `${from.name} is kept as "${plan.backupName}", with no chats; remove it with: orca bubble remove ${from.id}`,
     ...(plan.busy.length > 0 ? [`in use (a real merge refuses until these stop): ${list(plan.busy)}`] : []),
     `note: ${UNDETECTED}`,
   ];

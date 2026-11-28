@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-const root = (): string => process.env.ORCA2_HOME ?? join(homedir(), ".orca2");
+const root = (): string => process.env.ORCA_HOME ?? join(homedir(), ".orca");
 const conversation = (id: string): string => join(root(), "conversations", id);
 
 export const paths = {

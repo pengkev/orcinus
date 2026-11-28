@@ -36,6 +36,6 @@ export function pluginDetails(plugins: Map<string, LoadedPlugin>, problems: Plug
       ...p.emits.map(e => `sends ${p.name}/${e.name}: ${e.about}`),
       ...p.on.map(l => `listens to ${l.event}`),
     ] }]),
-    ...(p.retention.length === 0 ? [] : [{ title: "Retention", lines: p.retention.map(r => `${r.tab}: archived ${r.archiveAfterDays === null ? "by hand" : `${r.archiveAfterDays} day${r.archiveAfterDays === 1 ? "" : "s"} after it settles`}, removed by orca2 clean ${r.purgeAfterDays} days later`) }]),
+    ...(p.retention.length === 0 ? [] : [{ title: "Retention", lines: p.retention.map(r => `${r.tab}: archived ${r.archiveAfterDays === null ? "by hand" : `${r.archiveAfterDays} day${r.archiveAfterDays === 1 ? "" : "s"} after it settles`}, removed by orca clean ${r.purgeAfterDays} days later`) }]),
   ];
 }

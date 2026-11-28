@@ -68,7 +68,7 @@ describe("runners and agent launch", () => {
   test("the orchestrator can start an agent in a named runner without /mux, is refused one that is off, and show opens its window", async () => {
     const opened: string[] = [];
     const box: Runner = { name: "box", start: async () => ({ handle: "box", pid: null }), alive: async () => [], stop: async () => undefined,
-      attach: async (_c, label) => { opened.push(label); return { ok: true, data: { kind: "shown", note: `${label} is open beside orca2` } }; } };
+      attach: async (_c, label) => { opened.push(label); return { ok: true, data: { kind: "shown", note: `${label} is open beside orca` } }; } };
     registerBuiltins([{ name: "box", dir: join(home.path(), "box"), ui: null,
       index: async () => ({ default: definePlugin({ name: "box", description: "box", tools: [], prompt: [], skills: [], storage: [], hooks: noHooks(), bundles: [], guard: [], retention: [],
         provides: [], uses: [], emits: [], on: [], ui: null, background: "./background.ts" }) }),
@@ -82,7 +82,7 @@ describe("runners and agent launch", () => {
     expect((await loadConfig()).runner).toBe("plain");
     await updateRun(c.id, info.agent, { state: "running", pid: process.pid });
     expect((await readRun(c.id, info.agent))?.runner).toBe("box");
-    expect(await runtime.show(info.agent)).toBe(`${info.agent} is open beside orca2`);
+    expect(await runtime.show(info.agent)).toBe(`${info.agent} is open beside orca`);
     expect(opened).toEqual([info.agent]);
     await saveConfig({ plugins: [] });
   });
@@ -180,8 +180,8 @@ describe("end to end through the CLI", () => {
   afterAll(async () => {
     if (conversation.length > 0) await stopDaemon(conversation);
     if (group !== null) await endGroup(group);
-    delete process.env.ORCA2_SCRIPTED;
-    delete process.env.ORCA2_SELF;
+    delete process.env.ORCA_SCRIPTED;
+    delete process.env.ORCA_SELF;
   });
   const home = tempHome("e2e");
 
@@ -206,8 +206,8 @@ describe("end to end through the CLI", () => {
       [tool("w2", "inbox", { to: "orchestrator", text: "done: wrote hello.txt" })],
       [text("reported")],
     ]));
-    process.env.ORCA2_SCRIPTED = scripts;
-    process.env.ORCA2_SELF = JSON.stringify([process.execPath, resolve(import.meta.dir, "../../cli/main.ts")]);
+    process.env.ORCA_SCRIPTED = scripts;
+    process.env.ORCA_SELF = JSON.stringify([process.execPath, resolve(import.meta.dir, "../../cli/main.ts")]);
     const c = await createConversation(repo, "e2e");
     conversation = c.id;
     await say(c.id, "please add hello.txt", [], "steer");

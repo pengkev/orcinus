@@ -23,9 +23,9 @@ test("every relative import stays inside the repository", () => {
 });
 
 const EXAMPLE = join(ROOT, "src/test/plugins/example");
-const PLUGIN_API = new Set(["orca2/plugin", "orca2/plugin/testing", "bun:test"]);
+const PLUGIN_API = new Set(["orca/plugin", "orca/plugin/testing", "bun:test"]);
 
-test("the example plugin imports only orca2/plugin, node: modules and its own files, as a plugin outside the repository must", () => {
+test("the example plugin imports only orca/plugin, node: modules and its own files, as a plugin outside the repository must", () => {
   const out: string[] = [];
   for (const file of files(EXAMPLE)) {
     for (const match of readFileSync(file, "utf8").matchAll(IMPORT)) {

@@ -42,7 +42,7 @@ export async function resolveModel(conversation: string, override: string | null
   const config = await loadConfig();
   const meta = await readConversation(conversation);
   const model = override ?? meta?.model ?? config.model;
-  const scripted = process.env.ORCA2_SCRIPTED;
+  const scripted = process.env.ORCA_SCRIPTED;
   if (scripted !== undefined && scripted.length > 0) return ok({ model, provider: scriptedProvider(scripted), settings: null, contextLimit: null });
   const name = providerFor(model);
   const provider = await loadProvider(name, { profile: name === "anthropic" ? config.account : config.openaiAccount });

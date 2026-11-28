@@ -88,6 +88,6 @@ export async function runHeadless(options: HeadlessOptions): Promise<number> {
   }
   if (options.json) emit({ kind: "end", status, error, text: answer });
   else options.out(answer.length > 0 ? `${answer}\n` : "");
-  if (!options.json && error !== null) process.stderr.write(`orca2: ${error}\n`);
+  if (!options.json && error !== null) process.stderr.write(`orca: ${error}\n`);
   return status === "done" ? 0 : status === "cancelled" ? 130 : 1;
 }

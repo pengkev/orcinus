@@ -82,7 +82,7 @@ describe("the app", () => {
     test("a new folder opens without a trust question; a plugin tab, its count and its command work", async () => {
       registerBuiltins([EXAMPLE]);
       await saveConfig({ plugins: ["example"] });
-      const dir = mkdtempSync(join(tmpdir(), "orca2-tui-folder-"));
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-folder-"));
       const t = fakeTerminal();
       const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, ensureDaemon: async () => ({ ok: true, data: 0 }), clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {} });
       await a.start();
@@ -150,7 +150,7 @@ describe("the app", () => {
       expect(await t.shows("no accounts")).toContain("/accounts: no accounts; login signs in");
     });
 
-    test("every runnable slash command and its orca2 CLI command call the same table entry with the same arguments", async () => {
+    test("every runnable slash command and its orca CLI command call the same table entry with the same arguments", async () => {
       const t = await app(home.path());
       const id = t.app.conversationId();
       const calls: string[] = [];
@@ -230,7 +230,7 @@ describe("the app", () => {
       } finally { for (const c of COMMANDS) c.run = saved.get(c.name) ?? null; }
     });
 
-    test("orca2 clear-chat clears the view of a running TUI; a TUI opened later shows the chat again", async () => {
+    test("orca clear-chat clears the view of a running TUI; a TUI opened later shows the chat again", async () => {
       const t = await app(home.path());
       const id = t.app.conversationId();
       await t.app["transcript"].append({ type: "message", inbox: [], message: { role: "assistant", content: "before the clear" } });
@@ -305,7 +305,7 @@ describe("the app", () => {
     });
 
     test("Up/Down recall earlier input (messages and commands) only from an empty composer; over typed text they only move the cursor", async () => {
-      const t = await app(mkdtempSync(join(tmpdir(), "orca2-tui-history-")));
+      const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-history-")));
       await Bun.sleep(50);
       await t.press({ name: "escape" });
       const composer = (): string => t.text().split("\n").filter(line => line.includes("› ")).join("\n");
@@ -335,7 +335,7 @@ describe("the app", () => {
     });
 
     test("Shift+Enter (or Alt+Enter) adds a new line in the composer instead of sending", async () => {
-      const t = await app(mkdtempSync(join(tmpdir(), "orca2-tui-newline-")));
+      const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-newline-")));
       await Bun.sleep(50);
       await t.press({ name: "escape" });
       const id = t.app.conversationId();
@@ -353,7 +353,7 @@ describe("the app", () => {
     test("a tab action's pick shows every option on the work page with the selection highlighted; j moves it, Enter sends it, a digit picks at once, Esc cancels", async () => {
       registerBuiltins([EXAMPLE]);
       await saveConfig({ plugins: ["example"] });
-      const t = await app(mkdtempSync(join(tmpdir(), "orca2-tui-pick-")));
+      const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-pick-")));
       await Bun.sleep(50);
       await t.press({ name: "escape" });
       await t.type("/pin first");
@@ -386,7 +386,7 @@ describe("the app", () => {
     test("a plugin tab archives with a (rows move under a closed Archived heading), Enter opens it, u restores, A archives all after y", async () => {
       registerBuiltins([EXAMPLE]);
       await saveConfig({ plugins: ["example"] });
-      const t = await app(mkdtempSync(join(tmpdir(), "orca2-tui-archive-")));
+      const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-archive-")));
       await Bun.sleep(50);
       await t.press({ name: "escape" });
       for (const text of ["/pin first", "/pin second"]) { await t.type(text); await t.press({ name: "enter" }); }
@@ -411,7 +411,7 @@ describe("the app", () => {
     test("a finished selection is copied to the clipboard and a clicked link opens in the browser; only web and mail links open", async () => {
       const copied: string[] = [], opened: string[] = [];
       const t = fakeTerminal();
-      const a = new App({ terminal: t.terminal, directory: mkdtempSync(join(tmpdir(), "orca2-tui-copy-")), now: () => 0, ensureDaemon: async () => ({ ok: true, data: 0 }),
+      const a = new App({ terminal: t.terminal, directory: mkdtempSync(join(tmpdir(), "orca-tui-copy-")), now: () => 0, ensureDaemon: async () => ({ ok: true, data: 0 }),
         clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async text => { copied.push(text); return { ok: true, data: null }; },
         pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async url => { opened.push(url); return { ok: true, data: null }; }, open: async () => {}, stopAgents: async () => [], exit: () => {} });
       await a.start();
@@ -429,7 +429,7 @@ describe("the app", () => {
     });
 
     test("a new chat offers New bubble (created at once, named after the folder, shown in the top bar), this folder's bubbles, and No bubble (which memory cannot undo)", async () => {
-      const dir = mkdtempSync(join(tmpdir(), "orca2-tui-newbubble-"));
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-newbubble-"));
       const t = fakeTerminal();
       const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, ensureDaemon: async () => ({ ok: true, data: 0 }), clipboard: async () => ({ ok: false, error: "clipboard is empty." }),
         copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {} });
@@ -462,7 +462,7 @@ describe("the app", () => {
     });
 
     test("each open chat keeps its own draft: switching tabs saves the one and restores the other, a new tab starts empty", async () => {
-      const dir = mkdtempSync(join(tmpdir(), "orca2-tui-drafts-"));
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-drafts-"));
       await createConversation(dir, null);
       await createConversation(dir, null);
       const t = await app(dir);
@@ -483,7 +483,7 @@ describe("the app", () => {
     test("the footer counts plugins at its right; Ctrl+P lists them with their pages, Enter opens one, t turns it off for the bubble", async () => {
       registerBuiltins([EXAMPLE]);
       await saveConfig({ plugins: ["example"] });
-      const t = await app(mkdtempSync(join(tmpdir(), "orca2-tui-plugins-")));
+      const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-plugins-")));
       await Bun.sleep(50);
       await t.press({ name: "escape" });
       await t.app.refresh();

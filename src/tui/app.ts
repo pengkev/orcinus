@@ -205,7 +205,7 @@ export class App {
     this.folds = loaded.folds;
     this.activePlugins = loaded.active;
     if (loaded.problems.length > 0) this.flash(loaded.problems.join("; "));
-    this.deps.terminal.setTitle?.(`orca2 · ${conversation.name}`);
+    this.deps.terminal.setTitle?.(`orca · ${conversation.name}`);
     this.alerts.focus({ id: conversation.id, name: conversation.name });
     await this.startDaemon(conversation.id);
   }
@@ -286,7 +286,7 @@ export class App {
     if (meta !== null) {
       this.current = { conversation: meta, transcript: this.transcript };
       const tab = this.openTabs.find(t => t.id === id);
-      if (tab !== undefined && tab.name !== meta.name) { tab.name = meta.name; this.deps.terminal.setTitle?.(`orca2 · ${meta.name}`); }
+      if (tab !== undefined && tab.name !== meta.name) { tab.name = meta.name; this.deps.terminal.setTitle?.(`orca · ${meta.name}`); }
     }
     this.alerts.configure(config.notifications, config.notificationChannel);
     this.model = meta?.model ?? config.model;
@@ -932,7 +932,7 @@ async function openUrl(url: string): Promise<Result<null>> {
 export async function startTui(directory: string): Promise<number> {
   const { openTuiTerminal } = await import("./otui");
   const opened = openTuiTerminal();
-  if (!opened.ok) { process.stderr.write(`orca2: ${opened.error}\n`); return 1; }
+  if (!opened.ok) { process.stderr.write(`orca: ${opened.error}\n`); return 1; }
   const terminal = opened.data;
   return new Promise<number>(resolve => {
     const app = new App({ terminal, directory, now: () => Date.now(),
@@ -944,7 +944,7 @@ export async function startTui(directory: string): Promise<number> {
       stopAgents,
       open: async path => { await Bun.spawn(process.platform === "darwin" ? ["open", path] : ["xdg-open", path], { stdout: "ignore", stderr: "ignore" }).exited; },
       exit: code => { terminal.released.then(() => { resolve(code); }, () => { resolve(code); }); } });
-    const abandon = (error: string): void => { app.stop(); process.stderr.write(`orca2: ${error}\n`); resolve(1); };
+    const abandon = (error: string): void => { app.stop(); process.stderr.write(`orca: ${error}\n`); resolve(1); };
     terminal.launched.then(launched => { if (!launched.ok) abandon(launched.error); }, (error: unknown) => { abandon(errorMessage(error)); });
     app.start().catch((error: unknown) => { abandon(errorMessage(error)); });
   });

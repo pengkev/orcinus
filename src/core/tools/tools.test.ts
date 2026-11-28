@@ -17,7 +17,7 @@ import type { ToolContext } from "./registry";
 import { write } from "./write";
 
 describe("the bash guard", () => {
-  const root = mkdtempSync(join(tmpdir(), "orca2-guard-"));
+  const root = mkdtempSync(join(tmpdir(), "orca-guard-"));
   mkdirSync(join(root, "src"));
   writeFileSync(join(root, "a.ts"), "");
   writeFileSync(join(root, "src", "b.ts"), "");

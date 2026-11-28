@@ -8,7 +8,7 @@ import { BINARY, owned, prepareArtifact, withInstallation } from "./installation
 import { pruneBuildScratch } from "./storage";
 
 export const HARNESS_ORIGIN = "https://github.com/wabarurse/orca.git";
-export const installedApp = (home: string): string => join(home, ".orca2", ".runtime", "app");
+export const installedApp = (home: string): string => join(home, ".orca", ".runtime", "app");
 
 export type PullOptions = { home: string; command: UpdateCommand; write: (text: string) => void };
 export type Pulled = { binary: string; from: string; to: string };
@@ -75,7 +75,7 @@ async function noOperationInProgress(app: string): Promise<Result<null>> {
 
 function need(bin: string): Result<string> {
   const path = Bun.which(bin);
-  return path === null ? fail(`orca2 pull requires ${bin} on PATH (bun >= 1.4.2 is needed for updates, not normal runtime)`) : ok(path);
+  return path === null ? fail(`orca pull requires ${bin} on PATH (bun >= 1.4.2 is needed for updates, not normal runtime)`) : ok(path);
 }
 
 const bunTooOld = (version: string): boolean => {
@@ -151,7 +151,7 @@ export async function pullHarness(options: Partial<PullOptions> = {}): Promise<R
     if (!before.ok) return before;
     const version = await checked([bun, "--version"], "bun version check");
     if (!version.ok) return version;
-    if (bunTooOld(version.data)) return fail("orca2 pull requires bun >= 1.4.2 on PATH");
+    if (bunTooOld(version.data)) return fail("orca pull requires bun >= 1.4.2 on PATH");
     write(`updating harness only: ${app}\nfetching verified origin/main…`);
     const fetched = await withGitCredentials(git, app, env, command, authenticated => checked([
       ...gitArgs, "fetch", "--no-tags", "--no-prune", "--no-recurse-submodules", "--refmap=", HARNESS_ORIGIN, "refs/heads/main:refs/remotes/origin/main",

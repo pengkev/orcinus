@@ -86,9 +86,9 @@ describe("input history", () => {
 
 describe("folder trust", () => {
   let home = "";
-  const saved = process.env.ORCA2_HOME;
-  beforeEach(() => { home = mkdtempSync(join(tmpdir(), "orca2-trust-")); process.env.ORCA2_HOME = home; });
-  afterEach(() => { if (saved === undefined) delete process.env.ORCA2_HOME; else process.env.ORCA2_HOME = saved; rmSync(home, { recursive: true, force: true }); });
+  const saved = process.env.ORCA_HOME;
+  beforeEach(() => { home = mkdtempSync(join(tmpdir(), "orca-trust-")); process.env.ORCA_HOME = home; });
+  afterEach(() => { if (saved === undefined) delete process.env.ORCA_HOME; else process.env.ORCA_HOME = saved; rmSync(home, { recursive: true, force: true }); });
 
   test("every folder is trusted unless it was untrusted, and trust undoes that", async () => {
     const dir = join(home, "repo");
@@ -117,10 +117,10 @@ describe("archiving and purging", () => {
       purge: async ids => { purged.push(...ids); } }],
   });
 
-  test("settled items are archived after their days (not ones the user restored); orca2 clean removes items archived past the purge days, previewing first", async () => {
-    registerBuiltins([{ name: "keeper", dir: mkdtempSync(join(tmpdir(), "orca2-keeper-")), index: async () => ({ default: plugin }), ui: null, background: null }]);
+  test("settled items are archived after their days (not ones the user restored); orca clean removes items archived past the purge days, previewing first", async () => {
+    registerBuiltins([{ name: "keeper", dir: mkdtempSync(join(tmpdir(), "orca-keeper-")), index: async () => ({ default: plugin }), ui: null, background: null }]);
     await saveConfig({ plugins: ["keeper"] });
-    const chat = await createConversation(mkdtempSync(join(tmpdir(), "orca2-retention-")), "chat");
+    const chat = await createConversation(mkdtempSync(join(tmpdir(), "orca-retention-")), "chat");
     await restoreItems(chat.id, "keeper/things", ["kept"], new Date(NOW - DAY).toISOString());
 
     expect((await archiveDue(chat.id, NOW, false)).map(c => c.disposition)).toEqual(["would archive: keeper things old, settled over 7 days ago"]);
@@ -147,7 +147,7 @@ describe("archiving and purging", () => {
   });
 });
 
-describe("orca2 clean", () => {
+describe("orca clean", () => {
   const home = tempHome("clean");
 
   test("clean removes folders and worktrees deleted conversations left, and empty unattached bubbles; keeps dirty worktrees and bubbles with memory; --preview removes nothing", async () => {

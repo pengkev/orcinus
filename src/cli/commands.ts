@@ -13,7 +13,7 @@ export async function cliConversation(given: string | null, cwd: string): Promis
     return found === null ? fail(`no conversation ${id}`) : ok(found);
   }
   const here = (await listConversations()).find(c => c.directory === cwd);
-  return here === undefined ? fail(`no conversation for ${cwd}; pass --conversation id (orca2 list shows them)`) : ok(here);
+  return here === undefined ? fail(`no conversation for ${cwd}; pass --conversation id (orca list shows them)`) : ok(here);
 }
 
 export function cliContext(given: string | null, cwd: string, out: Out): CommandContext {
@@ -40,20 +40,20 @@ export function splitArgs(args: string[]): { positional: string[]; conversation:
 
 export async function runCommand(c: CoreCommand, args: string[], out: Out, err: Out): Promise<number> {
   const run = c.run;
-  if (run === null) { err(`orca2: /${c.name} is TUI-only: ${c.description}\n`); return 2; }
+  if (run === null) { err(`orca: /${c.name} is TUI-only: ${c.description}\n`); return 2; }
   const { positional, conversation } = splitArgs(args);
-  if (rejectsArguments(c, positional)) { err(`orca2: ${c.name} takes no arguments\n`); return 2; }
+  if (rejectsArguments(c, positional)) { err(`orca: ${c.name} takes no arguments\n`); return 2; }
   const ctx = cliContext(conversation === "" ? null : conversation, process.cwd(), out);
   if (positional.length === 0 && c.ask !== null) {
-    if (c.ask.kind === "input") { err(`usage: orca2 ${c.name} ${c.args}\n`); return 2; }
+    if (c.ask.kind === "input") { err(`usage: orca ${c.name} ${c.args}\n`); return 2; }
     const listed = await c.ask.choices(ctx);
-    if (!listed.ok) { err(`orca2: ${listed.error}\n`); return 1; }
-    out(`${listed.data.title.split("   ")[0] ?? c.name}; orca2 ${c.name} ${c.args} sets one:\n`);
+    if (!listed.ok) { err(`orca: ${listed.error}\n`); return 1; }
+    out(`${listed.data.title.split("   ")[0] ?? c.name}; orca ${c.name} ${c.args} sets one:\n`);
     for (const choice of listed.data.choices) out(`${choice.current ? "*" : " "} ${choice.value}${choice.detail.length > 0 ? `  ${choice.detail}` : ""}\n`);
     return 0;
   }
   const done = await run(positional, ctx);
-  if (!done.ok) { err(`orca2: ${done.error}\n`); return 1; }
+  if (!done.ok) { err(`orca: ${done.error}\n`); return 1; }
   out(`${done.data}\n`);
   return 0;
 }

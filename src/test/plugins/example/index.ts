@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { z, defineEvent, definePlugin, defineService, type Links, type Plugin } from "orca2/plugin";
+import { z, defineEvent, definePlugin, defineService, type Links, type Plugin } from "orca/plugin";
 import { readPins, shownPins, writePins } from "./store";
 
 const MAX = 200;

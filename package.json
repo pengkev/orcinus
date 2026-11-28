@@ -1,10 +1,10 @@
 {
-  "name": "orca2",
+  "name": "orca",
   "version": "0.0.1",
   "type": "module",
   "private": true,
   "bin": {
-    "orca2": "src/cli/main.ts"
+    "orca": "src/cli/main.ts"
   },
   "scripts": {
     "dev": "bun src/cli/main.ts",

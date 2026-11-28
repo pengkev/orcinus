@@ -8,7 +8,7 @@ export type Notice = { id: string; from: string; text: string };
 type Outcome = "idle" | "done" | "error";
 type Seen = { busy: boolean; outcome: Outcome; gist: string; name: string };
 
-const TITLE = "orca2";
+const TITLE = "orca";
 const GIST = 120;
 
 const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" : "s"}`;

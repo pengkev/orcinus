@@ -1,22 +1,22 @@
 ---
 name: orca-plugin
-description: How to write, check and hand over an orca2 plugin (tools, prompt, skills, storage, hooks, bundles, TUI tabs, background watchers, runners)
+description: How to write, check and hand over an orca plugin (tools, prompt, skills, storage, hooks, bundles, TUI tabs, background watchers, runners)
 ---
-# Writing an orca2 plugin
+# Writing an orca plugin
 
-A plugin is a folder. orca2 loads it into agents (tools, prompt lines, hooks, bundles), into the TUI (tabs, counts,
+A plugin is a folder. orca loads it into agents (tools, prompt lines, hooks, bundles), into the TUI (tabs, counts,
 commands, tool lines, folds) and into the daemon (watchers, a memory section, a runner). It runs with the user's
 permissions, and approval is recorded for an exact version. When the user asks you to install or update a plugin, use the CLI.
 
 ## The loop
 
-1. `orca2 plugin new <name> --dir <folder>`: a complete plugin (index.ts, a test, README.md, an empty skills/) that
+1. `orca plugin new <name> --dir <folder>`: a complete plugin (index.ts, a test, README.md, an empty skills/) that
    already loads and passes its test. Use your working directory (a worktree) for `--dir`. Plugins never go into the
-   orca2 repository. Delete the template's placeholder tool.
+   orca repository. Delete the template's placeholder tool.
 2. Edit `index.ts` (and `ui.ts` / `background.ts` if the plugin has them).
-3. `orca2 plugin check <folder>`: loads it, type-checks it against orca2's types and runs its `*.test.ts` against a
+3. `orca plugin check <folder>`: loads it, type-checks it against orca's types and runs its `*.test.ts` against a
    temporary home. Fix everything it reports. Run it again after every change.
-4. For requested installs use `orca2 plugin enable <name> --from <folder> --yes`. After changing an installed plugin run `orca2 plugin update <name> [--from <folder>] --yes`, never `enable` (it also turns the plugin on). New agents load the change at once; a running chat keeps what it loaded until it is restarted (`orca2 daemon stop`, then reopen orca2). Verify with `orca2 plugin list --json`. The `orca2 skill` guide has the exact commands and scopes.
+4. For requested installs use `orca plugin enable <name> --from <folder> --yes`. After changing an installed plugin run `orca plugin update <name> [--from <folder>] --yes`, never `enable` (it also turns the plugin on). New agents load the change at once; a running chat keeps what it loaded until it is restarted (`orca daemon stop`, then reopen orca). Verify with `orca plugin list --json`. The `orca skill` guide has the exact commands and scopes.
 
 Names: lowercase letters, digits and dashes (`pr-watch`); the folder name and `name` must match; `bubble` and `global`
 are reserved (they are `$ORCA_DATA`'s shared folders). Tool names:
@@ -24,7 +24,7 @@ lowercase letters, digits and underscores, unique across enabled plugins.
 
 ## Configuration
 
-Use `orca2 plugin config <name>` to read the effective settings. Use `--set <key> <JSON>` or `--unset <key>` to change a setting the plugin supports. The CLI combines global settings with bubble overrides. Plugin code can read `.orca-settings.json` from its global and bubble data folders in that order. Document the keys your plugin consumes.
+Use `orca plugin config <name>` to read the effective settings. Use `--set <key> <JSON>` or `--unset <key>` to change a setting the plugin supports. The CLI combines global settings with bubble overrides. Plugin code can read `.orca-settings.json` from its global and bubble data folders in that order. Document the keys your plugin consumes.
 
 ## Folder
 
@@ -38,11 +38,11 @@ Use `orca2 plugin config <name>` to read the effective settings. Use `--set <key
   README.md       what it adds and why
 ```
 
-A plugin imports orca2 only through `orca2/plugin`, which orca2 provides when it loads the plugin: `definePlugin`,
+A plugin imports orca only through `orca/plugin`, which orca provides when it loads the plugin: `definePlugin`,
 `defineUi`, `defineBackground`, the types, `ok`/`fail`/`parseJson`/`errorMessage`, `paths`, `z` (zod), and the helpers `writeAtomic(file, text)` (whole-file write), `withStorageLock(path, fn)` (one writer at a time across
-processes), `exec(argv)` and `which(name)` (run a CLI from orca2's home; a program on the current PATH) and
+processes), `exec(argv)` and `which(name)` (run a CLI from orca's home; a program on the current PATH) and
 `launchCommand(launch)` (the agent launch command every runner uses). Prefer what the contexts give. It never
-imports another plugin or orca2's source files directly. What two plugins would share belongs in the core, exported
+imports another plugin or orca's source files directly. What two plugins would share belongs in the core, exported
 from `src/core/plugins/api.ts`.
 
 ## index.ts: the Plugin
@@ -50,7 +50,7 @@ from `src/core/plugins/api.ts`.
 Every field is required; use empty lists and null for what the plugin does not have.
 
 ```ts
-import type { Plugin } from "orca2/plugin";
+import type { Plugin } from "orca/plugin";
 
 const plugin: Plugin = {
   name: "notes",
@@ -155,14 +155,14 @@ Every row on a plugin tab can be archived: the core keeps which ids are archived
 retention: [{
   tab: "notes",                 // the tab whose row ids these are
   archiveAfterDays: 7,          // a settled item is archived this long after it settled (null: only by hand)
-  purgeAfterDays: 14,           // orca2 clean deletes an item archived this long
+  purgeAfterDays: 14,           // orca clean deletes an item archived this long
   settled: async ctx => [{ id: "n1", at: "2026-11-20T10:00:00Z" }],  // finished items and when they finished
   locate: async (id, ctx) => null,          // a file or folder holding the item, to show its size; or null
   purge: async (ids, ctx) => { /* delete these items from your storage */ },
 }],
 ```
 
-The daemon archives due items once an hour; `orca2 clean` archives what is due too, then calls `purge` for items
+The daemon archives due items once an hour; `orca clean` archives what is due too, then calls `purge` for items
 archived longer than `purgeAfterDays` (`clean --preview` lists them first). An item the user restored with `u` is
 never archived again automatically. `purge` deletes only the ids it is given, and an id may already be gone.
 
@@ -173,7 +173,7 @@ Plugins never import each other; they reach each other through the core, which l
 
 ```ts
 import { z } from "zod";
-import { defineEvent, defineService, listen } from "orca2/plugin";
+import { defineEvent, defineService, listen } from "orca/plugin";
 provides: [defineService("add", "add a note; returns { id }", z.object({ text: z.string() }), async (input, ctx) => ok({ id: "n1" }))],
 uses: ["tasks"],                                   // shown on Ctrl+P; a call to a plugin that is off returns an error
 emits: [defineEvent("added", "a note was added: { id }", z.object({ id: z.string() }))],
@@ -200,10 +200,10 @@ orchestrator starts it with `subagent spawn` (`bundle: "scout"`); its agents are
 
 ## ui.ts: the PluginUi
 
-UI is data: return rows and text; orca2 draws them.
+UI is data: return rows and text; orca draws them.
 
 ```ts
-import type { PluginUi } from "orca2/plugin";
+import type { PluginUi } from "orca/plugin";
 const ui: PluginUi = {
   tabs: [{ id: "notes", title: "Notes", chord: null,
     rows: async ctx => [{ id: "n1", name: "first note", status: "new", info: "today", tone: "normal" }],
@@ -239,7 +239,7 @@ finished calls of a tool into "+ <title(n)>" with one line per item (`title(n)` 
 Runs only in the conversation's daemon.
 
 ```ts
-import type { PluginBackground } from "orca2/plugin";
+import type { PluginBackground } from "orca/plugin";
 const background: PluginBackground = {
   watchers: [{ name: "poll", everyMs: 30_000, run: async ctx => { /* ctx.notify(text) tells the orchestrator */ } }],
   memory: { title: "Notes", text: async ctx => "- n1: first note" },
@@ -265,16 +265,16 @@ export default background;
   `runner = "<name>"` in config.toml; with none enabled the core's plain runner starts agents. Build `start` on
   `launchCommand(launch)`: it puts `launch.env` in a 0600 file the command sources and deletes, and tees the output
   to `launch.log`; run its `argv` and call its `cleanup()` when the window never opened.
-- `stop` runs when the daemon stops (an `orca2 daemon stop`, a deletion, or a signal; not after a crash): processes you
+- `stop` runs when the daemon stops (an `orca daemon stop`, a deletion, or a signal; not after a crash): processes you
   started may keep running and the next daemon's watcher can pick them up. `remove` runs when the conversation is
   deleted, for anything kept outside `$ORCA_DATA` (and to kill what you started).
 - There is no hook for an agent ending; a watcher can notice it through `ctx.agents()`.
 
 ## Tests
 
-`<name>.test.ts` beside `index.ts`, with `bun:test`. Every test process already runs with a temporary `ORCA2_HOME`
-(the plugins folder's preload, and `plugin check`); never touch `~/.orca2` or the user's files. A test creates a
-conversation with `createConversation(dir, name)` and takes its fakes from `orca2/plugin/testing`:
+`<name>.test.ts` beside `index.ts`, with `bun:test`. Every test process already runs with a temporary `ORCA_HOME`
+(the plugins folder's preload, and `plugin check`); never touch `~/.orca` or the user's files. A test creates a
+conversation with `createConversation(dir, name)` and takes its fakes from `orca/plugin/testing`:
 `toolContext(conversation, cwd, overrides)` for tools, `pluginContext(conversation, "<name>", cwd)` for hooks and tabs,
 `recordingHost(ctx, answers)` for tab actions and commands (it records `note`, `say` and `open`), and `item`,
 `present` and `unwrap` in place of `!` and casts; background code gets `backgroundContext(conversation, "<name>", dir)`
@@ -287,7 +287,7 @@ do nothing, fix the code instead.
 
 ## Mistakes to avoid
 
-- Importing orca2's runtime from a user plugin (types only).
+- Importing orca's runtime from a user plugin (types only).
 - A changing tool description or prompt line (date, counter): it breaks the prompt cache.
 - Writing outside `$ORCA_DATA` or the agent's `cwd`; reading other conversations' data.
 - A watcher that notifies on every poll; a count that runs a network call.

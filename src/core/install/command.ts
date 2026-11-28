@@ -12,5 +12,5 @@ export async function run(argv: string[], cwd: string, env: Env): Promise<Comman
 
 export const updateCommand: UpdateCommand = (argv, cwd, env) => {
   const mask = (process.umask() | 0o022).toString(8);
-  return run(["/bin/sh", "-c", 'umask "$1" && shift && exec "$@"', "orca2-update", mask, ...argv], cwd, env);
+  return run(["/bin/sh", "-c", 'umask "$1" && shift && exec "$@"', "orca-update", mask, ...argv], cwd, env);
 };

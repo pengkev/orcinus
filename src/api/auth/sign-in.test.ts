@@ -100,15 +100,15 @@ describe("Claude credentials", () => {
   let previousHome: string | undefined;
   let previousClaude: string | undefined;
   beforeEach(() => {
-    previousHome = process.env.ORCA2_HOME;
+    previousHome = process.env.ORCA_HOME;
     previousClaude = process.env.CLAUDE_CONFIG_DIR;
     home = mkdtempSync(join(tmpdir(), "orca-claude-auth-"));
-    process.env.ORCA2_HOME = home;
+    process.env.ORCA_HOME = home;
     process.env.CLAUDE_CONFIG_DIR = join(home, "claude");
   });
   afterEach(() => {
-    if (previousHome === undefined) delete process.env.ORCA2_HOME;
-    else process.env.ORCA2_HOME = previousHome;
+    if (previousHome === undefined) delete process.env.ORCA_HOME;
+    else process.env.ORCA_HOME = previousHome;
     if (previousClaude === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = previousClaude;
     rmSync(home, { recursive: true, force: true });
@@ -308,7 +308,7 @@ describe("Claude credentials", () => {
     await Bun.write(script, `
       import { claudeCredentials } from ${JSON.stringify(join(import.meta.dir, "claude.ts"))};
       const credentials = claudeCredentials("workers", async () => {
-        await Bun.write(process.env.ORCA2_HOME + "/refresh-" + process.pid, "called");
+        await Bun.write(process.env.ORCA_HOME + "/refresh-" + process.pid, "called");
         await Bun.sleep(100);
         return Response.json({ access_token: "worker-access", refresh_token: "worker-refresh", expires_in: 3600 });
       });
@@ -316,7 +316,7 @@ describe("Claude credentials", () => {
       if (result.token !== "worker-access") process.exit(1);
     `);
     const workers = Array.from({ length: 3 }, () => Bun.spawn([process.execPath, script], {
-      env: { ...process.env, ORCA2_HOME: home }, stdout: "pipe", stderr: "pipe",
+      env: { ...process.env, ORCA_HOME: home }, stdout: "pipe", stderr: "pipe",
     }));
     const errors = await Promise.all(workers.map((worker) => new Response(worker.stderr).text()));
     expect(errors).toEqual(["", "", ""]);
@@ -395,13 +395,13 @@ describe("Codex credentials", () => {
   let home: string;
   let originalHome: string | undefined;
   beforeEach(() => {
-    originalHome = process.env.ORCA2_HOME;
+    originalHome = process.env.ORCA_HOME;
     home = mkdtempSync(join(tmpdir(), "orca-codex-"));
-    process.env.ORCA2_HOME = home;
+    process.env.ORCA_HOME = home;
   });
   afterEach(() => {
-    if (originalHome === undefined) delete process.env.ORCA2_HOME;
-    else process.env.ORCA2_HOME = originalHome;
+    if (originalHome === undefined) delete process.env.ORCA_HOME;
+    else process.env.ORCA_HOME = originalHome;
     rmSync(home, { recursive: true, force: true });
   });
 
@@ -566,7 +566,7 @@ describe("accounts and the provider they select", () => {
     return value;
   }
 
-  const keys = ["ORCA2_HOME", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "ANTHROPIC_CONFIG_DIR", "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS", "OPENAI_API_KEY", "OPENAI_ADMIN_KEY", "OPENAI_CUSTOM_HEADERS", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID"];
+  const keys = ["ORCA_HOME", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "ANTHROPIC_CONFIG_DIR", "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS", "OPENAI_API_KEY", "OPENAI_ADMIN_KEY", "OPENAI_CUSTOM_HEADERS", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID"];
   let original: Record<string, string | undefined>;
   let home: string;
   let mockFetch: ReturnType<typeof spyOn<typeof globalThis, "fetch">> | undefined;
@@ -574,7 +574,7 @@ describe("accounts and the provider they select", () => {
     original = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
     for (const key of keys) delete process.env[key];
     home = mkdtempSync(join(tmpdir(), "orca-accounts-"));
-    process.env.ORCA2_HOME = home;
+    process.env.ORCA_HOME = home;
     process.env.ANTHROPIC_CONFIG_DIR = join(home, "ant");
   });
   afterEach(() => {

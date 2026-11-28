@@ -173,7 +173,7 @@ export async function availablePlugins(directory: string | null, trusted: boolea
     } catch (error) { problems.push({ name: builtin.name, dir: builtin.dir, problem: errorMessage(error) }); }
   }
   const roots: { root: string; source: PluginSource }[] = [{ root: paths.plugins, source: "user" }];
-  if (trusted && directory !== null) roots.push({ root: join(directory, ".orca2", "plugins"), source: "repo" });
+  if (trusted && directory !== null) roots.push({ root: join(directory, ".orca", "plugins"), source: "repo" });
   const visited = new Set<string>();
   for (const { root, source } of roots) {
     const location = await realpath(root).catch(() => root);
@@ -185,7 +185,7 @@ export async function availablePlugins(directory: string | null, trusted: boolea
       if (plugins.has(name)) { problems.push({ name, dir, problem: `a plugin named ${name} is already loaded` }); continue; }
       if (source === "user" && !config.approved.includes(`${name}@${await pluginHash(dir)}`)) {
         const changed = config.approved.some(pin => pin.startsWith(`${name}@`));
-        problems.push({ name, dir, problem: changed ? `not approved (changed): run orca2 plugin update ${name}` : `not approved (new): run orca2 plugin enable ${name}` });
+        problems.push({ name, dir, problem: changed ? `not approved (changed): run orca plugin update ${name}` : `not approved (new): run orca plugin enable ${name}` });
         continue;
       }
       const loaded = await loadFolder(dir, name, source);

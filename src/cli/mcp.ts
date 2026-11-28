@@ -4,10 +4,10 @@ import { dirname } from "node:path";
 import { fail, ok, type Result } from "../config";
 import { disconnectServers, EXAMPLE, loginServer, logoutServer, readServers, signedIn, usableServer, withServer, type Entry } from "../core/mcp";
 
-export const MCP_USAGE = `orca2 mcp                 list the servers in ~/.orca2/mcp.json (creates the file if missing)
-  orca2 mcp test [name]     connect and count each server's tools
-  orca2 mcp login <name>    sign in to a url server in the browser
-  orca2 mcp logout <name>   forget that sign-in`;
+export const MCP_USAGE = `orca mcp                 list the servers in ~/.orca/mcp.json (creates the file if missing)
+  orca mcp test [name]     connect and count each server's tools
+  orca mcp login <name>    sign in to a url server in the browser
+  orca mcp logout <name>   forget that sign-in`;
 
 const given = (value: string | null | undefined): value is string => typeof value === "string" && value !== "";
 

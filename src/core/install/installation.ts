@@ -4,10 +4,10 @@ import { dirname, join } from "node:path";
 import { z } from "zod";
 import { errorCode, errorMessage, fail, ok, parseJson, type Result } from "../../config";
 
-export const BINARY = "orca2";
-const RECEIPT = ".orca2-install.json";
-const LOCK = ".orca2-install.lock";
-const KIND = "orca2-local-install-v1";
+export const BINARY = "orca";
+const RECEIPT = ".orca-install.json";
+const LOCK = ".orca-install.lock";
+const KIND = "orca-local-install-v1";
 const Receipt = z.object({ kind: z.string(), sha256: z.string() });
 const digest = (bytes: Uint8Array): string => new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
 

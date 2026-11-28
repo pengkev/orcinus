@@ -17,11 +17,11 @@ import { slug, workspaceFor } from "./worktree";
 import { z } from "zod";
 
 export function selfCommand(): string[] {
-  const forced = process.env.ORCA2_SELF;
+  const forced = process.env.ORCA_SELF;
   if (forced !== undefined && forced.length > 0) {
     const json = parseJson(forced);
     const command = json.ok ? z.array(z.string()).min(1).safeParse(json.data) : null;
-    if (command === null || !command.success) throw new Error("ORCA2_SELF must be a JSON list of strings (the command that runs orca2)");
+    if (command === null || !command.success) throw new Error("ORCA_SELF must be a JSON list of strings (the command that runs orca)");
     return command.data;
   }
   const script = process.argv[1];

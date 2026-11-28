@@ -27,5 +27,5 @@ const TERMINOLOGY = "Use the user's terminology for concepts and features. If an
 export const ROLE_PROMPTS: Record<Role, string> = { orchestrator: ORCHESTRATOR, worker: WORKER };
 
 export function rolePrompt(role: Role): string {
-  return `${ROLE_PROMPTS[role]}\n\n${TERMINOLOGY}\nFor orca2's CLI (plugins, conversations, bubbles), load the orca2 skill.`;
+  return `${ROLE_PROMPTS[role]}\n\n${TERMINOLOGY}\nFor orca's CLI (plugins, conversations, bubbles), load the orca skill.`;
 }

@@ -1,7 +1,7 @@
 export function pluginTemplate(name: string): Record<string, string> {
   const tool = name.replaceAll("-", "_");
   return {
-    "index.ts": `import type { Plugin } from "orca2/plugin";
+    "index.ts": `import type { Plugin } from "orca/plugin";
 
 const plugin: Plugin = {
   name: "${name}",

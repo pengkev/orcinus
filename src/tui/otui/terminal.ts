@@ -50,7 +50,7 @@ export function hexColor(hex: string): { r: number; g: number; b: number } | nul
 const size = (value: number | undefined, fallback: number): number => value !== undefined && value > 0 ? value : fallback;
 
 export function openTuiTerminal(launch: Launch = launchNative, stdin: Input = process.stdin, stdout: Output = process.stdout, proc: Proc = realProc): Result<PaintingTerminal> {
-  if (stdin.isTTY !== true || stdout.isTTY !== true) return fail("orca2 start needs a terminal; run it from an interactive shell");
+  if (stdin.isTTY !== true || stdout.isTTY !== true) return fail("orca start needs a terminal; run it from an interactive shell");
   return ok(new OpenTuiTerminal(launch, stdout, proc));
 }
 
