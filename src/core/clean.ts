@@ -5,7 +5,7 @@ import { errorMessage, paths } from "../config";
 import { ARCHIVE_DAYS, listBubbles, listPages, memoryNodes, purgeNotebook, removeBubble } from "./bubbles";
 import { listConversations, validId } from "./conversations";
 import { daemonPid } from "./daemon/channel";
-import { installedApp, PACKAGE, pruneBuildScratch, run, type Change } from "./install";
+import { installedApp, pruneBuildScratch, run, type Change } from "./install";
 import { listRuns, live } from "./runner/runs";
 import { archiveDue, purgeExpired } from "./retention";
 
@@ -68,7 +68,7 @@ async function collect(apply: boolean, step: (phase: string, done: number, total
   }
 
   step("build scratch", 0, 1);
-  changes.push(...await pruneBuildScratch(join(installedApp(homedir()), PACKAGE), apply));
+  changes.push(...await pruneBuildScratch(installedApp(homedir()), apply));
   return changes;
 }
 

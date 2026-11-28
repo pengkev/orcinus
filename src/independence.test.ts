@@ -9,7 +9,7 @@ function files(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap(entry => entry.isDirectory() ? files(join(dir, entry.name)) : entry.name.endsWith(".ts") ? [join(dir, entry.name)] : []);
 }
 
-test("every relative import stays inside v2", () => {
+test("every relative import stays inside the repository", () => {
   const outside: string[] = [];
   for (const file of files(join(ROOT, "src"))) {
     for (const match of readFileSync(file, "utf8").matchAll(IMPORT)) {

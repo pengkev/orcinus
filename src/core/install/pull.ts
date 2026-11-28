@@ -9,7 +9,6 @@ import { pruneBuildScratch } from "./storage";
 
 export const HARNESS_ORIGIN = "https://github.com/wabarurse/orca.git";
 export const installedApp = (home: string): string => join(home, ".orca2", ".runtime", "app");
-export const PACKAGE = "v2";
 
 export type PullOptions = { home: string; command: UpdateCommand; write: (text: string) => void };
 export type Pulled = { binary: string; from: string; to: string };
@@ -24,7 +23,7 @@ function updateEnvironment(app: string, home: string): Env {
 async function directory(path: string): Promise<Result<null>> {
   const found = await owned(path, true);
   if (!found.ok) return found;
-  return found.data === null ? fail(`missing harness installation at ${path}; install it first with: curl -fsSL https://raw.githubusercontent.com/wabarurse/orca/main/v2/install.sh | sh`) : ok(null);
+  return found.data === null ? fail(`missing harness installation at ${path}; install it first with: curl -fsSL https://raw.githubusercontent.com/wabarurse/orca/main/install.sh | sh`) : ok(null);
 }
 
 async function safeGitTree(path: string): Promise<Result<null>> {
@@ -90,7 +89,7 @@ export async function pullHarness(options: Partial<PullOptions> = {}): Promise<R
   const { home, command, write } = { ...defaults(), ...options };
   const located = await appDirectory(home);
   if (!located.ok) return located;
-  const app = located.data, pkg = join(app, PACKAGE), env = updateEnvironment(app, home);
+  const app = located.data, pkg = app, env = updateEnvironment(app, home);
   const gitPath = need("git"), bunPath = need("bun");
   if (!gitPath.ok) return gitPath;
   if (!bunPath.ok) return bunPath;

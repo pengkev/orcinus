@@ -50,7 +50,7 @@ JS
   mkdir -p -m 700 "$HOME/.orca2/.runtime"
   echo 'orca2 install: downloading the app…'
   GIT_TERMINAL_PROMPT=0 git clone --branch main --single-branch https://github.com/wabarurse/orca.git "$HOME/.orca2/.runtime/app"
-  cd "$HOME/.orca2/.runtime/app/v2"
+  cd "$HOME/.orca2/.runtime/app"
   bun install --frozen-lockfile
   bun run install:local
 
