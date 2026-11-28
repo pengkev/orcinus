@@ -6,12 +6,12 @@ import { basename, extname, join, relative } from "node:path";
 import { z } from "zod";
 import { errorMessage, fail, ok, parseJson, type Result } from "../../config";
 
-type Options = { home: string; dryRun: boolean; list: boolean };
+type Options = { home: string; homeGiven: boolean; dryRun: boolean; list: boolean };
 type FileRewrite = { path: string; count: number };
 type ColumnRewrite = { database: string; table: string; column: string; rows: number };
 type Plan = { from: string; to: string; prefixes: string[]; files: FileRewrite[]; columns: ColumnRewrite[]; worktrees: string[]; busy: string[] };
 
-const USAGE = "usage: bun run migrate-home [--dry-run] [--list] [--home <dir>]\n  renames <home>/.orca2 to <home>/.orca, rewrites the stored paths and repairs the git worktrees\n";
+const USAGE = "usage: bun run migrate-home [--dry-run] [--list] [--home <dir>]\n  renames <home>/.orca2 to <home>/.orca, rewrites the stored paths and repairs the git worktrees\n  refuses while an agent recorded in it is alive; without --home also while any orca2 process runs\n";
 const RECORD_EXTENSIONS = new Set([".json", ".jsonl", ".toml"]);
 const SQLITE_EXTENSIONS = new Set([".sqlite", ".db"]);
 const SKIPPED_TOP = new Set(["worktrees", "plugins", "plugin-drafts", "skills"]);
@@ -22,7 +22,7 @@ const LIVE_DAEMON = new Set(["idle", "turn"]);
 const PidRecord = z.object({ pid: z.number().int().nullable(), state: z.string() });
 
 function parseOptions(args: string[]): Result<Options> {
-  let home = homedir(), dryRun = false, list = false;
+  let home = homedir(), homeGiven = false, dryRun = false, list = false;
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
     if (arg === "--dry-run") dryRun = true;
@@ -31,10 +31,11 @@ function parseOptions(args: string[]): Result<Options> {
       const value = args[index + 1];
       if (value === undefined) return fail("--home needs a folder");
       home = value;
+      homeGiven = true;
       index++;
     } else return fail(`unknown argument: ${arg ?? ""}`);
   }
-  return ok({ home, dryRun, list });
+  return ok({ home, homeGiven, dryRun, list });
 }
 
 const escape = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -68,7 +69,7 @@ function recordPid(path: string, live: Set<string>): number | null {
   return alive(record.data.pid) ? record.data.pid : null;
 }
 
-function busyAgents(from: string, prefixes: string[], realHome: boolean): string[] {
+function busyAgents(from: string, prefixes: string[], defaultHome: boolean): string[] {
   const busy: string[] = [];
   const conversations = join(from, "conversations");
   const ids = existsSync(conversations) ? readdirSync(conversations) : [];
@@ -88,7 +89,7 @@ function busyAgents(from: string, prefixes: string[], realHome: boolean): string
     const pid = Number(match[1]), command = match[2] ?? "";
     if (pid === process.pid || command.includes("migrate-home")) continue;
     const program = basename(command.split(" ")[0] ?? "");
-    if (prefixes.some(prefix => command.includes(`${prefix}/`)) || (realHome && program === "orca2")) busy.push(`pid ${String(pid)}: ${command.slice(0, 120)}`);
+    if (prefixes.some(prefix => command.includes(`${prefix}/`)) || (defaultHome && program === "orca2")) busy.push(`pid ${String(pid)}: ${command.slice(0, 120)}`);
   }
   return busy;
 }
@@ -150,7 +151,7 @@ function plan(options: Options): Result<Plan> {
     } else if (SQLITE_EXTENSIONS.has(extension)) columns.push(...sqliteRewrites(path, prefixes, relative(from, path)));
   }
   const worktrees = linkedWorktrees(from).map(path => relative(from, path));
-  return ok({ from, to, prefixes, files, columns, worktrees, busy: busyAgents(from, prefixes, realpathSync(options.home) === realpathSync(homedir())) });
+  return ok({ from, to, prefixes, files, columns, worktrees, busy: busyAgents(from, prefixes, !options.homeGiven) });
 }
 
 function kind(path: string): string {
