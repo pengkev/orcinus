@@ -1,7 +1,0 @@
-// Bun Snapshot v1, https://bun.sh/docs/test/snapshots
-
-exports[`lowercase telemetry snapshot preserves project, agent, model and context identity 1`] = `
-"│ MyProject                                                                                        │
-│ view reviewer-MyTask · Provider-Model-ID · default · ctx ?/?                                     │
-└──────────────────────────────────────────────────────────────────────────────────────────────────┘"
-`;
