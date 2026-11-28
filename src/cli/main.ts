@@ -1,179 +1,162 @@
 #!/usr/bin/env bun
-import { assertLayout } from "../config";
-import { readProcess, superviseProcess, watchPRChecks } from "../core/data/processes";
-// orca / orca start [project] [directory]   open the TUI: one page per orchestrator (binds the original checkout;
-//                                         run inside a git repo to get an orchestrator for it)
-// orca msg <project> <text>        drop a message in the orchestrator's inbox
-// orca stop <project>             stop the project's orchestrator daemon (its tmux window); the TUI restarts it on its next open
-// orca pull                       update the dedicated harness clone from origin/main
-// orca mcp [test|login|logout] [name]                 the MCP servers in ~/.orca/mcp.json (see docs/MCP.md)
-// orca version                    print the package.json version
-// orca agent --project p --role r [--branch b] [--run id]   internal: what spawn (and the TUI, for the orchestrator daemon) runs
-// orca agent-exit --project p --role r --branch b --run id --code n   internal: notice after a non-zero exit (branch "" for the orchestrator)
+import { BUILD_ID, errorMessage, fail, ok, type Result } from "../config";
+import { conversationFor, listConversations, readConversation } from "../core/conversations";
+import { removeConversation } from "../core/lifecycle";
+import { runDaemon } from "../core/daemon/daemon";
+import { ensureDaemon, say, stopDaemon } from "../core/daemon/client";
+import { runHeadless } from "../core/headless";
+import { agentProcess } from "../core/process/agent";
+import { command as coreCommand } from "../core/commands";
+import { runCommand } from "./commands";
+import { runMcp } from "./mcp";
+import { agentGuide, BUBBLE_MERGE_USAGE, USAGE } from "./guide";
+import { runPlugin } from "./plugin";
+import { runSpans } from "./spans";
+import { listBubbles, mergeBubbles, removeUnusedBubble, renderMerge, setBubbleDirectory } from "../core/bubbles";
+import { runClean } from "./scripts/clean";
+import { pull } from "./scripts/pull";
+import { reloadRunningDaemons } from "../core/install";
 
-import { ghTaskPR } from "../core/data/tasks";
-import { askYes, cleanCommand, cleanStorage, pull, runMcp, terminalProgress } from "./scripts";
-import pkg from "../../package.json";
-import { afterExit, runAgent } from "../exec";
-import { put } from "../core/data/inbox";
-import { directories, repoHere, validProjectName } from "../core/data/projects";
-import { execution } from "../core/data/projects/lifecycle";
-import { existsSync } from "node:fs";
-import { paths, BUILD_ID, loadConfig, saveConfig } from "../config";
-import { daemonPid, reloadRunningDaemons, requireCurrentDaemon } from "../core/agent-loop/orc";
-import { cliCommand, sessionId } from "../core/tmux";
-import { ensureProject } from "../core/agent-loop/orc";
-import { createClientOrchestrator, daemonKeeper, ensureDaemon, stopDaemon } from "../core/agent-loop/orc";
-import type { Role } from "../protocol";
-import { App } from "../tui";
-import { openTuiTerminal } from "../tui/otui";
+const out = (text: string): void => { process.stdout.write(text); };
 
-const [cmd, ...rest] = process.argv.slice(2);
-if (["", "start", "startup", "msg", "stop", "agent", "agent-exit", "process-supervisor", "watch-pr-checks", "clean", "pull", "reload", "mcp"].includes(cmd ?? "")) assertLayout(paths.root);
-
-function flag(name: string): string | undefined {
-  const i = rest.indexOf(`--${name}`);
-  const value = i === -1 ? undefined : rest[i + 1];
-  return value?.startsWith("--") ? undefined : value;
+function option(args: string[], flag: string): string | null {
+  const at = args.indexOf(flag);
+  return at === -1 ? null : args[at + 1] ?? null;
 }
 
-function usage(error?: string): never {
-  const write = error ? console.error : console.log;
-  if (error) write(`orca: ${error}`);
-  write(`usage:
-  orca                            start for the repository in the current directory
-  orca start [project] [directory]
-  orca startup <conversation-name|--all>  choose conversations restored on startup
-  orca clean [--preview] [--yes] [--json]  delete eligible archived storage after asking; --preview lists without deleting, --yes skips the question
-  orca msg <project> <text>
-  orca stop <project>             stop its orchestrator daemon (workers keep running)
-  orca mcp [test [name] | login <name> | logout <name>]   the mcp servers in ~/.orca/mcp.json
-  orca version
-  orca pull                       update ~/.orca/.runtime/app from origin/main
-  orca help | --help
-  orca agent --project <name> --role <orchestrator|worker|reviewer> [--branch <name>] [--run <id>]
-  orca agent-exit --project <name> --role <worker|reviewer> --branch <name> --run <id> --code <n>`);
-  process.exit(error ? 1 : 0);
+async function ask(question: string): Promise<boolean> {
+  process.stdout.write(`${question} [y/N] `);
+  for await (const line of console) return /^y(es)?$/i.test(line.trim());
+  return false;
 }
 
-if (cmd !== "msg" && (rest.includes("--help") || rest.includes("-h"))) usage();
+async function conversationArg(args: string[]): Promise<Result<string>> {
+  const given = option(args, "--conversation") ?? process.env.ORCA_CONVERSATION ?? null;
+  if (given !== null) {
+    if (await readConversation(given) === null) return fail(`no conversation ${given}`);
+    return ok(given);
+  }
+  return ok((await conversationFor(process.cwd())).id);
+}
 
-switch (cmd) {
-  case "clean": {
-    // Keep old explicit flags as aliases, particularly --dry-run's non-destructive meaning.
-    if (rest.length > 3 || rest.some(arg => !["--preview", "--apply", "--dry-run", "--json", "--yes", "-y"].includes(arg))) usage("clean accepts --preview, --yes and --json (or legacy --dry-run / --apply)");
-    const apply = !rest.includes("--preview") && !rest.includes("--dry-run");
-    const yes = rest.includes("--yes") || rest.includes("-y");
-    const progress = terminalProgress(process.stderr, !!process.stderr.isTTY && !process.env.NO_COLOR);
-    if (rest.includes("--json")) {
-      if (apply && !yes) usage("clean --json cannot ask before removing: add --yes, or --preview to only list");
-      console.log(JSON.stringify(await cleanStorage(apply, undefined, progress), null, 2));
-      break;
-    }
-    const confirm = async (table: string) => { console.log(table); return askYes("Delete these? [y/N] ", process.stdin, process.stderr); };
-    console.log(await cleanCommand(apply, { colour: !!process.stdout.isTTY && !process.env.NO_COLOR, confirm: yes ? null : confirm, progress }));
-    break;
+function refuse(error: string): number {
+  process.stderr.write(`orca: ${error}\n`);
+  return 1;
+}
+
+export async function main(argv: string[]): Promise<number> {
+  const [command, ...args] = argv;
+  if (command === "-p" || command === "--print") {
+    const prompt = args[0];
+    if (prompt === undefined || prompt.length === 0) { out(`usage:\n  ${USAGE}\n`); return 2; }
+    return runHeadless({ prompt, json: args.includes("--json"), model: option(args, "--model"), cwd: option(args, "--cwd") ?? process.cwd(),
+      conversation: option(args, "--conversation"), bundle: option(args, "--bundle") ?? "orchestrator", yes: args.includes("--yes"), out, resolve: null });
   }
-  case "startup": {
-    if (rest.length !== 1) usage("startup requires a conversation name or --all");
-    const selected = await directories.selectStartupConversations(rest[0]!);
-    console.log(`startup will restore ${selected.length} conversation(s): ${selected.join(", ")}; other history is preserved`);
-    break;
+  if (command === "agent") {
+    const get = (flag: string): string => option(args, flag) ?? "";
+    return agentProcess({ conversation: get("--conversation"), agent: get("--agent"), run: get("--run"), bundle: get("--bundle"), branch: get("--branch"), cwd: get("--cwd"), fresh: args.includes("--fresh") });
   }
-  case "watch-pr-checks": {
-    const project = flag("project") ?? usage("missing process project");
-    const id = flag("process") ?? usage("missing process identity");
-    const record = await readProcess(project, id);
-    if (!record.prChecks || record.supervisorPid !== process.ppid) usage("PR watch requires its process supervisor");
-    const watch = record.prChecks;
-    process.exitCode = await watchPRChecks(watch, () => ghTaskPR(project, watch, { attached: true }));
-    break;
+  if (command === "daemon") {
+    return runDaemon({ conversation: option(args, "--conversation") ?? "", run: option(args, "--run") ?? "", exitWhenIdle: args.includes("--exit-when-idle"), model: option(args, "--model"), log: out });
   }
-  case "process-supervisor": {
-    const project = flag("project") ?? usage("missing process project");
-    const id = flag("process") ?? usage("missing process identity");
-    await superviseProcess(project, id, cliCommand());
-    break;
+  if (command === "msg") {
+    const text = args[0] ?? "";
+    if (text.length === 0) { out("usage: orca msg \"text\" [--conversation id]\n"); return 2; }
+    const picked = await conversationArg(args);
+    if (!picked.ok) return refuse(picked.error);
+    const conversation = picked.data;
+    await say(conversation, text, [], "steer");
+    const started = await ensureDaemon(conversation, null);
+    if (!started.ok) return refuse(started.error);
+    out(`sent to ${conversation}\n`);
+    return 0;
   }
-  case undefined:
-  case "start": {
-    if (rest.length > 2 || rest.some((arg) => arg.startsWith("-"))) usage("expected start [project] [directory]");
-    if (!process.stdin.isTTY || !process.stdout.isTTY) usage("start requires an interactive terminal");
-    const closing = new AbortController(); // quitting abandons a daemon launch still being confirmed
-    const app = new App({
-      term: openTuiTerminal(),
-      source: await repoHere(),
-      ensureDaemon: daemonKeeper({ signal: closing.signal }),
-      async openOrchestrator(project, url, write, _onInbox, tools) {
-        await ensureProject(project, url);
-        // A client of the project's orchestrator daemon: it runs no turn itself.
-        return createClientOrchestrator({ project, onRefresh: tools?.onRefresh, notice: tools?.notice ?? (line => write(`${line}\n`, true)),
-          write, onTool: tools?.onTool, onToolResult: tools?.onToolResult });
-      },
-    });
-    try { await app.run(rest[0], rest[1]); }
-    finally { closing.abort(); }
-    break;
+  if (command === "delete") {
+    const conversation = option(args, "--conversation");
+    if (conversation === null) { out("usage: orca delete --conversation <id>  (stops its agents, removes its folder, $ORCA_DATA and worktrees)\n"); return 2; }
+    const removed = await removeConversation(conversation, out);
+    if (!removed.ok) return refuse(removed.error);
+    out(`deleted ${conversation}\n`);
+    return 0;
   }
-  case "msg": {
-    const [project, ...words] = rest;
-    if (!project || words.length === 0) usage("expected msg <project> <text>");
-    const wasStopped = execution.stopped(project);
-    if (!wasStopped) await requireCurrentDaemon(project);
-    await put(project, "orchestrator", { from: "user", text: words.join(" ") });
-    if (wasStopped) await ensureDaemon(project);
-    break;
+  if (command === "bubbles") {
+    for (const b of await listBubbles()) out(`${b.id}  ${b.name.padEnd(20)} ${b.directory ?? "(no home folder)"}\n`);
+    return 0;
   }
-  case "stop": {
-    const [project, ...extra] = rest;
-    if (!project || extra.length || !validProjectName(project)) usage("expected stop <project>");
-    if (!existsSync(paths.project(project))) usage(`no project named ${project}`);
-    try {
-      const pid = await daemonPid(project);
-      await stopDaemon(project);
-      console.log(pid === undefined ? `${project}: no orchestrator daemon is running` : `${project}: orchestrator daemon (pid ${pid}) stopped`);
-    } catch (error) {
-      console.error(`orca stop: ${error instanceof Error ? error.message : String(error)}`);
-      process.exitCode = 1;
-    }
-    break;
+  if (command === "bubble" && args[0] === "merge" && option(args, "--dir") === null) {
+    const names = args.slice(1).filter(a => !a.startsWith("--")), unknown = args.slice(1).filter(a => a.startsWith("--") && a !== "--dry-run" && a !== "--force");
+    const [from, into] = names;
+    if (from === undefined || into === undefined || names.length !== 2 || unknown.length > 0) { out(`usage: ${BUBBLE_MERGE_USAGE}\n`); return 2; }
+    const dryRun = args.includes("--dry-run");
+    const merged = await mergeBubbles(from, into, { dryRun, force: args.includes("--force"), now: new Date().toISOString() });
+    if (!merged.ok) return refuse(merged.error);
+    out(renderMerge(merged.data, dryRun));
+    return 0;
   }
-  case "agent": {
-    const project = flag("project") ?? usage("missing required internal command flag");
-    const role = (flag("role") ?? usage("missing required internal command flag")) as Role;
-    if (!["orchestrator", "worker", "reviewer"].includes(role)) usage("invalid agent role");
-    process.exitCode = await runAgent({ project, role, branch: flag("branch"), run: flag("run") }, code => process.exit(code));
-    break;
+  if (command === "bubble" && args[0] === "remove" && option(args, "--dir") === null) {
+    const which = args[1];
+    if (which === undefined || args.length !== 2) { out("usage: orca bubble remove <name|id>\n"); return 2; }
+    const removed = await removeUnusedBubble(which);
+    if (!removed.ok) return refuse(removed.error);
+    out(`removed ${removed.data.name} (${removed.data.id})\n`);
+    return 0;
   }
-  case "agent-exit": {
-    const project = flag("project") ?? usage("missing required internal command flag");
-    const role = (flag("role") ?? usage("missing required internal command flag")) as Role;
-    if (!["orchestrator", "worker", "reviewer"].includes(role)) usage("invalid agent-exit role");
-    const branch = flag("branch") ?? usage("missing required internal command flag");
-    if (role === "orchestrator" ? branch !== "" : !branch) usage("agent-exit takes a task branch for workers and reviewers only");
-    const run = flag("run") ?? usage("missing required internal command flag");
-    const code = Number(flag("code") ?? usage("missing required internal command flag"));
-    if (!Number.isInteger(code) || code < 0 || code > 255) usage("invalid exit code");
-    await afterExit({ project, id: sessionId(role, branch), run, role, branch, cwd: process.cwd(), code });
-    break;
+  if (command === "bubble") {
+    const which = args[0], dir = option(args, "--dir");
+    if (which === undefined || which.startsWith("--") || dir === null) { out(`usage: orca bubble <name|id> --dir <folder>\n  ${BUBBLE_MERGE_USAGE}\n  orca bubble remove <name|id>\n`); return 2; }
+    const matches = (await listBubbles()).filter(b => b.id === which || b.name === which);
+    if (matches.length !== 1) return refuse(matches.length === 0 ? `no bubble ${which}` : `${matches.length} bubbles are named ${which}; use its id`);
+    const target = matches[0];
+    if (target === undefined) return refuse(`no bubble ${which}`);
+    const moved = await setBubbleDirectory(target.id, dir);
+    if (!moved.ok) return refuse(moved.error);
+    out(`${moved.data.name} → ${moved.data.directory ?? ""}\n`);
+    return 0;
   }
-  case "pull":
-    if (rest.length) usage("pull takes no arguments; it only updates ~/.orca/.runtime/app");
-    await pull();
-    break;
-  case "mcp": await runMcp(rest).catch(error => { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; }); break;
-  case "reload": // internal: orca pull starts it, detached, in the build it just installed
-    if (rest.length) usage("reload takes no arguments");
+  if (command === "spans") {
+    const named = args[0] !== undefined && !args[0].startsWith("-") ? args[0] : null;
+    const picked = named !== null ? ok(named) : await conversationArg(args);
+    if (!picked.ok) return refuse(picked.error);
+    return runSpans(picked.data, args.includes("--json"), out);
+  }
+  if (command === "daemon") {
+    if (args[0] !== "stop") { out("usage: orca daemon stop [--conversation id]\n"); return 2; }
+    const picked = await conversationArg(args.slice(1));
+    if (!picked.ok) return refuse(picked.error);
+    await stopDaemon(picked.data);
+    out("daemon stopped\n");
+    return 0;
+  }
+  if (command === "list") { for (const c of await listConversations()) out(`${c.id}  ${c.name.padEnd(16)} ${c.directory}\n`); return 0; }
+  if (command === "mcp") return runMcp(args, line => { out(`${line}\n`); });
+  if (command === "plugin") return runPlugin(args, out, ask, process.stdin.isTTY === true);
+  if (command === "clean") return runClean(args, out);
+  if (command === "pull") {
+    if (args.length > 0) { out("pull takes no arguments; it only updates ~/.orca/.runtime/app\n"); return 2; }
+    const colour = process.stdout.isTTY && process.env.NO_COLOR === undefined;
+    return pull({ write: text => process.stdout.write(text), isTTY: process.stdout.isTTY }, { write: text => process.stderr.write(text), isTTY: process.stderr.isTTY }, colour);
+  }
+  if (command === "reload") {
+    if (args.length > 0) { out("reload takes no arguments\n"); return 2; }
     await reloadRunningDaemons();
-    break;
-  case "version":
-    if (rest.length) usage("version takes no arguments");
-    console.log(`${pkg.version} (${BUILD_ID})`);
-    break;
-  case "help":
-  case "--help":
-  case "-h":
-    usage();
-  default:
-    usage(`unknown command: ${cmd}`);
+    return 0;
+  }
+  if (command === "skill") { out(await agentGuide(process.env.ORCA_CONVERSATION ?? null)); return 0; }
+  if (command === "version" || command === "--version") { out(`orca ${BUILD_ID}\n`); return 0; }
+  if (command === "help" || command === "--help" || command === "-h") { out(`usage:\n  ${USAGE}\n`); return 0; }
+  const core = command === undefined ? null : coreCommand(command);
+  if (core !== null) return runCommand(core, args, out, text => { process.stderr.write(text); });
+  if (command === undefined || command === "start" || !command.startsWith("-")) {
+    const { startTui } = await import("../tui/app");
+    return startTui(command === "start" ? args[0] ?? process.cwd() : command ?? process.cwd());
+  }
+  out(`unknown command ${command}\nusage:\n  ${USAGE}\n`);
+  return 2;
+}
+
+if (import.meta.main) {
+  main(process.argv.slice(2)).then(code => { process.exit(code); }, (error: unknown) => {
+    process.stderr.write(`orca: ${errorMessage(error)}\n`);
+    process.exit(1);
+  });
 }

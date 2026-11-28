@@ -1,7 +1,7 @@
 import { BoxRenderable, RGBA, ScrollBoxRenderable, StyledText, TextAttributes, TextRenderable, type MouseEvent, type RenderContext, type TextChunk } from "@opentui/core";
 import { CollapsiblePanelRenderable, CollapsibleRootRenderable, CollapsibleTriggerRenderable } from "@tuiparts/core/collapsible";
-import { linkAt, screens } from "../components";
-import { tabWindow } from "../header";
+import { linkAt, linkSpanAt, screens, underlineSpan, type LinkSpan } from "../components";
+import { tabWindow } from "../components";
 import { applySgr, styledRows } from "./ansi";
 
 export const COLOURS = {
@@ -15,7 +15,7 @@ export const COLOURS = {
   red: "#ffafaf",
   ink: "#1c1c1c",
   fin: "#eeeeee",
-} as const;
+};
 
 const { FIN_COLS, FIN_MIN_COLS } = screens;
 
@@ -23,7 +23,7 @@ const chunk = (text: string, fg: string, attributes = TextAttributes.NONE, bg: s
   __isChunk: true,
   text,
   fg: RGBA.fromHex(fg),
-  bg: bg === null ? undefined : RGBA.fromHex(bg),
+  ...(bg === null ? {} : { bg: RGBA.fromHex(bg) }),
   attributes,
 });
 
@@ -73,12 +73,14 @@ const sameRows = (a: string[], b: string[]): boolean => a === b || (a.length ===
 
 function sameItem(a: screens.ScreenItem, b: screens.ScreenItem): boolean {
   if (a.kind !== b.kind || a.key !== b.key || a.gap !== b.gap || !sameRows(a.rows, b.rows)) return false;
-  if (a.kind === "user" && b.kind === "user") return a.fill === b.fill;
+  if (a.kind === "user" && b.kind === "user") return a.fill === b.fill && a.open === b.open && a.more === b.more;
   if (a.kind !== "fold" || b.kind !== "fold") return true;
   return a.title === b.title && a.failed === b.failed && a.open === b.open && a.opens === b.opens;
 }
 
-export type ChatEvents = { action: (action: screens.ScreenAction) => void };
+export type ChatEvents = { action: (action: screens.ScreenAction) => void; now: () => number };
+
+export const SCROLL_HOLD_MS = 5000;
 
 export class ChatView {
   readonly root: BoxRenderable;
@@ -94,6 +96,8 @@ export class ChatView {
   private built: { key: string; item: Built }[] = [];
   private headerSig = "";
   private pressed: { x: number; y: number } | null = null;
+  private scrolledAt = Number.NEGATIVE_INFINITY;
+  private tailSig = "";
 
   constructor(private readonly ctx: RenderContext, private readonly events: ChatEvents) {
     this.root = new BoxRenderable(ctx, { flexDirection: "column", width: "100%", height: "100%" });
@@ -111,11 +115,20 @@ export class ChatView {
       contentOptions: { flexDirection: "column" },
       verticalScrollbarOptions: { visible: false },
     });
+    this.body.onMouseScroll = () => { this.hold(); };
     this.tail = new TextRenderable(ctx, { content: "", wrapMode: "none", selectable: true });
     this.welcome = new BoxRenderable(ctx, { flexGrow: 1, justifyContent: "center", alignItems: "center", visible: false });
     this.welcomeArt = new TextRenderable(ctx, { content: "", wrapMode: "none", fg: COLOURS.muted });
     this.welcome.add(this.welcomeArt);
-    this.footer = new TextRenderable(ctx, { content: "", wrapMode: "none", flexShrink: 0, selectable: true });
+    this.footer = new TextRenderable(ctx, { content: "", wrapMode: "none", flexShrink: 0, selectable: false });
+    this.footer.onMouseDown = (event: MouseEvent) => { this.footerMouse("down", event); };
+    this.footer.onMouseDrag = (event: MouseEvent) => { this.footerMouse("drag", event); };
+    this.footer.onMouseUp = (event: MouseEvent) => { this.footerMouse("up", event); };
+    this.footer.onMouseDragEnd = (event: MouseEvent) => { this.footerMouse("up", event); };
+    this.footer.onMouseScroll = (event: MouseEvent) => {
+      const direction = event.scroll?.direction;
+      if (direction === "up" || direction === "down") this.events.action({ kind: "wheel", dir: direction === "up" ? -1 : 1, row: event.y - this.footer.y });
+    };
     this.body.add(this.tail);
     this.root.add(this.header);
     this.root.add(this.body);
@@ -136,16 +149,26 @@ export class ChatView {
     this.body.marginBottom = this.ctx.height >= 8 ? 1 : 0;
   }
 
-  /** The footer's rows as last shown; OpenTUI's own height reads the previous layout until the next render. */
+  private footerMouse(phase: "down" | "drag" | "up", event: MouseEvent): void {
+    if (event.button !== 0) return;
+    this.events.action({ kind: "input", phase, row: event.y - this.footer.y, col: event.x - this.footer.x });
+  }
+
   footerRows(): number {
     return this.footerHeight;
   }
 
   scroll(by: "up" | "down" | "page-up" | "page-down" | "home" | "end"): void {
     const page = Math.max(1, this.body.height - 1);
+    if (by === "end") { this.scrolledAt = Number.NEGATIVE_INFINITY; this.body.stickyScroll = true; } else this.hold();
     if (by === "home") this.body.scrollTo(0);
     else if (by === "end") this.body.scrollTo(this.body.scrollHeight);
     else this.body.scrollBy(by === "up" ? -1 : by === "down" ? 1 : by === "page-up" ? -page : page);
+  }
+
+  private hold(): void {
+    this.scrolledAt = this.events.now();
+    this.body.stickyScroll = false;
   }
 
   private showHeader(header: screens.ScreenHeader | null, cols: number): void {
@@ -158,7 +181,6 @@ export class ChatView {
     if (sig === this.headerSig) return;
     this.headerSig = sig;
     for (const child of this.info.getChildren()) child.destroyRecursively();
-    // The tabs that fit beside the fin, shifted so the active one always shows; "…" marks the ones left out.
     const labels = header.tabs.map(tab => tab.active ? ` ${tab.label} ` : tab.busy ? `${tab.label} •` : tab.label);
     const active = Math.max(0, header.tabs.findIndex(tab => tab.active));
     const [start, end] = tabWindow(labels, active, Math.max(1, cols - 4 - (wide ? FIN_COLS : 0)));
@@ -194,6 +216,12 @@ export class ChatView {
       for (const entry of next) this.body.insertBefore(entry.item.node, this.tail);
     }
     this.built = next;
+    const tailSig = tail.join("\n");
+    if ((!same || tailSig !== this.tailSig) && !this.body.stickyScroll && this.events.now() - this.scrolledAt >= SCROLL_HOLD_MS) {
+      this.body.stickyScroll = true;
+      this.body.scrollTo(Number.MAX_SAFE_INTEGER);
+    }
+    this.tailSig = tailSig;
     this.tail.content = styledRows(tail);
     this.tail.visible = tail.length > 0;
   }
@@ -201,13 +229,25 @@ export class ChatView {
   private build(item: screens.ScreenItem): BoxRenderable {
     const box = new BoxRenderable(this.ctx, { flexDirection: "column", marginTop: item.gap ? 1 : 0, flexShrink: 0 });
     if (item.kind === "rows") box.add(this.rows(item.rows));
-    else if (item.kind === "user") box.add(this.user(item.rows, item.fill));
+    else if (item.kind === "user") box.add(this.user(item));
     else box.add(this.fold(item));
     return box;
   }
 
   private rows(rows: string[]): TextRenderable {
     const text = new TextRenderable(this.ctx, { content: styledRows(rows), wrapMode: "none", selectable: true });
+    let hovered: { row: number; span: LinkSpan } | null = null;
+    const hover = (next: { row: number; span: LinkSpan } | null): void => {
+      if (next?.row === hovered?.row && next?.span.start === hovered?.span.start && next?.span.url === hovered?.span.url) return;
+      hovered = next;
+      text.content = styledRows(next === null ? rows : rows.map((row, i) => i === next.row ? underlineSpan(row, next.span) : row));
+    };
+    text.onMouseMove = (event: MouseEvent) => {
+      const index = event.y - text.y, row = rows[index];
+      const span = row === undefined ? undefined : linkSpanAt(row, event.x - text.x);
+      hover(span === undefined ? null : { row: index, span });
+    };
+    text.onMouseOut = () => { hover(null); };
     text.onMouseDown = (event: MouseEvent) => { this.pressed = { x: event.x, y: event.y }; };
     text.onMouseUp = (event: MouseEvent) => { this.click(event, () => {
       const row = rows[event.y - text.y];
@@ -218,16 +258,23 @@ export class ChatView {
     return text;
   }
 
-  private user(rows: string[], fill: string | null): BoxRenderable {
+  private user(item: Extract<screens.ScreenItem, { kind: "user" }>): BoxRenderable {
     const line = new BoxRenderable(this.ctx, { flexDirection: "row", justifyContent: "flex-end", marginY: 1, flexShrink: 0 });
-    const block = new BoxRenderable(this.ctx, { backgroundColor: fillColour(fill) ?? COLOURS.surface, paddingX: 2, paddingY: 1, width: "78%", flexShrink: 0 });
-    block.add(new TextRenderable(this.ctx, { content: rows.join("\n"), fg: COLOURS.text, wrapMode: "word", selectable: true }));
+    const block = new BoxRenderable(this.ctx, { backgroundColor: fillColour(item.fill) ?? COLOURS.surface, paddingX: 2, paddingY: 1, width: "78%", flexShrink: 0 });
+    block.add(new TextRenderable(this.ctx, { content: item.rows.join("\n"), fg: COLOURS.text, wrapMode: "word", selectable: true }));
+    if (item.more > 0) {
+      const label = item.open ? "▾ show less" : `▸ ${item.more} more line${item.more === 1 ? "" : "s"}`;
+      const toggle = new TextRenderable(this.ctx, { content: styled([chunk(label, COLOURS.muted)]), wrapMode: "none" });
+      toggle.onMouseDown = (event: MouseEvent) => { this.pressed = { x: event.x, y: event.y }; };
+      toggle.onMouseUp = (event: MouseEvent) => { this.click(event, () => { this.hold(); this.events.action({ kind: "toggle", key: item.key }); }); };
+      block.add(toggle);
+    }
     line.add(block);
     return line;
   }
 
   private fold(item: Extract<screens.ScreenItem, { kind: "fold" }>): CollapsibleRootRenderable {
-    const root = new CollapsibleRootRenderable(this.ctx, { flexDirection: "column", open: item.open, onOpenChange: () => { this.events.action({ kind: "toggle", key: item.key }); } });
+    const root = new CollapsibleRootRenderable(this.ctx, { flexDirection: "column", open: item.open, onOpenChange: () => { this.hold(); this.events.action({ kind: "toggle", key: item.key }); } });
     const head = new BoxRenderable(this.ctx, { flexDirection: "row" });
     const trigger = new CollapsibleTriggerRenderable(this.ctx, { store: root.store, flexDirection: "row" });
     trigger.add(new TextRenderable(this.ctx, { content: styled([chunk(item.open ? "▾ " : "▸ ", COLOURS.faint), chunk(item.title, COLOURS.muted)]), wrapMode: "none" }));

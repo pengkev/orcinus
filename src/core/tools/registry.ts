@@ -1,43 +1,78 @@
-// What a tool is and which tools each role gets. The implementations are
-// mounted in mount.ts; every tool file imports its types from here.
-
 import type { ImageBlockParam, TextBlockParam, Tool as ApiTool } from "@anthropic-ai/sdk/resources/messages";
+import type { Links } from "../plugins/types";
 import type { Provider } from "../../api";
 import type { RequestSettings } from "../../api/model";
-import type { Role, ImageRef } from "../../protocol";
+import type { Role } from "../types";
+import type { GuardRule } from "./bash/guard";
+import type { Result } from "../../config";
 
-export interface ToolContext {
-  /** Trusted TUI handoff only; never populated from model tool arguments. */
-  userFeedback?: { inputId: string; attachments: ImageRef[] };
-  /** Execution generation that admitted this run; a resumed conversation cannot revive it. */
-  executionEpoch?: string;
-  callId?: string;
-  signal?: AbortSignal;
-  /** Exact supervised run; not a branch-derived task identity. */
-  run?: string;
-  /** Snapshot that produced this tool call; never re-resolve mid-batch. */
-  selected?: { model: string; provider: Provider; settings?: RequestSettings };
-  project: string;
+export type AgentInfo = {
+  agent: string;
   role: Role;
-  branch?: string;
-  cwd: string;
-}
+  bundle: string;
+  branch: string;
+  state: "starting" | "running" | "reported" | "exited" | "failed" | "stopped";
+  pid: number | null;
+  runner: string;
+  startedAt: string;
+  endedAt: string | null;
+  log: string;
+  lastTool: string | null;
+};
 
-/** What a tool returns: text, or text with scoped image blocks (`read` of an
- * image; references into the project image store, never bytes). */
+export type SpawnRequest = { bundle: string; branch: string; brief: string; fresh: boolean; images: string[]; runner: string | null };
+
+export type Runtime = {
+  spawn: (request: SpawnRequest) => Promise<AgentInfo>;
+  agents: () => Promise<AgentInfo[]>;
+  stop: (agent: string) => Promise<string>;
+  show: (agent: string) => Promise<string>;
+  confirm: (question: string) => Promise<boolean>;
+};
+
+export type ToolContext = {
+  conversation: string;
+  agent: string;
+  role: Role;
+  branch: string | null;
+  cwd: string;
+  data: string;
+  trusted: boolean;
+  pluginSkills: string[];
+  guard: GuardRule[];
+  callId: string;
+  signal: AbortSignal;
+  model: string;
+  provider: Provider;
+  settings: RequestSettings | null;
+  runtime: Runtime;
+  links: Links;
+};
+
 export type ToolResult = string | (TextBlockParam | ImageBlockParam)[];
 
-/** `R` narrows the result; most tools return text. Collections of tools are `Tool<ToolResult>`. */
-export interface Tool<R extends ToolResult = string> {
+export type Tool = {
   spec: ApiTool;
-  /** Explicit independence contract; omitted tools are ordering barriers. */
-  parallel?: (input: Record<string, unknown>) => boolean;
-  run(input: Record<string, unknown>, ctx: ToolContext): Promise<R>;
+  parallel: (input: Record<string, unknown>) => boolean;
+  run: (input: Record<string, unknown>, ctx: ToolContext) => Promise<ToolResult>;
+};
+
+export const CORE_TOOLS: Record<Role, string[]> = {
+  orchestrator: ["bash", "read", "subagent", "inbox", "memory", "notebook", "behavior", "skill", "web_search", "mcp"],
+  worker: ["bash", "read", "write", "edit", "inbox", "memory", "notebook", "skill", "web_search", "mcp"],
+};
+
+export const CORE_TOOL_NAMES = ["bash", "read", "write", "edit", "subagent", "inbox", "memory", "notebook", "behavior", "skill", "web_search", "mcp"];
+
+export class ToolRefusal extends Error {
+  readonly rule: string;
+  constructor(rule: string, text: string) {
+    super(text);
+    this.rule = rule;
+  }
 }
 
-// Which tools each role gets. The set is deliberately small. `history` is orchestrator-only by owner decision.
-export const toolsFor: Record<Role, string[]> = {
-  orchestrator: ["bash", "read", "write", "edit", "process", "sandbox", "context", "remember", "skill", "runtime", "spawn", "inbox", "web_search", "task", "history", "memory", "notebook", "mcp"],
-  worker: ["bash", "read", "write", "edit", "process", "sandbox", "skill", "inbox", "web_search", "task", "memory", "notebook", "mcp"],
-  reviewer: ["bash", "read", "write", "edit", "process", "sandbox", "skill", "inbox", "web_search", "task", "memory", "notebook", "mcp"],
-};
+export function settled<T>(result: Result<T>): T {
+  if (!result.ok) throw new Error(result.error);
+  return result.data;
+}

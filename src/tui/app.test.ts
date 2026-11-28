@@ -1,1168 +1,571 @@
-import { appFixture } from "../test/app-fixture";
-import { readProjectState, writeProjectState } from "../config";
-import { describe, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, realpathSync, rmSync } from "node:fs";
-import { join } from "node:path";
-import type { Orchestrator } from "../core/agent-loop/orc/orchestrator";
-import { ensureBubble, peekBubble } from "../core/data/bubbles";
-import { directories } from "../core/data/projects";
-import { displayName, newProjectName, setDisplayName } from "../core/data/projects/registry";
-import { loadConfig, paths } from "../config/config";
-import { AGENTS_TICK_MS, App, type Clock, type ToolEvents } from "./app";
-import { historyRows } from "./conversation/lines";
-import { text as said } from "../test/fake-provider";
-import { message } from "../core/tools/message";
-import { dim } from "./components/text";
-import { Calls } from "./conversation/tools";
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { main } from "../cli/main";
+import { loadConfig, saveConfig } from "../config";
+import { ensureBubble, readBubble } from "../core/bubbles";
+import { COMMANDS, type Run } from "../core/commands";
+import { askUser, pendingConfirms } from "../core/confirm";
+import { createConversation, readConversation } from "../core/conversations";
+import { pending } from "../core/inbox";
+import { registerBuiltins } from "../core/plugins";
+import { setTrust } from "../core/trust";
+import { tempHome } from "../test/home";
+import { EXAMPLE, runnerPlugin } from "../test/plugins";
+import { App } from "./app";
+import { type Key, type screens, selectionMarks, type Terminal } from "./components";
+import { pickHint, pickKey, pickRows, pickStart, type PickState } from "./pick";
+import { renderWork } from "./work";
 
-const { home, screenErrors, USER_BG, strip, raw, fakeTerm, bodyStart, bodyRows, selectedTab, clickRow, fakeOrchestrators, settle, NO_REPLY_WINDOW, until, projectList } = appFixture();
+describe("the app", () => {
+  const home = tempHome("tui");
 
-describe("tui app", () => {
-  test("orca welcome stays static until submission; then the header's fin swims while busy", async () => {
-    const term = fakeTerm(100, 40), fake = fakeOrchestrators();
-    let now = 0, publish!: () => void, finish!: () => void;
-    const publishing = new Promise<void>(resolve => { publish = resolve; });
-    const finishing = new Promise<void>(resolve => { finish = resolve; });
-    const ticks = new Set<() => void>();
-    const clock: Clock = { now: () => now, every: fn => { ticks.add(fn); return () => { ticks.delete(fn); }; } };
-    const app = new App({ term, clock, pollMs: 100_000, agents: async () => [], watchdog: async () => {}, merges: async () => {},
-      openOrchestrator: async (...args) => {
-        const orch = await fake.openOrchestrator(args[0], args[1], args[2], args[3]);
-        return { ...orch, say: async (...input) => { await publishing; await orch.say(...input); }, turn: async () => { await orch.turn(); await finishing; return []; } };
-      },
+  function fakeTerminal() {
+    const keys: ((key: Key) => void)[] = [];
+    const acts: ((action: screens.ScreenAction) => void)[] = [];
+    const handed: string[][] = [];
+    const state: { screen: screens.Screen | null } = { screen: null };
+    const terminal: Terminal = { cols: 100, rows: 30, write() {}, onKey: cb => { keys.push(cb); }, onResize() {}, open() {}, close() {}, eraseOnExit() {},
+      show: screen => { state.screen = screen; }, scroll() {}, onAction: cb => { acts.push(cb); }, selection: () => "", signal: () => true, answersStatus: () => false, handOver: async argv => { handed.push(argv); return 0; } };
+    const press = async (...list: Key[]): Promise<void> => { for (const key of list) { for (const cb of keys) cb(key); await Bun.sleep(20); } };
+    const type = async (text: string): Promise<void> => { await press(...[...text].map(ch => ({ name: "char", text: ch }))); };
+    const text = (): string => {
+      const s = state.screen;
+      if (s === null) return "";
+      const plain = (rows: string[]): string => Bun.stripANSI(rows.join("\n"));
+      return s.kind === "page" ? plain(s.rows) : plain([...s.items.flatMap(i => i.kind === "fold" ? [i.title, ...i.rows] : i.rows), ...s.tail, ...s.footer]);
+    };
+    const shows = async (wanted: string, ms = 1000): Promise<string> => {
+      for (let waited = 0; waited < ms && !text().includes(wanted); waited += 20) await Bun.sleep(20);
+      return text();
+    };
+    const dismiss = async (): Promise<void> => { if ((await shows("bubble for this chat", 300)).includes("bubble for this chat")) await press({ name: "escape" }); };
+    const act = async (action: screens.ScreenAction): Promise<void> => { for (const cb of acts) cb(action); await Bun.sleep(20); };
+    return { terminal, press, type, text, shows, act, dismiss, screen: (): screens.Screen | null => state.screen };
+  }
+
+  async function app(dir: string) {
+    const t = fakeTerminal();
+    const started: string[] = [];
+    const stopped: string[] = [];
+    const exits: number[] = [];
+    const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, ensureDaemon: async c => { started.push(c); return { ok: true, data: 0 }; }, clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {},
+      stopAgents: async c => { stopped.push(c); return []; }, exit: code => { exits.push(code); } });
+    await a.start();
+    await t.dismiss();
+    return { ...t, app: a, started, stopped, exits };
+  }
+
+  describe("tui", () => {
+    test("Enter sends input to the orchestrator, shown at once in the chat while nothing runs; Tab queues it for after the work; Esc takes the newest back", async () => {
+      await setTrust(home.path(), false);
+      const t = await app(home.path());
+      await t.type("hello");
+      await t.press({ name: "enter" });
+      await t.type("later");
+      await t.press({ name: "tab" });
+      const id = t.app.conversationId();
+      const queued = (await pending(id, "orchestrator")).map(i => `${i.message.delivery}:${i.message.text}`);
+      expect(queued).toEqual(["steer:hello", "steer:later"]);
+      expect(t.started.length).toBeGreaterThan(0);
+      await t.app.poll();
+      expect(t.text()).not.toContain("queued");
+      const screen = t.screen();
+      expect(screen?.kind === "chat" ? screen.items.filter(item => item.kind === "user").map(item => item.rows.join(" ")) : []).toEqual(["hello", "later"]);
+      await t.press({ name: "escape" });
+      expect((await pending(id, "orchestrator")).map(i => i.message.text)).toEqual(["hello"]);
+      expect(t.text()).toContain("› later");
+      t.app.stop();
     });
-    const exitWrites: string[] = [], write = term.write.bind(term);
-    term.write = s => { exitWrites.push(s); write(s); };
-    const running = app.run("orca-welcome");
-    const header = () => term.display.screen().slice(0, bodyStart(term)).join("\n");
-    try {
-      await until(() => app.frame().welcome === true && term.screen().includes("########"));
-      expect(header()).not.toContain("#");
-      expect(app.page!.lines).toEqual([]);
-      expect(ticks.size).toBe(0);
-      const art = bodyRows(term).filter(row => /#/.test(row));
-      term.type("first prompt"); now = 1200; app.draw();
-      await settle();
-      expect(bodyRows(term).filter(row => /#/.test(row))).toEqual(art);
-      term.type("\r");
-      await until(() => app.page!.sent.length === 1 && header().includes("orca-welcome") && !bodyRows(term).some(row => row.includes("#")));
-      expect(app.frame().welcome).toBe(false);
-      expect(bodyRows(term).join("\n")).not.toContain("#");
-      expect(app.page!.lines).toEqual([]); // still waiting for inbox publication
-      publish();
-      await until(() => app.page!.busy && app.page!.lines.length > 0);
-      await settle();
-      const before = header(); now = 2400; ticks.forEach(tick => tick());
-      await until(() => header() !== before); // the fin animates while the selected conversation is busy
-      expect(header()).toContain("#");
-      expect(bodyRows(term).join("\n")).not.toContain("#");
-      finish();
-      await until(() => !app.page!.busy && ticks.size === 0);
-      await app.openPage("orca-fresh");
-      await until(() => app.frame().welcome === true);
-      app.active = 0; app.reprint();
-      await until(() => app.frame().welcome === false && header().includes("orca-welcome") && !bodyRows(term).some(row => row.includes("#")));
-      expect(app.page!.lines.map(raw).join("\n")).not.toContain("#");
-    } finally { publish(); finish(); app.quit(); await running; }
-    expect(strip(exitWrites.join(""))).not.toContain("#"); // no decoration in exit replay
-  });
 
-  test("closing pages and quitting dispose idle background memory without cancelling idle projects", async () => {
-    const term = fakeTerm(), fake = fakeOrchestrators(), disposed: string[] = [], cancelled: string[] = [];
-    const app = new App({ term, pollMs: 100_000, openOrchestrator: async (...args) => ({
-      ...await fake.openOrchestrator(args[0], args[1], args[2], args[3]), dispose: () => { disposed.push(args[0]); }, cancel: () => { cancelled.push(args[0]); },
-    }) });
-    const running = app.run("memory-first");
-    try {
-      await until(() => !!app.page);
-      await app.openPage("memory-second");
-      app.closePage();
-      expect(disposed).toEqual(["memory-second"]);
-    } finally { app.quit(); await running; }
-    expect(disposed).toEqual(["memory-second", "memory-first"]);
-    expect(cancelled).toEqual([]);
-  });
+    test("a new folder opens without a trust question; a plugin tab, its count and its command work", async () => {
+      registerBuiltins([EXAMPLE]);
+      await saveConfig({ plugins: ["example"] });
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-folder-"));
+      const t = fakeTerminal();
+      const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, ensureDaemon: async () => ({ ok: true, data: 0 }), clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {} });
+      await a.start();
+      await t.dismiss();
+      expect(t.text()).not.toContain("Trust ");
+      await t.type("/pin buy milk");
+      await t.press({ name: "enter" });
+      await a.refresh();
+      expect(t.text()).toContain("1 pin");
+      await t.press({ name: "a", ctrl: true });
+      expect(t.text()).toContain("[Agents]");
+      await t.press({ name: "tab" });
+      expect(t.text()).toContain("[Pins]");
+      expect(t.text()).toContain("buy milk");
+      a.stop();
+    });
 
-  test("opens a page per project, types to its orchestrator and shows replies", async () => {
-    const term = fakeTerm();
-    const orchs = fakeOrchestrators();
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000 });
-    const running = app.run("alpha");
-    await until(() => !!app.page);
-    expect(term.opened).toBe(true);
-    expect(orchs.opened).toEqual([{ project: "alpha", url: undefined }]);
-    term.type("build it\r");
-    await until(() => orchs.said.alpha?.length === 1);
-    expect(orchs.said.alpha).toEqual(["build it"]);
-    await until(() => ["build it", "alpha says hi", "worker-x done"].every((t) => term.screen().includes(t)));
-    term.type("/quit\r");
-    await running;
-    expect(term.closed).toBe(true);
-  });
+    test("/effort and /fast open v1's menus: the current choice marked and selected, Enter saves it for the chat and the header shows it", async () => {
+      await saveConfig({ model: "claude-opus-5-5" });
+      const t = await app(home.path());
+      await t.type("/effort");
+      await t.press({ name: "enter" });
+      const menu = await t.shows("effort for claude-opus-5-5");
+      expect(menu).toContain("↑↓ enter   esc cancels");
+      expect(menu).toMatch(/❯ ● default/);
+      await t.press({ name: "down" }, { name: "down" }, { name: "enter" });
+      await t.shows("effort for claude-opus-5-5: medium");
+      const account = (): string => { const s = t.screen(); return s !== null && s.kind === "chat" ? s.header?.account ?? "" : ""; };
+      expect(account()).toContain("claude-opus-5-5 · medium");
+      const id = t.app["conversation"].id;
+      expect((await readConversation(id))?.effort).toBe("medium");
+      await t.type("/effort");
+      await t.press({ name: "enter" });
+      expect(await t.shows("❯ ● medium")).toContain("❯ ● medium");
+      await t.press({ name: "escape" });
+      await t.type("/fast");
+      await t.press({ name: "enter" });
+      expect(await t.shows("❯ ● off")).toContain("fast mode for claude-opus-5-5");
+      await t.press({ name: "down" }, { name: "enter" });
+      await t.shows("fast for claude-opus-5-5: on");
+      expect(account()).toContain("claude-opus-5-5 · medium · fast");
+      expect((await readConversation(id))?.fast).toBe(true);
+      await t.type("/effort turbo");
+      await t.press({ name: "enter" });
+      expect(await t.shows("unsupported")).toContain("effort turbo is unsupported for claude-opus-5-5");
+      await saveConfig({ model: "claude-sonnet-5-5" });
+    });
 
-  test("ctrl+n starts orch-xxxx at once; ctrl+h and ctrl+l switch pages", async () => {
-    const term = fakeTerm();
-    const orchs = fakeOrchestrators();
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000 });
-    const running = app.run("alpha");
-    await until(() => !!app.page);
-    term.press({ name: "n", ctrl: true });
-    await until(() => app.pages.length === 2);
-    expect(orchs.opened[1]!.project).toMatch(/^orch-[a-z0-9]{4}$/);
-    expect(orchs.opened[1]!.url).toBe(paths.repo("alpha"));
-    expect(app.page!.project).toBe(orchs.opened[1]!.project);
-    await until(() => term.screen().includes("/rename <name> to rename"));
-    expect(app.page!.lines).toEqual([]); // a transient note above the composer, not conversation
+    test("/login offers the providers and waits for the browser sign-in, Esc cancels it; with no accounts /accounts says so", async () => {
+      const t = await app(home.path());
+      await t.type("/login");
+      await t.press({ name: "enter" });
+      expect(await t.shows("sign in   (/login")).toMatch(/❯ anthropic/);
+      await t.press({ name: "enter" });
+      const waiting = await t.shows("waiting for login");
+      expect(waiting).toContain("http://localhost:53692/login/");
+      expect(waiting).toContain("esc cancels");
+      await t.press({ name: "escape" });
+      expect(await t.shows("login cancelled")).not.toContain("waiting for login");
+      await t.type("/login gemini");
+      await t.press({ name: "enter" });
+      await t.shows("/login: usage: login anthropic|openai");
+      await t.type("/accounts");
+      await t.press({ name: "enter" });
+      expect(await t.shows("no accounts")).toContain("/accounts: no accounts; login signs in");
+    });
 
-    term.type("\x08"); // Ctrl+H
-    expect(app.page!.project).toBe("alpha");
-    expect(strip(app.frame().inputArea!.lines.join("\n"))).not.toContain("/rename");
-    term.type("\x0c"); // Ctrl+L
-    expect(app.page!.project).toBe(orchs.opened[1]!.project);
-    term.type("\x0c"); // wraps around
-    expect(app.page!.project).toBe("alpha");
-    term.type("\x1b[1;5C"); // Ctrl+Right does nothing
-    expect(app.page!.project).toBe("alpha");
+    test("every runnable slash command and its orca CLI command call the same table entry with the same arguments", async () => {
+      const t = await app(home.path());
+      const id = t.app.conversationId();
+      const calls: string[] = [];
+      const saved = new Map<string, Run | null>(COMMANDS.map(c => [c.name, c.run]));
+      for (const c of COMMANDS) if (c.run !== null) c.run = async (args, ctx) => { calls.push(`${c.name} ${args.join(",")} ${(await ctx.conversation()).ok ? "chat" : "none"}`); return { ok: true, data: `ran ${c.name}` }; };
+      const write = process.stdout.write.bind(process.stdout);
+      try {
+        for (const c of COMMANDS.filter(x => x.run !== null && x.name !== "kill")) {
+          process.stdout.write = (): boolean => true;
+          try { expect(await main([c.name, "arg", "--conversation", id])).toBe(0); } finally { process.stdout.write = write; }
+          await t.type(`/${c.name} arg`);
+          await t.press({ name: "enter" });
+          await t.shows(`ran ${c.name}`);
+        }
+        process.stdout.write = (): boolean => true;
+        try { expect(await main(["kill", "--conversation", id])).toBe(0); } finally { process.stdout.write = write; }
+        await t.type("/kill");
+        await t.press({ name: "enter" });
+        await Bun.sleep(100);
+      } finally { for (const c of COMMANDS) c.run = saved.get(c.name) ?? null; }
+      const runnable = COMMANDS.filter(c => c.run !== null && c.name !== "kill").map(c => c.name);
+      expect(calls).toEqual([...runnable.flatMap(name => [`${name} arg chat`, `${name} arg chat`]), "kill  chat", "kill  chat"]);
+      expect(t.app["quitting"]).toBe(true);
+    });
 
-    void app.openPage("beta", "git@example.com:b.git");
-    await until(() => app.page?.project === "beta");
-    expect(orchs.opened[2]).toEqual({ project: "beta", url: "git@example.com:b.git" });
-    app.closePage();
-    await until(() => app.pages.length === 2);
-    expect(app.pages.map((p) => p.project)).toEqual(["alpha", orchs.opened[1]!.project]);
-    term.press({ name: "c", ctrl: true });
-    expect(term.closed).toBe(false);
-    term.press({ name: "c", ctrl: true });
-    await running;
-  });
+    test("Ctrl+C runs the shared stop and keeps the app; a second Ctrl+C within the window runs kill and quits; after it, the next counts as a first", async () => {
+      const t = await app(home.path());
+      const calls: string[] = [];
+      const saved = new Map<string, Run | null>(COMMANDS.map(c => [c.name, c.run]));
+      for (const c of COMMANDS) if (c.name === "stop" || c.name === "kill") c.run = async () => { calls.push(c.name); return { ok: true, data: c.name === "stop" ? "nothing is running" : "stopped" }; };
+      try {
+        await t.press({ name: "c", ctrl: true });
+        expect(await t.shows("Ctrl+C again")).toContain("nothing is running · Ctrl+C");
+        expect(t.app["quitting"]).toBe(false);
+        t.app["lastCtrlC"] = Number.NEGATIVE_INFINITY;
+        await t.press({ name: "c", ctrl: true });
+        expect(t.app["quitting"]).toBe(false);
+        await t.press({ name: "c", ctrl: true });
+        await Bun.sleep(100);
+      } finally { for (const c of COMMANDS) c.run = saved.get(c.name) ?? null; }
+      expect(calls).toEqual(["stop", "stop", "kill"]);
+      expect(t.app["quitting"]).toBe(true);
+      expect(t.exits).toEqual([0]);
+    });
 
-  test("model lifecycle daemon notices do not split live App tool groups", async () => {
-    const term = fakeTerm(180), fake = fakeOrchestrators();
-    let events!: ToolEvents;
-    const app = new App({ term, pollMs: 100_000, openOrchestrator: async (p, url, write, inbox, tools) => {
-      events = tools!;
-      return fake.openOrchestrator(p, url, write, inbox);
-    } });
-    const running = app.run("lifecycle-notices");
-    const diagnostic = (stage: string) => `[model request] openai/gpt-6-astra ${stage}; started 2026-10-27T00:00:00Z; updated 2026-10-27T00:00:08Z`;
-    const finish = (id: string) => {
-      events.onTool({ id, name: "bash", input: { command: `echo ${id}` } });
-      events.onToolResult({ id, ok: true, text: "ok" });
-    };
-    try {
-      await until(() => !!app.page);
-      finish("one");
-      for (const stage of ["preparing", "provider-wait", "completed", "error", "aborted"]) {
-        events.notice!(diagnostic(stage));
-        expect(strip(app.frame().inputArea!.lines.join("\n"))).not.toContain(diagnostic(stage));
-        expect(app.page!.lines).toHaveLength(1);
-      }
-      finish("two");
-      await until(() => term.screen().includes("▸ 2 tool calls · bash ×2"));
-      expect(app.page!.lines).toHaveLength(2);
-      for (const notice of [
-        "model request failed (timeout); retrying: attempt 2, nextRetryAt tomorrow",
-        "background compaction failed; original history kept: unknown task in memory"]) {
-        events.notice!(notice);
-        expect(strip(app.frame().inputArea!.lines.join("\n"))).toContain(notice);
-        expect(strip(historyRows(app.page!.lines, 180).join("\n"))).not.toContain(notice);
-      }
-    } finally { app.quit(); await running; }
-  });
+    test("a command that takes no arguments runs only alone in the composer; with more it keeps the draft and says so, in the TUI and the CLI", async () => {
+      const t = await app(home.path());
+      const id = t.app.conversationId();
+      const calls: string[] = [];
+      const saved = new Map<string, Run | null>(COMMANDS.map(c => [c.name, c.run]));
+      for (const c of COMMANDS) if (c.run !== null) c.run = async args => { calls.push(`${c.name} ${args.join(",")}`); return { ok: true, data: `ran ${c.name}` }; };
+      const cases: { typed: string; ran: string | null }[] = [
+        { typed: "/kill sdfsdfsdff", ran: null },
+        { typed: "/stop now", ran: null },
+        { typed: "/clear-chat please", ran: null },
+        { typed: "/close later", ran: null },
+        { typed: "/help me", ran: null },
+        { typed: "/stop", ran: "stop " },
+        { typed: "/rename new name", ran: "rename new,name" },
+      ];
+      try {
+        for (const { typed, ran } of cases) {
+          calls.length = 0;
+          await t.type(typed);
+          await t.press({ name: "enter" });
+          await Bun.sleep(50);
+          expect(calls).toEqual(ran === null ? [] : [ran]);
+          expect(t.app["composer"].text).toBe(ran === null ? typed : "");
+          if (ran === null) expect(t.text()).toContain(`${typed.split(" ")[0] ?? ""} takes no arguments`);
+          t.app["input"].setValue("");
+        }
+        expect(t.app["quitting"]).toBe(false);
+        const err = process.stderr.write.bind(process.stderr);
+        process.stderr.write = (): boolean => true;
+        try { expect(await main(["kill", "extra", "--conversation", id])).toBe(2); } finally { process.stderr.write = err; }
+        expect(calls).toEqual([]);
+      } finally { for (const c of COMMANDS) c.run = saved.get(c.name) ?? null; }
+    });
 
-  test("status notes are one transient row above the composer: replaced by the next, cleared by the next key but not scrolling or the mouse, per page, never conversation", async () => {
-    const term = fakeTerm(40);
-    const orchs = fakeOrchestrators();
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000 });
-    const running = app.run("notes");
-    await until(() => !!app.page);
-    const page = app.page!;
-    const above = () => app.frame().inputArea!.lines;
-    app.note("first note");
-    expect(above()[0]).toBe(dim("first note"));
-    expect(page.lines).toEqual([]);
-    await until(() => term.screen().includes("first note"));
-    app.note(`long ${"x".repeat(60)}\nsecond row`);
-    expect(above().filter(row => strip(row).includes("long"))).toHaveLength(1); // one row, cut with an ellipsis
-    expect(Bun.stringWidth(above()[0]!)).toBe(40);
-    expect(strip(above()[0]!)).toEndWith("…");
-    expect(strip(above().join("\n"))).not.toContain("first note");
-    term.press({ name: "wheelup" }); term.press({ name: "pagedown" }); term.press({ name: "mousedown", x: 1, y: 1 }); term.press({ name: "mouseup", x: 1, y: 1 });
-    expect(strip(above()[0]!)).toContain("long xxx");
-    term.type("a");
-    expect(strip(above().join("\n"))).not.toContain("long xxx");
-    expect(app.input.text).toBe("a");
-    await settle();
-    expect(term.screen()).not.toContain("long xxx");
-    expect(page.lines).toEqual([]);
-    // A background page's note waits for that page, and the active page's keys leave it alone.
-    term.press({ name: "n", ctrl: true });
-    await until(() => app.pages.length === 2 && strip(above().join("\n")).includes("/rename <name> to rename"));
-    app.note("for notes", page);
-    term.type("b");
-    expect(strip(above().join("\n"))).not.toContain("/rename");
-    term.type("\x08"); // Ctrl+H back to the first page
-    expect(app.page).toBe(page);
-    expect(above()[0]).toBe(dim("for notes"));
-    await app.refreshSessions(); // a re-sync neither keeps nor clears a note: it is not a page notice
-    expect(above()[0]).toBe(dim("for notes"));
-    expect(app.pages.flatMap(p => p.lines)).toEqual([]);
-    app.quit();
-    await running;
-  });
+    test("orca clear-chat clears the view of a running TUI; a TUI opened later shows the chat again", async () => {
+      const t = await app(home.path());
+      const id = t.app.conversationId();
+      await t.app["transcript"].append({ type: "message", inbox: [], message: { role: "assistant", content: "before the clear" } });
+      t.app["lastSlow"] = Number.NEGATIVE_INFINITY;
+      await t.app.poll();
+      expect(await t.shows("before the clear")).toContain("before the clear");
+      const write = process.stdout.write.bind(process.stdout);
+      process.stdout.write = (): boolean => true;
+      try { expect(await main(["clear-chat", "--conversation", id])).toBe(0); } finally { process.stdout.write = write; }
+      t.app["lastSlow"] = Number.NEGATIVE_INFINITY;
+      await t.app.poll();
+      await t.app.poll();
+      expect(t.text()).not.toContain("before the clear");
+      t.app.stop();
+      await Bun.sleep(5);
+      const later = await app(home.path());
+      expect(await later.shows("before the clear")).toContain("before the clear");
+      later.app.stop();
+    });
 
-  test("/rename sets a display name only, at any time, and refuses names in use", async () => {
-    mkdirSync(join(home, "projects", "named", "repo"), { recursive: true });
-    mkdirSync(join(home, "projects", "taken", "repo"), { recursive: true });
-    const term = fakeTerm(200);
-    const orchs = fakeOrchestrators();
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000 });
-    const running = app.run("named");
-    await until(() => !!app.page);
-    const page = app.page!;
-    const orch = page.orch;
-    page.busy = true; // mid-turn
-    term.type("/rename login page\r");
-    await until(() => term.screen().includes("named → login page"));
-    expect(page.lines.map(raw).join("\n")).not.toContain("named → login page"); // a transient note, not conversation
-    expect(page.project).toBe("named");
-    expect(page.name).toBe("login page");
-    expect(page.orch).toBe(orch); // not reopened
-    expect(orchs.opened.map((o) => o.project)).toEqual(["named"]);
-    expect(existsSync(join(home, "projects", "named", "repo"))).toBe(true);
-    expect(readProjectState("named", "name")).toBe("login page");
-    await until(() => selectedTab(term) === "login page"); // the selected tab
-    expect(await displayName("named")).toBe("login page");
+    test("a model, effort or fast change made through the CLI shows in a running TUI's header on its next poll", async () => {
+      await saveConfig({ model: "claude-opus-5-5" });
+      const t = await app(home.path());
+      const id = t.app.conversationId();
+      const header = (): string => { const s = t.screen(); return s !== null && s.kind === "chat" ? s.header?.account ?? "" : ""; };
+      const write = process.stdout.write.bind(process.stdout);
+      process.stdout.write = (): boolean => true;
+      try {
+        expect(await main(["effort", "high", "--conversation", id])).toBe(0);
+        expect(await main(["fast", "on", "--conversation", id])).toBe(0);
+      } finally { process.stdout.write = write; }
+      t.app["lastSlow"] = Number.NEGATIVE_INFINITY;
+      await t.app.poll();
+      expect(header()).toContain("claude-opus-5-5 · high · fast");
+      expect(t.app["conversation"].effort).toBe("high");
+      await saveConfig({ model: "claude-sonnet-5-5" });
+      t.app.stop();
+    });
 
-    term.type("/rename taken\r");
-    await until(() => term.screen().includes("another project is already called taken"));
-    await setDisplayName("taken", "shown");
-    term.type("/rename shown\r");
-    await until(() => term.screen().includes("another project is already called shown"));
-    expect(page.name).toBe("login page");
-    page.busy = false;
-    app.quit();
-    await running;
+    test("/mux is a core command: it offers plain and the enabled runner plugins and saves runner", async () => {
+      registerBuiltins([runnerPlugin("tmux")]);
+      await saveConfig({ plugins: ["tmux"], runner: "plain" });
+      const t = await app(home.path());
+      await t.type("/mux rex");
+      await t.press({ name: "enter" });
+      expect(await t.shows("unknown runner rex")).toContain("unknown runner rex; choose plain, tmux");
+      await t.type("/mux tmux");
+      await t.press({ name: "enter" });
+      expect((await loadConfig()).runner).toBe("tmux");
+      expect(await t.shows("new agents start in tmux")).toContain("new agents start in tmux");
+      await t.type("/mux");
+      await t.press({ name: "enter" });
+      const menu = await t.shows("runner for new agents");
+      expect(menu).toMatch(/❯ ● tmux/);
+      expect(menu).toContain("  plain");
+      await t.press({ name: "escape" });
+      await saveConfig({ plugins: [], runner: "plain" });
+      t.app.stop();
+    });
 
-    // Reopened later, the page shows its display name.
-    const again = new App({ term: fakeTerm(), openOrchestrator: fakeOrchestrators().openOrchestrator, pollMs: 100_000 });
-    const running2 = again.run("named");
-    await until(() => again.page?.name === "login page");
-    again.quit();
-    await running2;
-  });
+    test("a plugin hook's question is shown and answered from the TUI", async () => {
+      const t = await app(home.path());
+      const id = t.app.conversationId();
+      const answer = askUser(id, "worker-x", "deploy to staging?", new AbortController().signal, 5000);
+      await Bun.sleep(50);
+      await t.app.poll();
+      expect(t.text()).toContain("worker-x asks: deploy to staging?");
+      await t.press({ name: "char", text: "y" });
+      expect(await answer).toBe(true);
+      expect(await pendingConfirms(id)).toEqual([]);
+      t.app.stop();
+    });
 
-  test("commands work while viewing an agent; plain text is addressed to that agent", async () => {
-    const term = fakeTerm();
-    const orchs = fakeOrchestrators();
-    const feedback: string[] = [];
-    const app = new App({ term, feedback: async (project, agent, text) => { feedback.push(`${project}/${agent}: ${text}`); return `delivered to ${agent}`; }, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000 });
-    const running = app.run("viewer");
-    await until(() => !!app.page);
-    const page = app.page!;
-    let left = 0;
-    const view = { name: "worker-x", lines: [] as string[], leave: () => { left++; }, live: false, calls: new Calls() };
-    page.view = view;
-    term.type("/help\r");
-    await until(() => !!app.frame().help);
-    expect(view.lines).toEqual([]);
-    term.press({ name: "escape" });
-    term.type("hello\r");
-    await until(() => feedback.length === 1);
-    expect(feedback).toEqual(["viewer/worker-x: hello"]);
-    expect(orchs.said.viewer).toEqual([]);
-    term.type("/rename viewed\r");
-    await until(() => page.name === "viewed");
-    await app.openPage("beta");
-    term.type("\x08"); // back to viewer
-    term.press({ name: "escape" }); // esc leaves the agent view
-    await until(() => left === 1);
-    page.view = null;
-    app.closePage();
-    await until(() => app.pages.length === 1);
-    app.quit();
-    await running;
-  });
+    test("Up/Down recall earlier input (messages and commands) only from an empty composer; over typed text they only move the cursor", async () => {
+      const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-history-")));
+      await Bun.sleep(50);
+      await t.press({ name: "escape" });
+      const composer = (): string => t.text().split("\n").filter(line => line.includes("› ")).join("\n");
+      await t.type("one");
+      await t.press({ name: "enter" });
+      await t.type("/nope");
+      await t.press({ name: "enter" });
+      await t.press({ name: "up" });
+      expect(composer()).toContain("› /nope");
+      await t.press({ name: "up" });
+      expect(composer()).toContain("› one");
+      await t.press({ name: "down" });
+      expect(composer()).toContain("› /nope");
+      await t.press({ name: "down" });
+      expect(composer()).not.toContain("/nope");
+      expect(composer()).not.toContain("one");
+      await t.type("draft");
+      await t.press({ name: "up" });
+      expect(composer()).toContain("› draft");
+      await t.press({ name: "char", text: "!" });
+      expect(composer()).toContain("› !draft");
+      await t.press({ name: "end" }, { name: "enter", shift: true }, { name: "char", text: "x" }, { name: "up" }, { name: "char", text: "?" });
+      expect(composer()).toContain("› !?draft");
+      await t.press({ name: "down" }, { name: "down" });
+      expect(composer()).not.toContain("/nope");
+      t.app.stop();
+    });
 
-  test("commands work while signing in; /login does not start a second one; queued text runs when it ends", async () => {
-    const term = fakeTerm();
-    const orchs = fakeOrchestrators();
-    let finish!: () => void;
-    let logins = 0;
-    const login = async () => { logins++; await new Promise<void>((r) => (finish = r)); return "signed in"; };
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000, login });
-    const running = app.run("signer");
-    await until(() => !!app.page);
-    term.type("/login claude\r");
-    await until(() => app.loggingIn);
-    term.type("/login claude\r");
-    await until(() => term.screen().includes("already signing in"));
-    expect(logins).toBe(1);
-    term.type("/rename signing\r");
-    await until(() => app.page!.name === "signing");
-    term.type("/help\r");
-    await until(() => !!app.frame().help);
-    term.press({ name: "escape" });
-    term.type("hi\r");
-    await until(() => term.screen().includes("queued; runs after sign-in"));
-    expect(orchs.said.signer).toEqual([]); // held back until sign-in succeeds
-    await Bun.sleep(30);
-    expect(term.screen()).not.toContain("signer says hi"); // the turn waits for sign-in
-    await app.openPage("beta2");
-    term.type("\x08");
-    expect(app.page!.project).toBe("signer");
-    finish(); // no poll runs (pollMs is huge): login() starts the queued turn itself
-    await until(() => term.screen().includes("signer says hi"));
-    expect(orchs.said.signer).toEqual(["hi"]);
-    expect(app.loggingIn).toBe(false);
-    app.quit();
-    await running;
-  });
+    test("Shift+Enter (or Alt+Enter) adds a new line in the composer instead of sending", async () => {
+      const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-newline-")));
+      await Bun.sleep(50);
+      await t.press({ name: "escape" });
+      const id = t.app.conversationId();
+      await t.type("first");
+      await t.press({ name: "enter", shift: true });
+      await t.type("second");
+      await t.press({ name: "enter", alt: true });
+      await t.type("third");
+      expect(await pending(id, "orchestrator")).toEqual([]);
+      await t.press({ name: "enter" });
+      expect((await pending(id, "orchestrator")).map(i => i.message.text)).toEqual(["first\nsecond\nthird"]);
+      t.app.stop();
+    });
 
+    test("a tab action's pick shows every option on the work page with the selection highlighted; j moves it, Enter sends it, a digit picks at once, Esc cancels", async () => {
+      registerBuiltins([EXAMPLE]);
+      await saveConfig({ plugins: ["example"] });
+      const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-pick-")));
+      await Bun.sleep(50);
+      await t.press({ name: "escape" });
+      await t.type("/pin first");
+      await t.press({ name: "enter" });
+      await t.press({ name: "a", ctrl: true }, { name: "tab" });
+      expect(await t.shows("[Pins]")).toContain("first");
+      await t.press({ name: "char", text: "b" });
+      const shown = await t.shows("who pinned p1?");
+      expect(shown).toContain("❯ 1 ● user");
+      expect(shown).toContain("  2   agent");
+      expect(shown).toContain("1-2 picks   esc cancels");
+      const screen = t.screen();
+      expect(screen?.kind === "page" ? screen.rows.filter(r => r.includes(selectionMarks().on)).map(r => Bun.stripANSI(r)) : []).toEqual(["❯ 1 ● user"]);
+      await t.press({ name: "char", text: "j" });
+      expect(await t.shows("❯ 2   agent")).toContain("  1 ● user");
+      await t.press({ name: "enter" });
+      expect(await t.shows("p1 pinned by agent")).not.toContain("who pinned p1?");
+      await t.press({ name: "char", text: "b" });
+      expect(await t.shows("❯ 2 ● agent")).toContain("who pinned p1?");
+      await t.press({ name: "escape" });
+      expect(t.text()).not.toContain("who pinned p1?");
+      await t.press({ name: "char", text: "b" });
+      await t.shows("who pinned p1?");
+      await t.press({ name: "char", text: "1" });
+      expect(await t.shows("p1 pinned by user")).toContain("user");
+      await saveConfig({ plugins: [] });
+      t.app.stop();
+    });
 
+    test("a plugin tab archives with a (rows move under a closed Archived heading), Enter opens it, u restores, A archives all after y", async () => {
+      registerBuiltins([EXAMPLE]);
+      await saveConfig({ plugins: ["example"] });
+      const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-archive-")));
+      await Bun.sleep(50);
+      await t.press({ name: "escape" });
+      for (const text of ["/pin first", "/pin second"]) { await t.type(text); await t.press({ name: "enter" }); }
+      await t.press({ name: "a", ctrl: true }, { name: "tab" });
+      expect(await t.shows("[Pins]")).toContain("second");
+      await t.press({ name: "char", text: "a" });
+      expect(await t.shows("Archived (1)")).toContain("▸ Archived (1)");
+      expect(t.text()).toContain("archived first");
+      expect(t.text().split("\n").filter(line => line.includes("first") && !line.includes("archived first") && !line.startsWith("──"))).toEqual([]);
+      await t.press({ name: "down" }, { name: "enter" });
+      expect(await t.shows("▾ Archived (1)")).toContain("▾ Archived (1)");
+      await t.press({ name: "down" }, { name: "char", text: "u" });
+      expect(await t.shows("restored first")).not.toContain("Archived (");
+      await t.press({ name: "char", text: "A" });
+      expect(t.text()).toContain("archive all 2 on this tab?");
+      await t.press({ name: "char", text: "y" });
+      expect(await t.shows("Archived (2)")).toContain("▾ Archived (2)");
+      await saveConfig({ plugins: [] });
+      t.app.stop();
+    });
 
-  test("text queued during a sign-in that fails is dropped, not run", async () => {
-    const term = fakeTerm(200);
-    const orchs = fakeOrchestrators();
-    let fail!: (err: Error) => void;
-    const login = () => new Promise<string>((_, reject) => (fail = reject));
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 20, login });
-    const running = app.run("failer");
-    await until(() => !!app.page);
-    term.type("/login claude\r");
-    await until(() => app.loggingIn);
-    term.type("one\r");
-    term.type("two\r");
-    await until(() => app.frame().queued?.texts.length === 2);
-    fail(new Error("denied"));
-    await until(() => term.screen().includes("sign-in failed; dropped 2 queued message(s)"));
-    expect(app.page!.lines).toEqual([]); // Failure feedback replaces the prior status.
-    await Bun.sleep(60); // polls run, but nothing was queued in the inbox
-    expect(orchs.said.failer).toEqual([]);
-    expect(term.screen()).not.toContain("failer says hi");
-    app.quit();
-    await running;
-  });
+    test("a finished selection is copied to the clipboard and a clicked link opens in the browser; only web and mail links open", async () => {
+      const copied: string[] = [], opened: string[] = [];
+      const t = fakeTerminal();
+      const a = new App({ terminal: t.terminal, directory: mkdtempSync(join(tmpdir(), "orca-tui-copy-")), now: () => 0, ensureDaemon: async () => ({ ok: true, data: 0 }),
+        clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async text => { copied.push(text); return { ok: true, data: null }; },
+        pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async url => { opened.push(url); return { ok: true, data: null }; }, open: async () => {}, stopAgents: async () => [], exit: () => {} });
+      await a.start();
+      await Bun.sleep(50);
+      await t.press({ name: "escape" });
+      await t.act({ kind: "copy", text: "hello there" });
+      expect(copied).toEqual(["hello there"]);
+      expect(await t.shows("copied 11 characters")).toContain("copied 11 characters");
+      await t.act({ kind: "link", url: "https://github.com/wabarurse/orca/pull/1" });
+      expect(opened).toEqual(["https://github.com/wabarurse/orca/pull/1"]);
+      await t.act({ kind: "link", url: "file:///etc/passwd" });
+      expect(opened.length).toBe(1);
+      expect(await t.shows("not opened")).toContain("not opened: file:///etc/passwd");
+      a.stop();
+    });
 
-  test("ctrl+n asks which bubble to join once one exists: New bubble is the default, another row attaches", async () => {
-    const term = fakeTerm();
-    const orchs = fakeOrchestrators();
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000 });
-    const running = app.run("alpha");
-    await until(() => !!app.page);
-    const bubble = await ensureBubble("alpha", "agent notes");
-    term.press({ name: "n", ctrl: true });
-    await until(() => term.screen().includes("● New bubble"));
-    expect(term.screen()).toContain("agent notes · 1 conversation");
-    term.press({ name: "enter" });
-    await until(() => term.screen().includes("/rename <name> to rename"));
-    expect(peekBubble(app.page!.project)).toBeNull();
-    term.press({ name: "n", ctrl: true });
-    await until(() => app.pages.length === 3 && term.screen().includes("● New bubble"));
-    term.press({ name: "down" });
-    term.press({ name: "enter" });
-    await until(() => term.screen().includes("joined bubble agent notes"));
-    expect(peekBubble(app.page!.project)).toBe(bubble.id);
-    expect(app.page!.lines).toEqual([]);
-    app.quit(); await running;
-  });
+    test("a new chat offers New bubble (created at once, named after the folder, shown in the top bar), this folder's bubbles, and No bubble (which memory cannot undo)", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-newbubble-"));
+      const t = fakeTerminal();
+      const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, ensureDaemon: async () => ({ ok: true, data: 0 }), clipboard: async () => ({ ok: false, error: "clipboard is empty." }),
+        copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {} });
+      await a.start();
+      expect(await t.shows("bubble for this chat")).toContain("No bubble (no shared memory)");
+      await t.press({ name: "enter" });
+      expect(t.text()).toContain(`name the new bubble: ${basename(dir)}`);
+      await t.press({ name: "enter" });
+      await Bun.sleep(50);
+      const first = await readConversation(a.conversationId());
+      const made = first === null || first.bubble === null ? null : await readBubble(first.bubble);
+      expect(made?.name).toBe(basename(dir));
+      expect(made?.directory).toBe(dir);
+      await a.refresh();
+      const header = (): string => { const screen = t.screen(); return screen?.kind === "chat" && screen.header !== null ? screen.header.bubble ?? "" : ""; };
+      expect(header()).toBe(`bubble ${basename(dir)}`);
 
-  test("ctrl+n ids never match another project's display name", async () => {
-    mkdirSync(join(home, "projects", "shown-id", "repo"), { recursive: true });
-    await setDisplayName("shown-id", "foo");
-    const term = fakeTerm(200);
-    const orchs = fakeOrchestrators();
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000 });
-    const running = app.run("clash");
-    await until(() => !!app.page);
-    await app.openPage("shown-id");
-    expect(app.page!.name).toBe("foo");
+      await t.press({ name: "n", ctrl: true });
+      expect(await t.shows("bubble for the new chat")).toContain(basename(dir));
+      await t.press({ name: "down" }, { name: "down" }, { name: "enter" });
+      await Bun.sleep(50);
+      const none = await readConversation(a.conversationId());
+      expect(none?.noBubble).toBe(true);
+      expect(none?.bubble).toBeNull();
+      await a.refresh();
+      expect(header()).toBe("no bubble");
+      const ensured = await ensureBubble(a.conversationId());
+      expect(ensured.ok ? "" : ensured.error).toContain("this chat has no bubble");
+      a.stop();
+    });
 
-    // Ctrl+N skips an orch-xxxx another project displays as.
-    const first = newProjectName([], () => 0.5);
-    await setDisplayName("shown-id", first);
-    app.page!.name = first;
-    const rolls = [0.5, 0.25];
-    const random = Math.random;
-    Math.random = () => rolls.shift() ?? random();
-    try {
-      term.press({ name: "n", ctrl: true });
-      await until(() => app.pages.length === 3);
-    } finally { Math.random = random; }
-    expect(app.page!.project).toMatch(/^orch-/);
-    expect(app.page!.project).not.toBe(first);
-    app.quit();
-    await running;
-  });
+    test("each open chat keeps its own draft: switching tabs saves the one and restores the other, a new tab starts empty", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-drafts-"));
+      await createConversation(dir, null);
+      await createConversation(dir, null);
+      const t = await app(dir);
+      const composer = (): string => { const screen = t.screen(); return screen?.kind === "chat" ? Bun.stripANSI(screen.footer.join("\n")) : ""; };
+      await t.type("first draft");
+      await t.press({ name: "left" }, { name: "l", ctrl: true });
+      expect(composer()).not.toContain("first draft");
+      await t.type("second");
+      await t.press({ name: "h", ctrl: true });
+      expect(composer()).toContain("› first draft");
+      await t.type("!");
+      expect(composer()).toContain("› first draf!t");
+      await t.press({ name: "l", ctrl: true });
+      expect(composer()).toContain("› second");
+      t.app.stop();
+    });
 
-  test("ctrl+x echoes parsed keys until esc", async () => {
-    const term = fakeTerm();
-    const orchs = fakeOrchestrators();
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000 });
-    const running = app.run("alpha");
-    await until(() => !!app.page);
-    term.press({ name: "x", ctrl: true });
-    await until(() => app.keyEcho && term.screen().includes("press keys; esc ends"));
-    term.type("\x1b[44;5u");
-    await until(() => term.screen().includes('{"name":",","ctrl":true}'));
-    term.press({ name: "escape" });
-    await until(() => !app.keyEcho && !term.screen().includes('{"name":",","ctrl":true}'));
-    expect(app.keyEcho).toBe(false);
-    expect(app.pages.length).toBe(1); // the chord was echoed, not acted on
-    app.quit();
-    await running;
-  });
-
-  test("the screen is bare until /help", async () => {
-    const term = fakeTerm(200);
-    const orchs = fakeOrchestrators();
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000 });
-    const running = app.run("alpha");
-    await until(() => !!app.page);
-    expect(term.screen()).not.toContain("/model");
-    term.type("/help\r");
-    await until(() => !!app.frame().help);
-    const help = app.frame().help!.lines.join("\n");
-    expect(app.page!.lines).toEqual([]);
-    for (const cmd of ["ctrl+x", "/rename <name>", "/quit", "ctrl+a/t/q/g/p/b", "/model", "/accounts", "/login claude|codex"]) expect(help).toContain(cmd);
-    for (const gone of ["/keys", "/new", "/close", "/agents"]) expect(help).not.toContain(gone);
-    expect(help).not.toContain("/back");
-    app.quit();
-    await running;
-  });
-
-  test("startup restores the remembered conversations", async () => {
-    mkdirSync(join(home, "projects", "p1", "repo"), { recursive: true });
-    mkdirSync(join(home, "projects", "p2", "repo"), { recursive: true });
-    directories.rememberConversations(["p1", "p2"]);
-    const term = fakeTerm();
-    const orchs = fakeOrchestrators();
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000 });
-    const running = app.run();
-    await until(() => ["p1", "p2"].every((n) => app.pages.some((p) => p.project === n)));
-    app.quit();
-    await running;
-  });
-
-  test("startup and ctrl+n use the original directory; later startup reuses its bound project", async () => {
-    const term = fakeTerm(200);
-    const orchs = fakeOrchestrators();
-    const repo = join(home, "original");
-    await Bun.$`git init -q -b main ${repo}`.quiet();
-    const source = realpathSync(repo);
-    mkdirSync(paths.repo("raven"), { recursive: true });
-    directories.rememberConversations(["raven"], "raven");
-    let launches = 0;
-    const app = new App({ term, ensureDaemon: async () => { launches++; }, openOrchestrator: async (...args) => {
-      const orch = await orchs.openOrchestrator(args[0], args[1], args[2], args[3]);
-      if (args[1] === source) writeProjectState(args[0], "repository", { version: 1, directory: source, branch: "main", worktreeId: crypto.randomUUID() });
-      return orch;
-    }, pollMs: 100_000, source });
-    const running = app.run();
-    await until(() => !!app.page?.project.startsWith("orch-"));
-    expect(app.pages).toHaveLength(1);
-    expect(orchs.opened).toHaveLength(1);
-    expect(Object.values(orchs.said)).toEqual([[]]);
-    expect(launches).toBe(0);
-    expect(app.frame().inputArea!.lines.join("\n")).not.toContain("new directory");
-    const first = orchs.opened.find((o) => o.url === source)!;
-    expect(first.project).toMatch(/^orch-[a-z0-9]{4}$/);
-    expect(app.page!.project).toBe(first.project);
-    term.press({ name: "n", ctrl: true });
-    await until(() => app.page!.project !== first.project);
-    expect(orchs.opened.at(-1)!.project).toMatch(/^orch-/);
-    expect(orchs.opened.at(-1)!.url).toBe(source);
-    app.quit();
-    await running;
-
-    // Persist the binding as the real openOrchestrator does.
-    mkdirSync(paths.project("bound"), { recursive: true });
-    writeProjectState("bound", "repository", { version: 1, directory: source, branch: "main", worktreeId: crypto.randomUUID() });
-    const again = new App({ term: fakeTerm(), openOrchestrator: fakeOrchestrators().openOrchestrator, pollMs: 100_000, source });
-    const running2 = again.run();
-    await until(() => again.pages.some(page => page.project === "bound"));
-    again.quit();
-    await running2;
-  });
-
-  test("a report that lands while idle is picked up by the poll", async () => {
-    const term = fakeTerm();
-    const orchs = fakeOrchestrators();
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 20 });
-    const running = app.run("alpha");
-    await until(() => !!app.page);
-    // Something arrives in the inbox without the user typing.
-    await app.page!.orch.say("note");
-    await until(() => term.screen().includes("worker-x done"));
-    app.quit();
-    await running;
-  });
-
-  test("menus move with arrows and pick with enter; esc cancels", async () => {
-    const term = fakeTerm();
-    const orchs = fakeOrchestrators();
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000 });
-    const running = app.run("alpha");
-    await until(() => !!app.page);
-    let picked = "";
-    app.openMenu("pick one", [{ value: "x", label: "x" }, { value: "y", label: "y" }], (v) => { picked = v; });
-    term.press({ name: "down" });
-    term.press({ name: "enter" });
-    await until(() => picked === "y");
-    app.openMenu("pick one", [{ value: "x", label: "x" }], (v) => { picked = v; });
-    term.press({ name: "escape" });
-    expect(app.menu).toBeNull();
-    expect(picked).toBe("y");
-    app.quit();
-    await running;
-  });
-
-  test("line editing: cursor movement, backspace and history", async () => {
-    const term = fakeTerm();
-    const orchs = fakeOrchestrators();
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000 });
-    const running = app.run("alpha");
-    await until(() => !!app.page);
-    term.type("helo");
-    term.press({ name: "left" });
-    term.type("l");
-    expect(app.input).toEqual({ text: "hello", cursor: 4 });
-    term.press({ name: "end" });
-    term.press({ name: "backspace" });
-    expect(app.input.text).toBe("hell");
-    term.press({ name: "home" });
-    term.press({ name: "k", ctrl: true });
-    expect(app.input.text).toBe("");
-    term.type("first\r");
-    await until(() => app.input.text === "");
-    term.press({ name: "up" });
-    expect(app.input.text).toBe("first");
-    app.quit();
-    await running;
-  });
-
-  test("a busy selected conversation animates its transient tail; finished agent views borrow no activity", async () => {
-    let now = 0;
-    const ticks: (() => void)[] = [];
-    let started = 0, stopped = 0;
-    const clock: Clock = {
-      now: () => now,
-      // The open /agents menu's own 1s clock is covered by the "/agents clocks" tests; this one counts the animation timer.
-      every: (fn, ms) => { if (ms === AGENTS_TICK_MS) return () => {}; started++; ticks.push(fn); return () => { stopped++; ticks.splice(ticks.indexOf(fn), 1); }; },
-    };
-    let finish!: () => void;
-    let write!: (t: string) => void;
-    let live = true;
-    let agentCalls = 0;
-    let release: (() => void) | null = null;
-    let hold = false;
-    const agents = async () => {
-      agentCalls++;
-      if (hold) await new Promise<void>((r) => (release = r));
-      return [{ name: "worker-x", live }];
-    };
-    const openOrchestrator = async (_p: string, _u: string | undefined, w: (t: string) => void): Promise<Orchestrator> => {
-      write = w;
-      return {
-        async say() {},
-        async pending() { return false; },
-        turn: () => new Promise((r) => (finish = () => r([]))),
-      };
-    };
-    const term = fakeTerm(100);
-    let writesAfterClose = 0;
-    const termWrite = term.write;
-    term.write = (s) => { if (term.closed) writesAfterClose++; termWrite(s); };
-    const app = new App({ term, openOrchestrator, pollMs: 100_000, clock, agents });
-    const running = app.run("alpha");
-    await until(() => !!app.page);
-    expect(started).toBe(0); // idle: no timer
-    term.type("go\r");
-    await until(() => started === 1 && term.screen().includes("⠋ queued… 0s"));
-    expect(term.screen()).toContain("⠋ queued… 0s");
-    expect(app.frame().status).not.toContain("thinking");
-    now = 2_150;
-    ticks[0]!();
-    await until(() => term.screen().includes("⠙ queued… 2s"));
-    app.page!.sent.length = 0; // The consumed input is no longer in the queued preview.
-    app.draw();
-    await until(() => term.screen().includes("⠙ thinking… 2s"));
-    write("partial text");
-    await until(() => term.screen().includes("working… 2s"));
-    finish();
-    await until(() => stopped === 1);
-    expect(ticks.length).toBe(0);
-    await until(() => !term.screen().includes("working…"));
-
-    // Viewing a live agent through /agents shows the line until it finishes.
-    term.press({ name: "a", ctrl: true });
-    await until(() => app.work.state?.items.some(item => item.name.startsWith("worker-")) === true);
-    term.press({ name: "enter" });
-    await until(() => app.page!.view?.name === "worker-x" && started === 2 && term.screen().includes("working…"));
-    const calls = agentCalls;
-    hold = true;
-    now = 5_000;
-    ticks[0]!();
-    now = 6_000;
-    ticks[0]!(); // the first check is still pending: no second call
-    await settle();
-    expect(agentCalls).toBe(calls + 1);
-    live = false;
-    release!();
-    hold = false;
-    await until(() => !term.screen().includes("working…") && ticks.length === 0);
-
-    // Busy while viewing a finished agent: unrelated orchestrator activity is hidden.
-    term.press({ name: "escape" }); // leave the view
-    await until(() => !app.page!.view);
-    term.type("again\r");
-    await until(() => app.page!.busy);
-    term.press({ name: "a", ctrl: true });
-    await until(() => app.work.state?.items.some(item => item.name.startsWith("worker-")) === true);
-    term.press({ name: "enter" });
-    await until(() => app.page!.view?.live === false && !term.screen().includes("thinking… "));
-
-    // Quitting mid-turn clears the timer, and nothing restarts it or writes afterwards.
-    expect(ticks.length).toBe(1);
-    const startedBefore = started;
-    app.quit();
-    await running;
-    expect(ticks.length).toBe(0);
-    finish();
-    await settle();
-    expect(started).toBe(startedBefore);
-    expect(ticks.length).toBe(0);
-    expect(writesAfterClose).toBe(1); // Final transcript is printed after restoring the primary screen.
-  });
-
-  test("the terminal cursor stays on the input's row as the composer grows and shrinks", async () => {
-    const term = fakeTerm(60, 24);
-    const orchs = fakeOrchestrators();
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000 });
-    const running = app.run("alpha");
-    await until(() => !!app.page);
-    const row = async () => { await settle(); await term.settled(); const at = term.cursorAt(); return at ? term.lines()[at.row] ?? "" : ""; };
-    expect(await row()).toMatch(/^│ > +│$/);
-    term.type("one\x1b[13;2utwo");
-    expect(await row()).toMatch(/^│ {3}two +│$/);
-    term.type("\x1b[A");
-    expect(await row()).toMatch(/^│ > one +│$/);
-    term.press({ name: "escape" });
-    expect(await row()).toMatch(/^│ > +│$/);
-    app.quit(); await running;
-  });
-
-  test("multi-line input: Shift+enter, paste, rows before history, word deletion", async () => {
-    const term = fakeTerm();
-    const orchs = fakeOrchestrators();
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000 });
-    const running = app.run("alpha");
-    await until(() => !!app.page);
-    term.type("earlier\r");
-    await until(() => orchs.said.alpha?.length === 1);
-    term.type("one\x1b[13;2utwo\x1b\rthree");
-    expect(app.input).toEqual({ text: "one\ntwo\nthree", cursor: 13 });
-    term.type("\x1b[A");
-    expect(app.input.cursor).toBe(7); // "two" row, same column
-    term.type("\x1b[A");
-    expect(app.input.cursor).toBe(3); // first row, not history yet
-    term.type("\x1b[A");
-    expect(app.input.text).toBe("earlier"); // first row: history
-    term.press({ name: "escape" });
-    term.type("\x1b[200~pasted\nlines\x1b[201~");
-    expect(app.input.text).toBe("pasted\nlines");
-    expect(orchs.said.alpha).toEqual(["earlier"]);
-    term.type(" more words\x1b\x7f");
-    expect(app.input.text).toBe("pasted\nlines more ");
-    term.type("\r");
-    await until(() => orchs.said.alpha?.length === 2);
-    expect(orchs.said.alpha).toEqual(["earlier", "pasted\nlines more"]);
-    app.quit();
-    await running;
-  });
-
-  test("ctrl+b opens the Projects page listing every project: move, open, pin", async () => {
-    for (const n of ["sb-a", "sb-b", "sb-c"]) mkdirSync(join(home, "projects", n, "repo"), { recursive: true });
-    const term = fakeTerm(90);
-    const orchs = fakeOrchestrators();
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000 });
-    const running = app.run("sb-b");
-    await until(() => !!app.page);
-    term.type("\x02"); // Ctrl+B
-    await until(() => !!projectList(app)?.items.length);
-    const names = () => projectList(app)!.items.map((i) => i.name).filter((n) => n.startsWith("sb-"));
-    expect(names()).toEqual(["sb-a", "sb-b", "sb-c"]);
-    expect(projectList(app)!.items[projectList(app)!.index]!.name).toBe("sb-b"); // starts on the active page
-    await until(() => /^› sb-b +current/.test(term.display.screen().find(row => row.startsWith("›")) ?? ""));
-    term.type("j"); // keys go to the list, not the input
-    expect(app.input.text).toBe("");
-    expect(projectList(app)!.items[projectList(app)!.index]!.name).toBe("sb-c");
-    term.type("p");
-    await until(() => projectList(app)!.items[0]!.name === "sb-c");
-    expect(projectList(app)!.items[0]!.pinned).toBe(true);
-    expect(projectList(app)!.index).toBe(0); // the selection follows the pinned project
-    term.press({ name: "enter" }); // opens a page for it like start <name>
-    await until(() => app.page?.project === "sb-c");
-    expect(orchs.opened.at(-1)).toEqual({ project: "sb-c", url: undefined });
-    expect(projectList(app)).toBeNull(); // Enter closes the list; keys go back to the input
-    term.type("x");
-    expect(app.input.text).toBe("x");
-    term.press({ name: "b", ctrl: true }); // reopens
-    await until(() => !!projectList(app));
-    term.press({ name: "escape" }); // closes
-    expect(projectList(app)).toBeNull();
-    term.type("\x7f\x02");
-    await until(() => !!projectList(app)?.items.length);
-    term.type("p"); // unpin sb-c again for the other tests
-    await until(() => projectList(app)!.items[0]!.name !== "sb-c");
-    term.type("\x02");
-    expect(projectList(app)).toBeNull();
-    app.quit();
-    await running;
-  });
-
-  test("multi-line messages: one scrollback line per row, indent kept, history walks rows", async () => {
-    const term = fakeTerm();
-    const orchs = fakeOrchestrators();
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000 });
-    const running = app.run("alpha");
-    await until(() => !!app.page);
-    term.type("old\r");
-    await until(() => orchs.said.alpha?.length === 1);
-    term.type("\x1b[200~\n  first\nsecond\n\n\x1b[201~\r");
-    await until(() => orchs.said.alpha?.length === 2);
-    expect(orchs.said.alpha).toEqual(["old", "  first\nsecond"]);
-    const page = app.pages[0]!;
-    expect(page.lines.map(raw).map(strip)).toContain(">   first");
-    expect(page.lines.map(raw).map(strip)).toContain("  second");
-    expect(page.lines.some((l) => raw(l).includes("\n"))).toBe(false);
-    term.press({ name: "up" });
-    expect(app.input).toEqual({ text: "  first\nsecond", cursor: 14 });
-    term.press({ name: "up" });
-    expect(app.input.text).toBe("  first\nsecond"); // moved to the first row
-    expect(app.input.cursor).toBe(6);
-    term.press({ name: "up" });
-    expect(app.input.text).toBe("old");
-    app.quit();
-    await running;
-  });
-
-  test("deleting from the project list asks y/n, closes the page and removes the project", async () => {
-    mkdirSync(join(home, "projects", "sb-del", "repo"), { recursive: true });
-    const term = fakeTerm(90);
-    const orchs = fakeOrchestrators();
-    const killed: string[] = [];
-    let checks = 0; // deleteProject calls live() synchronously, so a key that starts a delete shows up here at once
-    const projects = { live: async () => { checks++; return []; }, kill: async (p: string) => { killed.push(p); } };
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000, projects });
-    const running = app.run("alpha");
-    await until(() => !!app.page);
-    await app.openPage("sb-del");
-    term.type("\x02");
-    await until(() => projectList(app)?.items[projectList(app)!.index]?.name === "sb-del");
-    term.type("d");
-    await until(() => term.screen().includes("delete sb-del?  y confirm · n/esc cancel"));
-    term.type("n"); // anything but y cancels
-    expect(projectList(app)!.confirm).toBeNull();
-    expect(checks).toBe(0);
-    // Chords are not answers: Ctrl+Y, Alt+Y (legacy and kitty) and a char with alt cancel too.
-    for (const answer of [() => term.type("\x19"), () => term.type("\x1by"), () => term.type("\x1b[121;3u"), () => term.press({ name: "char", text: "y", alt: true })]) {
-      term.type("d");
-      expect(projectList(app)!.confirm).toBe("delete sb-del?");
-      answer();
-      expect(projectList(app)!.confirm).toBeNull();
-      expect(checks).toBe(0);
-    }
-    // Alt+D does not ask and Ctrl+R does not pin. (Ctrl+D is half a page down.)
-    for (const chord of ["\x1bd", "\x12"]) {
-      term.type(chord);
-      expect(projectList(app)!.confirm).toBeNull();
-      expect(projectList(app)!.status).toBe("");
-    }
-    // Had Ctrl+P pinned it, this p would unpin it.
-    term.type("p");
-    await until(() => projectList(app)!.status !== "");
-    expect(strip(projectList(app)!.status)).toBe("pinned sb-del");
-    term.type("p");
-    await until(() => strip(projectList(app)!.status) === "unpinned sb-del");
-    expect(checks).toBe(0);
-    expect(projectList(app)!.items[projectList(app)!.index]!.name).toBe("sb-del");
-    term.type("d");
-    term.type("y");
-    await until(() => !!directories.projectArchive("sb-del"));
-    expect(existsSync(join(home, "projects", "sb-del"))).toBe(true); // archived, not removed
-    await until(() => !projectList(app)!.items.some((i) => i.name === "sb-del"));
-    expect(app.pages.map((p) => p.project)).toEqual(["alpha"]);
-    expect(app.page!.project).toBe("alpha");
-    await until(() => term.screen().includes("deleted sb-del"));
-    expect(killed).toEqual(["sb-del"]);
-    // It sits under Archived (G reaches that row, Enter opens it): Enter does not open it, u brings it back and starts nothing.
-    term.type("G\r");
-    await until(() => projectList(app)!.items.some((i) => i.name === "sb-del"));
-    term.type("j");
-    await until(() => projectList(app)?.items[projectList(app)!.index]?.name === "sb-del");
-    term.type("\r");
-    await until(() => strip(projectList(app)!.status).includes("is archived; u restores it"));
-    expect(app.pages.map((p) => p.project)).toEqual(["alpha"]);
-    term.type("u");
-    await until(() => !directories.projectArchive("sb-del"));
-    await until(() => strip(projectList(app)!.status).startsWith("restored sb-del"));
-    expect(app.pages.map((p) => p.project)).toEqual(["alpha"]);
-    app.quit();
-    await running;
-  });
-
-  test("a multi-line message queued during sign-in is split in the scrollback and sent whole", async () => {
-    const term = fakeTerm();
-    const orchs = fakeOrchestrators();
-    let finish!: () => void;
-    const login = async () => { await new Promise<void>((r) => (finish = r)); return "signed in"; };
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000, login });
-    const running = app.run("queuer");
-    await until(() => !!app.page);
-    term.type("/login claude\r");
-    await until(() => app.loggingIn);
-    term.type("\x1b[200~line one\nline two\x1b[201~\r");
-    await until(() => term.screen().includes("queued; runs after sign-in"));
-    const lines = app.page!.lines.map(raw).map(strip);
-    expect(lines).not.toContain("> line one");
-    expect(lines).not.toContain("  line two");
-    expect(app.page!.lines.some((l) => raw(l).includes("\n"))).toBe(false);
-    finish();
-    await until(() => orchs.said.queuer?.length === 1);
-    expect(orchs.said.queuer).toEqual(["line one\nline two"]);
-    await until(() => app.page!.sent.length === 0);
-    expect(app.page!.lines.map(raw).map(strip)).toContain("> line one");
-    app.quit();
-    await running;
-  });
-
-  test("a project with a display name shows it in the list; pin and delete use its id", async () => {
-    mkdirSync(join(home, "projects", "sb-orch1", "repo"), { recursive: true });
-    await setDisplayName("sb-orch1", "Shiny app");
-    mkdirSync(join(home, "projects", "sb-ren", "repo"), { recursive: true });
-    const term = fakeTerm(90);
-    const orchs = fakeOrchestrators();
-    const checked: string[] = [];
-    const killed: string[] = [];
-    const projects = { live: async (p: string) => { checked.push(p); return []; }, kill: async (p: string) => { killed.push(p); } };
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000, projects });
-    const running = app.run("sb-ren");
-    await until(() => !!app.page);
-    term.type("\x02");
-    await until(() => !!projectList(app));
-    await until(() => !!projectList(app)?.items.length);
-    expect(projectList(app)!.items.find((i) => i.name === "sb-orch1")!.label).toBe("Shiny app");
-    term.type("f"); term.type("Shiny\r"); // find selects it by the name it shows
-    await until(() => term.display.screen().some(row => row.startsWith("› Shiny app")));
-
-    term.type("p");
-    await until(() => strip(projectList(app)!.status) === "pinned Shiny app");
-    expect((await loadConfig()).pinned).toContain("sb-orch1");
-    expect(projectList(app)!.items[0]!.name).toBe("sb-orch1");
-
-    term.type("d");
-    expect(projectList(app)!.confirm).toBe("delete Shiny app?");
-    term.type("y");
-    await until(() => strip(projectList(app)!.status).startsWith("deleted Shiny app"));
-    expect(checked).toEqual(["sb-orch1"]);
-    expect(killed).toEqual(["sb-orch1"]);
-    expect(existsSync(join(home, "projects", "sb-orch1"))).toBe(true); // archived: kept until orca clean
-    expect(directories.projectArchive("sb-orch1")).toBeTruthy();
-    expect((await loadConfig()).pinned).not.toContain("sb-orch1");
-    expect(projectList(app)!.items.some((i) => i.name === "sb-orch1")).toBe(false);
-
-    // A /rename while the list is open updates its label.
-    await app.renamePage("Ren app");
-    await until(() => projectList(app)!.items.find((i) => i.name === "sb-ren")?.label === "Ren app");
-    app.quit();
-    await running;
-  });
-
-  test("deleting a project with a live agent waits for it to stop, then archives; unknown liveness stops nothing", async () => {
-    mkdirSync(join(home, "projects", "sb-busy", "repo"), { recursive: true });
-    const term = fakeTerm(90);
-    const orchs = fakeOrchestrators();
-    let live: string[] | null = null, looks = 0;
-    const closed: string[] = [];
-    const projects = { live: async () => { if (live && ++looks > 2) live = []; return live; }, kill: async () => {}, stop: async () => {},
-      killWindow: async (_project: string, window: string) => { closed.push(window); } };
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000, projects });
-    const running = app.run("alpha");
-    await until(() => !!app.page);
-    await app.openPage("sb-busy");
-    const dir = join(home, "projects", "sb-busy");
-    const askDelete = async () => {
-      term.type("\x02");
-      await until(() => projectList(app)?.items[projectList(app)!.index]?.name === "sb-busy");
-      term.type("d"); term.type("y");
-    };
-    // tmux cannot be asked: nothing is stopped, nothing is archived, the page stays.
-    await askDelete();
-    await until(() => !!projectList(app)?.status.includes("cannot check live agents; nothing was stopped"));
-    expect(directories.projectArchive("sb-busy")).toBeUndefined();
-    expect(app.pages.map(p => p.project)).toContain("sb-busy");
-    // A worker is running: it is asked to stop and waited for. It exits by itself, so no window is closed.
-    live = ["worker-x"];
-    term.press({ name: "escape" });
-    await askDelete();
-    await until(() => !!directories.projectArchive("sb-busy"));
-    await until(() => !!projectList(app)?.status.includes("deleted sb-busy · stopped 1 agent"));
-    expect(closed).toEqual([]);
-    expect(existsSync(dir)).toBe(true); // archived, not removed
-    expect(app.pages.map(p => p.project)).toEqual(["alpha"]);
-    app.quit();
-    await running;
+    test("the footer counts plugins at its right; Ctrl+P lists them with their pages, Enter opens one, t turns it off for the bubble", async () => {
+      registerBuiltins([EXAMPLE]);
+      await saveConfig({ plugins: ["example"] });
+      const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-plugins-")));
+      await Bun.sleep(50);
+      await t.press({ name: "escape" });
+      await t.app.refresh();
+      const screen = t.screen();
+      const footer = screen?.kind === "chat" ? Bun.stripANSI(screen.footer.join("\n")) : "";
+      expect(footer).toMatch(/0 agents.* 1 plugin · Ctrl\+P │/);
+      await t.press({ name: "p", ctrl: true });
+      expect(await t.shows("[Plugins]")).toContain("example");
+      expect(t.text()).toMatch(/example\s+on\s+Pins/);
+      await t.press({ name: "enter" });
+      expect(await t.shows("[Pins]")).toContain("[Pins]");
+      await t.press({ name: "escape" }, { name: "p", ctrl: true });
+      await t.press({ name: "char", text: "t" });
+      expect(await t.shows("example off for this bubble")).toMatch(/example\s+off/);
+      await t.press({ name: "escape" });
+      const after = t.screen();
+      expect(after?.kind === "chat" ? Bun.stripANSI(after.footer.join("\n")) : "").toContain("0 plugins · Ctrl+P");
+      await saveConfig({ plugins: [] });
+      t.app.stop();
+    });
   });
 });
 
-describe("sticky screen", () => {
-  /** The conversation's non-blank rows, trimmed: a user message is a shaded block on the right, without its "> ". */
-  const body = (term: ReturnType<typeof fakeTerm>) => bodyRows(term).map(row => row.trim()).filter(Boolean).join("\n");
+describe("the picker", () => {
+  const plain = (rows: string[]): string[] => rows.map(r => Bun.stripANSI(r));
+  const char = (text: string) => ({ name: "char", text });
+  const moved = (state: PickState, ...keys: { name: string; text?: string }[]): PickState => keys.reduce((s, key) => {
+    const step = pickKey(s, key);
+    return step.kind === "move" ? step.state : s;
+  }, state);
 
-  test("typing and sending shows the message once, as a block, with the replies under it", async () => {
-    const term = fakeTerm();
-    const orchs = fakeOrchestrators();
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000 });
-    const running = app.run("alpha");
-    await until(() => !!app.page && term.screen().includes(">"));
-    term.type("build it");
-    await until(() => term.screen().includes("> build it")); // still in the composer
-    term.type("\r");
-    await until(() => term.screen().includes("worker-x done"));
-    expect(term.screen().split("\n")[0]).toStartWith("│  alpha ");
-    expect(selectedTab(term)).toBe("alpha");
-    expect(body(term).split("\n").slice(0, 3)).toEqual(["build it", "alpha says hi", "worker-x done"]);
-    expect(term.screen()).not.toContain("> build it"); // the composer was cleared; the sent text shows once, in the block
-    expect(term.lines().filter(row => row.includes("build it"))).toHaveLength(1);
-    // (Row-level repaint counts and shell scrollback belonged to the string diff renderer; OpenTUI owns the frame now.)
-    app.quit();
-    await running;
+  describe("pick", () => {
+    test("every option is drawn; the highlighted one carries ❯ and the selection colour, the current one ●, digits number them", () => {
+      const state = pickStart("which db?", ["postgres", "sqlite", "Other…", "skip"], { current: 1, digits: true });
+      expect(state.index).toBe(1);
+      const rows = pickRows(state, 60, 10);
+      expect(plain(rows)).toEqual(["  1   postgres", "❯ 2 ● sqlite", "  3   Other…", "  4   skip"]);
+      const on = selectionMarks().on;
+      expect(rows[1]).toContain(on);
+      expect(rows.filter(r => r.includes(on)).length).toBe(1);
+      expect(pickHint(state)).toBe("which db?   ↑↓ enter · 1-4 picks   esc cancels");
+    });
+
+    test("without options it starts on the first, with no ● and no digits; an out-of-range current is ignored", () => {
+      expect(plain(pickRows(pickStart("t", ["a", "b"], undefined), 40, 10))).toEqual(["❯ a", "  b"]);
+      expect(pickStart("t", ["a", "b"], { current: 5 }).current).toBeNull();
+    });
+
+    test("j/k and arrows move within bounds; Enter sends the highlighted index, Esc null, a digit picks at once only when allowed", () => {
+      const start = pickStart("t", ["a", "b", "c"], { current: 0, digits: true });
+      expect(moved(start, char("j"), { name: "down" }, char("j")).index).toBe(2);
+      expect(moved(start, char("j"), char("k"), { name: "up" }).index).toBe(0);
+      expect(pickKey(moved(start, char("j")), { name: "enter" })).toEqual({ kind: "done", index: 1 });
+      expect(pickKey(start, { name: "escape" })).toEqual({ kind: "done", index: null });
+      expect(pickKey(start, char("3"))).toEqual({ kind: "done", index: 2 });
+      expect(pickKey(start, char("4"))).toEqual({ kind: "ignored" });
+      expect(pickKey({ ...start, digits: false }, char("2"))).toEqual({ kind: "ignored" });
+    });
+
+    test("a long list scrolls to keep the highlighted row and says where it is", () => {
+      const state = moved(pickStart("t", Array.from({ length: 12 }, (_, i) => `o${i}`), undefined), ...Array.from({ length: 9 }, () => char("j")));
+      const rows = plain(pickRows(state, 40, 5));
+      expect(rows).toEqual(["  o6", "  o7", "  o8", "❯ o9", "10 of 12"]);
+    });
+
+    test("the work page shows the picker in its detail pane in place of the details", () => {
+      const pick = pickStart("answer q-1: which db?", ["postgres", "sqlite"], { current: 1, digits: true });
+      const rows = plain(renderWork({ tabs: [{ id: "questions", title: "Questions", count: 1 }], active: 0, rows: [{ id: "q-1", name: "which db?", status: "open", info: "", tone: "normal" }],
+        index: 0, pick, details: [{ title: "Question", lines: ["hidden while picking"] }], detailTop: 0, status: pickHint(pick), error: null }, 70, 16));
+      const at = rows.findIndex(r => r === "answer q-1: which db?");
+      expect(at).toBeGreaterThan(0);
+      expect(rows.slice(at + 1, at + 3)).toEqual(["  1   postgres", "❯ 2 ● sqlite"]);
+      expect(rows.join("\n")).not.toContain("hidden while picking");
+      expect(rows.at(-1)).toBe("answer q-1: which db?   ↑↓ enter · 1-2 picks   esc cancels");
+    });
+
+    test("a long title wraps over up to three rows above the options, which stay visible", () => {
+      const pick = pickStart(`${"word ".repeat(40)}end?`, ["yes", "no"], undefined);
+      const rows = plain(renderWork({ tabs: [], active: 0, rows: [], index: 0, pick, details: [], detailTop: 0, status: "", error: null }, 40, 16));
+      const at = rows.findIndex(r => r.startsWith("❯ yes"));
+      expect(rows.slice(at - 3, at).every(r => r.startsWith("word"))).toBe(true);
+      expect(rows[at + 1]).toBe("  no");
+    });
   });
-
-  test("page switching and resize refresh the viewport", async () => {
-    const term = fakeTerm(60);
-    const orchs = fakeOrchestrators();
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000 });
-    const running = app.run("alpha");
-    await until(() => !!app.page);
-    term.type("one\r");
-    await until(() => term.screen().includes("worker-x done"));
-    await app.openPage("beta");
-    await until(() => !!term.display.screen()[0]?.includes("beta"));
-    await until(() => selectedTab(term) === "beta");
-    expect(term.screen()).not.toContain("alpha says hi");
-    term.type("two\r");
-    await until(() => term.screen().includes("beta says hi"));
-
-    term.type("\x08"); // Ctrl+H back to alpha
-    await until(() => selectedTab(term) === "alpha");
-    await until(() => body(term).includes("one\nalpha says hi\nworker-x done"));
-    expect(term.screen()).not.toContain("beta says hi");
-    term.resize(30, 16);
-    await until(() => body(term).includes("one\nalpha says hi") && term.lines().every(row => Bun.stringWidth(row) <= 30));
-    app.closePage();
-    await until(() => body(term).includes("two\nbeta says hi"));
-    app.quit();
-    await running;
-  });
-
-  test("a non-active page's output stays in its history, off the screen; its turn shows as busy", async () => {
-    const term = fakeTerm(80);
-    const orchs = fakeOrchestrators();
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000 });
-    const running = app.run("alpha");
-    await until(() => !!app.page);
-    const alpha = app.page!;
-    await app.openPage("beta");
-    await until(() => selectedTab(term) === "beta");
-    orchs.writers.alpha!("background line\nhalf");
-    alpha.busy = true;
-    alpha.busySince = Date.now();
-    app.draw();
-    await until(() => term.display.screen()[0]!.includes("alpha •"));
-    expect(alpha.lines.map(raw)).toContain("background line");
-    expect(alpha.md.pending).toBe("half");
-    expect(strip(term.raw())).not.toContain("background line");
-    expect(strip(term.raw())).not.toContain("half");
-    alpha.busy = false;
-    term.type("\x08");
-    await until(() => term.screen().includes("background line\nhalf"));
-    app.quit();
-    await running;
-  });
-
-  test("the Agents page opens a transcript live; esc reprints the page", async () => {
-    const term = fakeTerm(80);
-    const orchs = fakeOrchestrators();
-    const transcript = paths.transcript("viewed", "worker-v");
-    mkdirSync(join(transcript, ".."), { recursive: true });
-    const entry = (content: string) => JSON.stringify({ type: "message", message: { role: "assistant", content } }) + "\n";
-    await Bun.write(transcript, entry("worker line one"));
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000, agents: async () => [{ name: "worker-v", live: false }] });
-    const running = app.run("viewed");
-    await until(() => !!app.page);
-    term.type("hello\r");
-    await until(() => term.screen().includes("worker-x done"));
-    term.press({ name: "a", ctrl: true });
-    await until(() => app.work.state?.items.some(item => item.name.startsWith("worker-")) === true);
-    term.press({ name: "enter" });
-    await until(() => term.screen().includes("worker line one"));
-    expect(term.screen()).not.toContain("viewed says hi");
-    expect(term.screen()).toContain("view worker-v");
-    const { appendFileSync } = await import("node:fs");
-    appendFileSync(transcript, entry("worker line two"));
-    await until(() => term.screen().includes("worker line one\n\nworker line two"));
-    // An agent's assistant text is markdown too (as Claude Code shows subagent text); a user prompt stays plain.
-    appendFileSync(transcript, entry("**bold** reply\n\n| k | v |\n|---|---|\n| a | b |"));
-    appendFileSync(transcript, JSON.stringify({ type: "message", message: { role: "user", content: "**raw** prompt" } }) + "\n");
-    await until(() => term.screen().includes("worker line two\n\nbold reply\n\n┌───┬───┐\n│ k │ v │"));
-    await until(() => term.screen().includes("> **raw** prompt"));
-    term.press({ name: "escape" });
-    await until(() => body(term).includes("hello\nviewed says hi\nworker-x done"));
-    expect(term.screen()).not.toContain("worker line");
-    app.quit();
-    await running;
-  });
-
-});
-
-describe("frames, resizes, startup and crashes", () => {
-  test("stream chunks coalesce into a few frames instead of one per chunk", async () => {
-    const term = fakeTerm(80);
-    const orchs = fakeOrchestrators();
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000 });
-    const running = app.run("alpha");
-    await until(() => selectedTab(term) === "alpha");
-    const before = term.writes.length;
-    const started = Date.now();
-    for (let i = 0; i < 40; i++) { orchs.writers.alpha!("x"); await Bun.sleep(1); }
-    const elapsed = Date.now() - started;
-    await until(() => term.screen().includes("x".repeat(40)));
-    // One frame per 16ms at most (plus the trailing one), far fewer than 40.
-    expect(term.writes.length - before).toBeLessThanOrEqual(Math.ceil(elapsed / 16) + 2);
-    app.quit();
-    await running;
-  });
-
-  test("a burst of resizes reprints once after it settles; shrinking under a tall live region stays clean", async () => {
-    const term = fakeTerm(60, 16);
-    const orchs = fakeOrchestrators();
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000 });
-    const running = app.run("alpha");
-    await until(() => !!app.page);
-    term.type("hello\r");
-    await until(() => term.screen().includes("worker-x done"));
-    term.type("one\x1b\rtwo\x1b\rthree\x1b\rfour");
-    app.openMenu("pick one", ["a", "b", "c", "d", "e", "f"].map((v) => ({ value: v, label: v })), () => {});
-    await until(() => term.screen().includes("  four") && term.screen().includes("pick one"));
-    const before = term.shown;
-    term.resize(50, 12);
-    term.resize(40, 9);
-    await Bun.sleep(30);
-    term.resize(30, 6);
-    app.draw(); // a draw mid-resize shows nothing with the stale geometry
-    expect(term.shown).toBe(before);
-    await until(() => term.shown !== before);
-    await until(() => term.screen().includes("  four"));
-    const shown = term.display.screen();
-    expect(term.screen().split("\n").length).toBeLessThanOrEqual(6); // the frame is the terminal's height
-    expect(shown).toContain("  four");
-    expect(app.menu?.title).toContain("pick one"); // Too short to show the panel, but it still owns keys.
-    term.press({ name: "escape" });
-    expect(app.menu).toBeNull();
-    expect(shown.join("\n")).toContain("agents |");
-    expect(app.page!.lines.map(raw).join("\n")).toContain("alpha says hi");
-    app.quit();
-    await running;
-  });
-
-  test("the live region shows 'opening…' at once; conversation lines survive opening while logs remain temporary", async () => {
-    const term = fakeTerm(80);
-    let gate!: () => void;
-    const orchs = fakeOrchestrators();
-    const openOrchestrator: typeof orchs.openOrchestrator = async (...args) => { await new Promise<void>((r) => (gate = r)); return orchs.openOrchestrator(...args); };
-    const app = new App({ term, openOrchestrator, pollMs: 100_000 });
-    const running = app.run("alpha");
-    await until(() => term.screen().includes("opening…"));
-    app.say("early note");
-    console.warn("logged %s", "early");
-    await until(() => term.screen().includes("logged early"));
-    gate();
-    await until(() => selectedTab(term) === "alpha" && term.display.screen().slice(0, bodyStart(term)).join("\n").includes("ctx"));
-    expect(bodyRows(term)[0]).toBe("early note");
-    expect(app.page!.lines.map(raw)).not.toContain("logged early");
-    expect(term.screen()).not.toContain("opening…");
-    app.quit();
-    await running;
-  });
-
-  test("console output and config warnings replace the temporary status row", async () => {
-    const term = fakeTerm(200);
-    const orchs = fakeOrchestrators();
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000 });
-    const log = console.log;
-    const running = app.run("alpha");
-    await until(() => !!app.page);
-    expect(console.log).not.toBe(log);
-    const stderr = spyOn(process.stderr, "write");
-    const stdout = spyOn(process.stdout, "write");
-    await Bun.write(paths.config, "model = [broken");
-    try {
-      await loadConfig();
-      await until(() => term.screen().includes("orca: ignoring"));
-      console.log("a log line");
-      await until(() => term.screen().includes("a log line") && !term.screen().includes("orca: ignoring"));
-      expect(app.page!.lines).toEqual([]);
-      term.type("x");
-      await until(() => !term.screen().includes("a log line"));
-      expect(stderr).not.toHaveBeenCalled();
-      expect(stdout).not.toHaveBeenCalled();
-    } finally {
-      stderr.mockRestore();
-      stdout.mockRestore();
-      rmSync(paths.config, { force: true });
-    }
-    app.quit();
-    await running;
-    expect(console.log).toBe(log); // restored
-  });
-
-  test("a frame that throws is reported once and the app keeps running", async () => {
-    const term = fakeTerm(80);
-    const orchs = fakeOrchestrators();
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000 });
-    const running = app.run("alpha");
-    await until(() => selectedTab(term) === "alpha");
-    let boom = true;
-    app.menu = { title: "bad", index: 0, pick: () => {}, get items(): string[] { if (boom) throw new Error("boom"); return ["ok"]; } };
-    app.draw();
-    await Bun.sleep(60);
-    boom = false;
-    app.menu = null;
-    app.draw();
-    await until(() => term.screen().includes("error drawing the screen: boom"));
-    expect(app.page!.lines).toEqual([]);
-    expect(strip(app.frame().inputArea!.lines[0]!)).toBe("error drawing the screen: boom");
-    term.type("still here\r");
-    await until(() => term.screen().includes("worker-x done"));
-    app.quit();
-    await running;
-  });
-
-  test("escapes and controls in streamed output and replies cannot move the cursor", async () => {
-    const term = fakeTerm(80);
-    const orchs = fakeOrchestrators();
-    const app = new App({ term, openOrchestrator: orchs.openOrchestrator, pollMs: 100_000 });
-    const running = app.run("alpha");
-    await until(() => !!app.page);
-    orchs.writers.alpha!("tool \x1b[A\x1b[2Kout\r\x07put\nhalf \x1b[3A\x1b[J");
-    await until(() => term.screen().includes("half"));
-    app.say("said \x1b[H\x1b[2Jline\b");
-    await until(() => term.screen().includes("said line"));
-    expect(bodyRows(term).filter(Boolean).slice(0, 3)).toEqual(["tool output", "said line", "half"]);
-    app.quit();
-    await running;
-  });
-
 });

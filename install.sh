@@ -1,5 +1,4 @@
 #!/bin/sh
-# Keep execution at the end so an incomplete download cannot start installation.
 orca_install() (
   set -eu
   umask 022
@@ -10,21 +9,19 @@ orca_install() (
     --no-modify-path) modify_path=no; shift ;;
     --help)
       echo 'usage: sh install.sh [--no-modify-path]'
-      echo 'requires macOS or Linux, git, tmux, and Bun >= 1.4.2'
-      echo 'installs ~/.orca/.runtime/app and ~/.local/bin/orca; preserves saved state'
+      echo 'requires macOS or Linux, git, and Bun >= 1.4.2'
+      echo 'installs ~/.orca/.runtime/app and ~/.local/bin/orca; keeps saved state in ~/.orca'
       return ;;
     *) echo "orca install: unknown option: $1" >&2; exit 1 ;;
   esac
   [ "$#" -eq 0 ] || { echo 'orca install: too many arguments' >&2; exit 1; }
-  for dependency in git tmux bun; do
+  for dependency in git bun; do
     command -v "$dependency" >/dev/null 2>&1 || {
-      echo "orca install: missing $dependency; install it first (Bun: https://bun.sh, tmux: your package manager)" >&2
+      echo "orca install: missing $dependency; install it first (Bun: https://bun.sh)" >&2
       exit 1
     }
   done
 
-  # Check destinations before cloning. The existing local installer independently
-  # validates the executable receipt and atomically publishes the finished build.
   bun - <<'JS'
 import { lstatSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
@@ -41,20 +38,19 @@ for (const path of [home, join(home, '.orca'), join(home, '.orca', '.runtime'), 
     fail(`unsafe directory: ${path}; must be owned by you, not a symlink, and not group/world writable`);
 }
 const app = join(home, '.orca', '.runtime', 'app');
-try { lstatSync(app); fail(`existing app at ${app}; use orca pull for updates, or see docs/REFERENCE.md#installer-ownership-and-recovery`); }
+try { lstatSync(app); fail(`existing app at ${app}; use orca pull for updates`); }
 catch (error) { if (error.code !== 'ENOENT') throw error; }
-for (const path of [join(home, '.orca', 'app'), join(home, '.orca', 'projects'), join(home, '.orca', 'memory.sqlite'), ...['.runtime/layout.json', '.runtime/config.toml', '.runtime/auth', 'config.toml', 'auth', 'tmux.sock', 'checkout-locks', 'turn-locks', 'project-locks', 'daemon-locks'].map(name => join(home, '.orca', name))]) {
-  try { lstatSync(path); fail('existing state: see docs/ORCA_HOME.md for fresh-home setup; bootstrap does not migrate'); }
+for (const name of ['orca', '.orca-install.json']) {
+  const path = join(home, '.local', 'bin', name);
+  try { lstatSync(path); if (name === 'orca') fail(`existing ${path} (a launcher you made yourself?); remove it, then run this again`); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
 }
-
 JS
 
   mkdir -p -m 700 "$HOME/.orca/.runtime"
   echo 'orca install: downloading the app…'
-  GIT_TERMINAL_PROMPT=0 git clone --branch main --single-branch https://github.com/wabarurse/parallels.git "$HOME/.orca/.runtime/app"
+  GIT_TERMINAL_PROMPT=0 git clone --branch main --single-branch https://github.com/wabarurse/orca.git "$HOME/.orca/.runtime/app"
   cd "$HOME/.orca/.runtime/app"
-  bun -e 'import { assertLayout } from "./src/config/layout"; assertLayout(process.env.HOME + "/.orca");'
   bun install --frozen-lockfile
   bun run install:local
 
@@ -90,7 +86,7 @@ JS
   echo 'orca installed. For this terminal, run:'
   echo '  export PATH="$HOME/.local/bin:$PATH"'
   echo 'Then open your project directory and run: orca'
-  echo 'Existing settings, logins, and conversations are unchanged. Future updates: orca pull'
+  echo 'Existing settings, logins, bubbles and conversations are unchanged. Future updates: orca pull'
 )
 
 orca_install "$@"

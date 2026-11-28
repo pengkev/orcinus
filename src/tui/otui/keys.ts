@@ -7,10 +7,11 @@ const NAMED: Record<string, string> = {
   pageup: "pageup", pagedown: "pagedown", delete: "delete", insert: "insert",
 };
 
-const mods = (event: KeyEvent): { ctrl?: true; alt?: true; shift?: true } => ({
+const mods = (event: KeyEvent): { ctrl?: true; alt?: true; shift?: true; cmd?: true } => ({
   ...(event.ctrl ? { ctrl: true } : {}),
   ...(event.meta || event.option ? { alt: true } : {}),
   ...(event.shift ? { shift: true } : {}),
+  ...(event.super === true ? { cmd: true } : {}),
 });
 
 const printable = (text: string): boolean => text.length > 0 && !/[\x00-\x1f\x7f]/.test(text);
@@ -18,11 +19,12 @@ const printable = (text: string): boolean => text.length > 0 && !/[\x00-\x1f\x7f
 export function keyFrom(event: KeyEvent): Key | null {
   if (event.eventType === "release") return null;
   if (event.name === "linefeed") return { name: "j", ctrl: true };
+  if (event.sequence === "\b") return { name: "h", ctrl: true };
   const named = NAMED[event.name];
   if (named !== undefined) return { name: named, ...mods(event) };
   const text = event.name === "space" ? " " : event.sequence;
   const single = event.name === "space" ? " " : event.name;
-  if (event.ctrl || event.meta || event.option) return [...single].length === 1 ? { name: single.toLowerCase(), ...mods(event) } : null;
+  if (event.ctrl || event.meta || event.option || event.super === true) return [...single].length === 1 ? { name: single.toLowerCase(), ...mods(event) } : null;
   return printable(text) ? { name: "char", text } : null;
 }
 

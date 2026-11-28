@@ -1,48 +1,46 @@
+import { z } from "zod";
 import { exhaustedQuota, providerRequest, type RecoveryPolicy, type RequestScope, type RetryOptions } from "./errors";
 import { validatedBase64 } from "./images";
 import { boundedSearchResponse, SEARCH_INSTRUCTIONS, searchPrompt } from "./search";
 import { claudeSearchResults } from "./search";
 import { validateSettings, type RequestSettings } from "./model";
 import Anthropic, { type Middleware, type MiddlewareNext } from "@anthropic-ai/sdk";
-import type { Message, MessageParam, ThinkingBlockParam } from "@anthropic-ai/sdk/resources/messages";
+import type { Message, MessageParam, MessageCreateParamsBase, OutputConfig, TextBlockParam, ThinkingBlockParam } from "@anthropic-ai/sdk/resources/messages";
 import type { Provider, Turn } from "./provider";
 import { rememberCatalogLimits } from "./model";
 import { claudeCatalogEfforts, rememberCatalogEfforts } from "./model";
 
-/** The beta headers the Claude Code subscription path requires on every request. */
 export const CLAUDE_BETAS = "claude-code-20250219,oauth-2025-04-20";
 
-// account.ts supplies Claude Code subscription credentials. There is no API-key mode.
+function textBlock(text: string, cache: Pick<TextBlockParam, "cache_control">): TextBlockParam {
+  return { type: "text", text, ...cache };
+}
+
 export function anthropic(client: Anthropic, options: { recovery?: RecoveryPolicy; promptCache?: boolean; retry?: Pick<RetryOptions, "backoffMs"> } = {}): Provider {
   return {
     name: "anthropic",
     async complete(req) {
       const settings = claudeRequestSettings(req.model, req.settings);
-      const params = {
+      const cache: Pick<TextBlockParam, "cache_control"> = options.promptCache === true ? { cache_control: { type: "ephemeral" } } : {};
+      const params: MessageCreateParamsBase = {
         ...settings,
         model: req.model,
         max_tokens: req.maxTokens,
-        // Cache the growing conversation prefix without changing transcript blocks.
-        ...(options.promptCache ? { cache_control: { type: "ephemeral" as const } } : {}),
+        ...cache,
         messages: claudeMessages(req.messages),
-        // The identity line is required by the Claude Code OAuth path; the role prompt follows it.
         system: [
-          { type: "text" as const, text: "You are Claude Code, Anthropic's official CLI for Claude." },
-          // Explicitly cache reusable tools + role instructions across fresh
-          // sessions; automatic caching still follows the conversation suffix.
-          // https://platform.claude.com/docs/en/build-with-claude/prompt-caching
-          ...(req.system ? [{ type: "text" as const, text: req.system,
-            ...(options.promptCache ? { cache_control: { type: "ephemeral" as const } } : {}) }] : []),
+          textBlock("You are Claude Code, Anthropic's official CLI for Claude.", {}),
+          ...(req.system !== undefined && req.system !== "" ? [textBlock(req.system, cache)] : []),
         ],
-        ...(req.tools.length ? { tools: req.tools } : {}),
+        ...(req.tools.length > 0 ? { tools: req.tools } : {}),
       };
       const recovery = completionRecovery();
       return providerRequest(options.recovery, async (started, scope) => {
-        const active = scope ? client.withOptions({ maxRetries: 0, logLevel: "off" }) : client;
+        const active = scope !== undefined ? client.withOptions({ maxRetries: 0, logLevel: "off" }) : client;
         const complete = async () => {
           const stream = active.messages.stream(params, { maxRetries: 0,
             middleware: [recovery.middleware(scope)], signal: scope?.signal ?? req.signal,
-            ...(req.settings?.fast && req.model !== "claude-opus-5-5" ? { headers: { "anthropic-beta": `${CLAUDE_BETAS},fast-mode-2026-02-01` } } : {}) });
+            ...(req.settings?.fast === true && req.model !== "claude-opus-5-5" ? { headers: { "anthropic-beta": `${CLAUDE_BETAS},fast-mode-2026-02-01` } } : {}) });
           stream.on("streamEvent", started);
           stream.on("text", req.onText);
           const message = await stream.finalMessage();
@@ -54,7 +52,6 @@ export function anthropic(client: Anthropic, options: { recovery?: RecoveryPolic
     async search(req) {
       req.signal.throwIfAborted();
       const settings = claudeRequestSettings(req.model, req.settings);
-      // Clone shares the configured subscription auth; no alternate model/client.
       const message = await client.withOptions({ maxRetries: 0, logLevel: "off" }).messages.create({
         ...settings, model: req.model, max_tokens: 2048,
         system: [
@@ -64,7 +61,7 @@ export function anthropic(client: Anthropic, options: { recovery?: RecoveryPolic
         messages: [{ role: "user", content: searchPrompt(req) }],
         tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 1 }],
       }, { signal: req.signal, maxRetries: 0,
-        ...(req.settings?.fast && req.model !== "claude-opus-5-5"
+        ...(req.settings?.fast === true && req.model !== "claude-opus-5-5"
           ? { headers: { "anthropic-beta": `${CLAUDE_BETAS},fast-mode-2026-02-01` } } : {}),
         middleware: [async (request, next) => {
           req.signal.throwIfAborted();
@@ -72,33 +69,35 @@ export function anthropic(client: Anthropic, options: { recovery?: RecoveryPolic
         }],
       });
       req.signal.throwIfAborted();
-      return claudeSearchResults(message);
+      const results = claudeSearchResults(message);
+      if (!results.ok) throw results.error;
+      return results.data;
     },
     async models() {
       const all: { id: string; created_at: string; max_input_tokens?: number | null; capabilities?: unknown }[] = [];
       for await (const m of client.models.list()) all.push(m);
       rememberCatalogLimits(all.map((m) => [m.id, m.max_input_tokens]));
       rememberCatalogEfforts(all.map((m) => [m.id, claudeCatalogEfforts(m.capabilities)]));
-      // Newest first, so callers can take the head as "recent".
       return all.sort((a, b) => b.created_at.localeCompare(a.created_at)).map((m) => m.id);
     },
   };
 }
 
-/** One closure per completion, never per transient attempt: refresh budget is shared. */
 function completionRecovery() {
   let refreshed = false;
-  let send: RequestScope["fetch"];
+  let send: RequestScope["fetch"] = () => Promise.reject(new Error("anthropic request was sent before its middleware ran"));
+  const fetch: RequestScope["fetch"] = (input, init) => send(input, init);
   return {
-    fetch: ((input, init) => send(input, init)) as RequestScope["fetch"],
+    fetch,
     middleware(scope?: RequestScope): Middleware {
       return async (request, next, context) => {
-        // Preserve the configured transport and request fields without private SDK access.
-        send = (_, init) => next({ ...request, ...init } as Parameters<MiddlewareNext>[0]);
-        // SDK iterator cleanup aborts its private signal on success/error. Caller abort
-        // is already linked to the helper lifetime, which owns transport cancellation.
-        const response = scope ? await scope.fetch(request.url, { ...request, signal: scope.signal }) : await next(request);
-        if (!response.ok && exhaustedQuota(await context.parse(response).catch(() => undefined))) {
+        send = (_, init) => {
+          const forwarded: Parameters<MiddlewareNext>[0] = { ...request, ...init, url: request.url, headers: init?.headers === undefined ? request.headers : new Headers(init.headers) };
+          return next(forwarded);
+        };
+        const response = scope !== undefined ? await scope.fetch(request.url, { ...request, signal: scope.signal }) : await next(request);
+        const parsed: unknown = response.ok ? undefined : await context.parse(response).catch(() => undefined);
+        if (!response.ok && exhaustedQuota(parsed) !== undefined) {
           const headers = new Headers(response.headers);
           headers.set("x-should-retry", "false");
           return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
@@ -109,9 +108,7 @@ function completionRecovery() {
     async authorize<T>(complete: () => Promise<T>, scope?: RequestScope): Promise<T> {
       try { return await complete(); }
       catch (error) {
-        if (!scope || refreshed || !(error instanceof Anthropic.APIError) || error.status !== 401) throw error;
-        // With zero SDK retries, its 401 handler still invalidates the credential
-        // cache. Dispatch once more within this scope to obtain refreshed credentials.
+        if (scope === undefined || refreshed || !(error instanceof Anthropic.APIError) || error.status !== 401) throw error;
         scope.signal.throwIfAborted();
         refreshed = true;
         return complete();
@@ -120,54 +117,67 @@ function completionRecovery() {
   };
 }
 
+const messageUsage = z.object({
+  input_tokens: z.number(),
+  output_tokens: z.number(),
+  cache_read_input_tokens: z.number().nullable().optional(),
+  cache_creation_input_tokens: z.number().nullable().optional(),
+});
+
 function completedTurn(message: Message): Turn {
-  const usage = message.usage;
-  const inputTokens = usage ? usage.input_tokens + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0) : undefined;
+  const parsed = messageUsage.safeParse(message.usage);
+  const usage = parsed.success ? parsed.data : undefined;
+  const inputTokens = usage === undefined ? undefined : usage.input_tokens + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0);
   return { completion: message.stop_reason ?? "unknown", inputTokens,
-    ...(usage ? { usage: { input: inputTokens!, cachedInput: usage.cache_read_input_tokens ?? 0,
+    ...(usage !== undefined && inputTokens !== undefined ? { usage: { input: inputTokens, cachedInput: usage.cache_read_input_tokens ?? 0,
       cacheWriteInput: usage.cache_creation_input_tokens ?? 0, output: usage.output_tokens } } : {}), content: message.content,
     stop: message.stop_reason === "tool_use" ? "tool_use" : message.stop_reason === "max_tokens" ? "limit"
       : message.stop_reason === "pause_turn" ? "pause" : message.stop_reason === "refusal" ? "refusal"
       : message.stop_reason === "end_turn" || message.stop_reason === "stop_sequence" ? "end" : "error" };
 }
 
-/** Only Codex reasoning is foreign. Claude signed/redacted thinking stays intact,
- * including cross-Claude-model requests: signature acceptance is server-defined. */
+const codexSignature = z.object({ provider: z.literal("codex") });
 function foreignReasoning(block: ThinkingBlockParam): boolean {
-  try { return JSON.parse(block.signature)?.provider === "codex"; }
+  let signature: unknown;
+  try { signature = JSON.parse(block.signature); }
   catch { return false; }
+  return codexSignature.safeParse(signature).success;
 }
-/** The Messages API refuses a text block with no visible text (HTTP 400), which other providers may have recorded. */
-const blankText = (block: MessageParam["content"][number]) => typeof block !== "string" && block.type === "text" && !block.text.trim();
-/** orca never prefills: a request ending in an assistant message that holds only reasoning is one whose reply never
- * came (a failed or empty response), and the Messages API refuses to continue it. */
+const blankText = (block: MessageParam["content"][number]) => typeof block !== "string" && block.type === "text" && block.text.trim() === "";
 const reasoningOnly = (message: MessageParam) => message.role === "assistant" && typeof message.content !== "string"
   && message.content.every(block => block.type === "thinking" || block.type === "redacted_thinking");
 export function claudeMessages(messages: MessageParam[]): MessageParam[] {
-  for (const message of messages) if (Array.isArray(message.content)) for (const block of message.content) {
-    if (block.type === "image") {
-      if (message.role !== "user") throw new Error("assistant image input is unsupported.");
-      validatedBase64(block);
-    }
-    // A tool's image result (`read` of an image) goes inside its tool_result, as the Messages API admits.
-    if (block.type === "tool_result" && Array.isArray(block.content)) for (const item of block.content) if (item.type === "image") {
-      if (message.role !== "user") throw new Error("assistant image input is unsupported.");
-      validatedBase64(item);
-    }
-  }
+  const problem = imageProblem(messages);
+  if (problem !== undefined) throw new Error(problem);
   const kept = messages.map((message) => ({
     ...message,
     content: typeof message.content === "string" ? message.content
       : message.content.filter((block) => !blankText(block) && (block.type !== "thinking" || !foreignReasoning(block))),
   })).filter((message) => message.content.length > 0);
-  while (kept.length && reasoningOnly(kept.at(-1)!)) kept.pop();
+  for (let last = kept.at(-1); last !== undefined && reasoningOnly(last); last = kept.at(-1)) kept.pop();
   return kept;
 }
 
-export function claudeRequestSettings(model: string, settings: RequestSettings = {}) {
-  validateSettings(model, settings);
+function imageProblem(messages: MessageParam[]): string | undefined {
+  for (const message of messages) if (Array.isArray(message.content)) for (const block of message.content) {
+    const images = block.type === "image" ? [block]
+      : block.type === "tool_result" && Array.isArray(block.content) ? block.content.flatMap(item => item.type === "image" ? [item] : []) : [];
+    for (const image of images) {
+      if (message.role !== "user") return "assistant image input is unsupported.";
+      const checked = validatedBase64(image);
+      if (!checked.ok) return checked.error;
+    }
+  }
+  return undefined;
+}
+
+const wireEffort = z.custom<NonNullable<OutputConfig["effort"]>>(value => typeof value === "string" && value.length > 0);
+
+export function claudeRequestSettings(model: string, settings: RequestSettings = {}): Pick<MessageCreateParamsBase, "output_config" | "speed"> {
+  const checked = validateSettings(model, settings);
+  if (!checked.ok) throw new Error(checked.error);
   return {
-    ...(settings.effort ? { output_config: { effort: settings.effort } } : {}),
-    ...(settings.fast ? { speed: "fast" as const } : {}),
+    ...(settings.effort !== undefined ? { output_config: { effort: wireEffort.parse(settings.effort) } } : {}),
+    ...(settings.fast === true ? { speed: "fast" } : {}),
   };
 }

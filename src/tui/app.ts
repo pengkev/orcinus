@@ -1,1541 +1,951 @@
-import { stat } from "node:fs/promises";
-import { workViews } from "../core/data/projects";
-import { chatItems, chatScreen, fittingHeader, headerRows } from "./screen";
-import { writeClipboardText, readClipboardImage } from "./components";
-import { imageLabels, MAX_IMAGES, pendingImageInputs, saveImage, saveImageInput } from "../core/data/images";
-import type { ImageRef } from "../protocol";
-import { contextStatus } from "./header";
-import { listTasks } from "../core/data/tasks";
-import { runningAgentCount, TaskCounts } from "./footer";
-import { InputFeedback, compactedNotice } from "./footer";
-import { settingChange, effectiveSettings, setEffort } from "../core/data/projects";
-// Sticky top and bottom bars around a scrollable conversation. Only changed
-// screen rows are redrawn; on exit the active transcript is printed back to
-// the terminal's normal scrollback. One page per orchestrator: Ctrl+N starts one named
-// orch-xxxx (/rename gives it a display name), Ctrl+H and Ctrl+L move between
-// them, Ctrl+B lists every project (open, pin, delete) on the work page
-// (work-page.ts). Type to talk to the page's orchestrator; worker and reviewer reports
-// arrive through its inbox and show up while you wait. /help lists the commands.
+import { basename } from "node:path";
+import { readFile } from "node:fs/promises";
+import { saveViewer, viewerHere } from "../core/viewer";
+import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../config";
+import { contextWindow } from "../api/model";
+import { answerConfirm, pendingConfirms, type Confirm } from "../core/confirm";
+import { createConversation, listConversations, readConversation, type Conversation } from "../core/conversations";
+import { daemonPid, readStatus, type DaemonStatus } from "../core/daemon/channel";
+import { removeConversation } from "../core/lifecycle";
+import { ensureDaemon, say, unsay } from "../core/daemon/client";
+import { readLive } from "../core/daemon/live";
+import { saveImage } from "../core/images";
+import { COMMANDS, command as coreCommand, readViewClear, rejectsArguments, type CommandContext, type CoreCommand, type Run } from "../core/commands";
+import { readInputHistory, recordInput, remember } from "../core/input-history";
+import { pending } from "../core/inbox";
+import { enabledNames } from "../core/plugins/enable";
+import { availablePlugins } from "../core/plugins/loader";
+import type { Attach, Fold, PickOptions, Row, Section, Tab, UiHost } from "../core/plugins/types";
+import { bubblesFor, createBubble, ensureBubble, joinBubble, leaveBubbles, readBubble, setBubblePlugin } from "../core/bubbles";
+import { runners, stopAgent, stopAgents } from "../core/runner/runtime";
+import { listRuns, live } from "../core/runner/runs";
+import { openTranscript, type Transcript } from "../core/transcript";
+import { trustState } from "../core/trust";
+import type { AgentEvent, Entry, Message, OpenSpan } from "../core/types";
+import { dim, editor, fit, keyLog, noColour, OPENABLE, pastel, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
+import { bubbleChoices, bubbleDetails, bubbleEntries, bubbleRows, bubbleTarget, type BubbleChoice } from "./bubbles";
+import { archivedSection, isHeading, shelved } from "./archive";
+import { isProblem, pluginDetails, pluginRows } from "./plugins-page";
+import { archiveItems, restoreItems, shelfEntry, shelfKey } from "../core/shelf";
+import { loadUis, type BoundUi } from "./plugins";
+import { composerRows, items, pieces, tail, userItem, type ComposerBox } from "./view";
+import { browsing, newer, older, onRecalled, sinceClear, type Browse, type Step } from "./history";
+import { renderWork, type WorkTab } from "./work";
+import { pickHint, pickKey, pickRows, pickStart, type PickState } from "./pick";
+import { learnModel, type Choice } from "../core/settings";
+import { Alerts, gistOf, type Notice } from "./alerts";
 
-import { accountChoices, deletionSummary, login, resetProject, useAccount, sendAgentFeedback, restoreConversations } from "./commands";
-import { checkContextClear } from "./commands";
-import { activeAgentRows, liveAgentsOrNull, processes } from "../core/tmux";
-import { directories, displayName, listProjects, newProjectName, setDisplayName } from "../core/data/projects";
-import { activeRoles, chooseBubble, chooseModel, effortChoices, modelChoices, pageAccount, pageBubble, setModel, switchAllMenu, type Choice, type Scope } from "./commands";
-import { paths } from "../config";
-import { projectIdentity } from "../core/data/projects";
-import { effectiveModel } from "../core/data/projects";
-import type { Message } from "../protocol";
-import type { Orchestrator } from "../core/agent-loop/orc";
-import type { Entry } from "../protocol";
-import { format } from "node:util";
-import { follow, parts } from "./conversation";
-import { editor as ed } from "./footer";
-import type { Key } from "./components";
-import { historyRows, type Line, type Shown } from "./conversation";
-import { appendHistory, keepable, loadHistory, remember, MAX_INPUT_HISTORY } from "./history";
-import { MarkdownStream } from "./conversation";
-import { helpLines, type CommandHelp } from "./footer";
-import { pageQuestions, Questions, QUESTION_DELAY_MS } from "./footer";
-import { fromUserLines, replyLines, reportLine, restore, plainToolLine, unresolvedCalls, userLines } from "./conversation";
-import { deliveredImageBytes, ImageLists, openDeliveredMedia, openLink, type DeliveredMedia } from "./commands";
-import { open } from "../core/data/transcripts";
-import { bold, dim, fit, ImageOverlay, sanitize, repositoryTitle } from "./components";
-import { commit, helpPanel, inputArea, inputGeometry, statusRows, type Frame, type Help, type Input, type InputArea } from "./footer";
-import type { Terminal, screens } from "./components";
-import { shimmer } from "./components";
-import { chapterRows, headerView, roleLines } from "./header";
-import { Calls, collapseCalls, foldKeys } from "./conversation";
-import type { ToolCall, ToolOutcome } from "../protocol";
+type Modal =
+  | { kind: "confirm"; question: string; resolve: (yes: boolean) => void }
+  | { kind: "input"; prompt: string; input: TextInput; resolve: (text: string | null) => void }
+  | { kind: "pick"; state: PickState; resolve: (index: number | null) => void };
 
-export { helpLines } from "./footer";
-export { lineRows, type Line } from "./conversation";
+type Page = { tab: number; index: number; detailTop: number; rows: Row[]; details: Section[]; error: string | null; status: string; archiveOpen: boolean };
 
-import { type Page, type AppDeps, type ToolEvents, type Clock, realClock, SPINNER, FRAME_MS, RESIZE_MS, SPIN_MS, TICK_MS, LIVE_CHECK_MS, type ActiveMenu, type ClearConfirmation, type Command, parseCommand, type KeyLayer, menuKeyId, active, EDITS, typedText } from './app-state';
-import { WorkPages } from "./work-page";
-export { type Page, type AppDeps, type ToolEvents, type Clock, AGENTS_TICK_MS, type Command, parseCommand, type KeyLayer } from './app-state';
+export type AppDeps = {
+  terminal: Terminal;
+  directory: string;
+  now: () => number;
+  ensureDaemon: (conversation: string) => Promise<Result<number>>;
+  clipboard: () => Promise<Result<Uint8Array>>;
+  copy: (text: string) => Promise<Result<null>>;
+  pasteText: () => Promise<Result<string>>;
+  openUrl: (url: string) => Promise<Result<null>>;
+  open: (path: string) => Promise<void>;
+  stopAgents: (conversation: string) => Promise<string[]>;
+  exit: (code: number) => void;
+};
+
+const POLL_MS = 250;
+const FRAME_MS = 40;
+const NOTE_ROWS = 4;
+const SIGN_IN_ROWS = 8;
+const errorText = (line: string): string => noColour() ? line : `\x1b[${pastel.red}m${line}\x1b[0m`;
+const SLOW_MS = 2000;
+const AGAIN_MS = 2000;
+const PICK_ROWS = 8;
+const HEADER_ROWS = 7;
+const EDITING_CHORDS = new Set(["d", "e", "j", "k", "u", "w", "y", "z"]);
 
 export class App {
-  pages: Page[] = [];
-  private modelGeneration = 0;
-  private clearing?: ClearConfirmation;
-  private _active = 0;
-  get active(): number { return this._active; }
-  set active(index: number) {
-    if (index !== this._active) { this.clipboardGeneration++; this.cancelClear(); this.modelGeneration++; this.helpTop = null; }
-    this._active = index; this.work.pageChanged();
-    if (this.page) void this.taskCounts.refresh(this.page); // opening or switching to a page reads its task count
-  }
-  private looseLines: string[] = [];
-  input = { text: "", cursor: 0 };
-  /** First input row on screen, kept between frames so the input area scrolls only when the cursor leaves it. */
-  private inputTop: number | undefined;
-  /** Null until explicitly opened; only a footer scroll position, never a history line. */
-  private helpTop: number | null = null;
-  private readonly taskCounts = new TaskCounts<Page>(page => (this.deps.taskCount ?? this.deps.tasks ?? listTasks)(page.project), page => this.validPage(page), () => this.draw(), page => (this.deps.processCount ?? (project => processes.processCount(project, this.deps.sessions)))(page.project));
-  /** The full-screen page of Agents, Tasks, Questions, Images and Projects; it takes every key while open. */
-  readonly work: WorkPages;
-
-  private helpContent?: { cols: number; inView: boolean; lines: string[] };
-  menu: ActiveMenu | null = null;
-  loggingIn = false;
-  /** Text typed while signing in, per page; sent when sign-in succeeds, dropped when it fails. */
-  private readonly queued = new Map<Page, { text: string; submission?: string; inputId: string; attachments?: ImageRef[] }[]>();
-  private readonly draftImages = new WeakMap<Page, ImageRef[]>();
-  private clipboardGeneration = 0;
-  private clipboardReading = false;
-  private readonly sending = new WeakMap<Page, Promise<void>>();
-  private images(page = this.page): ImageRef[] { return page ? this.draftImages.get(page) ?? [] : []; }
-  private imageOwner(page: Page, generation: number): boolean {
-    return generation === this.clipboardGeneration && this.page === page && this.validPage(page)
-      && !page.view && !this.menu && !this.clearing && !this.work.open && this.helpTop === null;
-  }
-  private async pasteImage(): Promise<void> {
-    const page = this.page;
-    if (!page || page.view) return this.note(dim("open a project chat before attaching an image."));
-    if (this.clipboardReading) return this.note(dim("an image read is already in progress; ctrl+v again when it finishes."));
-    if (this.images(page).length >= MAX_IMAGES) return this.note(dim("at most 4 images per prompt; ctrl+y removes the last image."));
-    const generation = ++this.clipboardGeneration;
-    this.clipboardReading = true;
-    try {
-      const identity = projectIdentity(page.project);
-      const image = await (this.deps.clipboardImage ?? readClipboardImage)();
-      if (!this.imageOwner(page, generation)) return;
-      if (projectIdentity(page.project) !== identity) throw new Error("project changed; image not attached.");
-      const ref = await saveImage(page.project, image.bytes, image.mime);
-      if (!this.imageOwner(page, generation)) return;
-      this.draftImages.set(page, [...this.images(page), ref]);
-    } catch (error) {
-      if (this.imageOwner(page, generation)) this.note(dim(`image not attached: ${error instanceof Error ? error.message : error}`), page);
-    } finally { this.clipboardReading = false; this.draw(); }
-  }
-  private removeImage(): void {
-    const page = this.page;
-    if (page && !page.view) this.draftImages.set(page, this.images(page).slice(0, -1));
-    this.draw();
-  }
-  private async recoverImages(page: Page): Promise<void> {
-    const inputs = await pendingImageInputs(page.project, page.orch.consumed?.());
-    if (!this.validPage(page)) return;
-    for (const input of inputs) if (!page.orch.consumed?.().has(input.inputId)
-      && !page.sent.some(m => m.inputId === input.inputId) && !this.queued.get(page)?.some(m => m.inputId === input.inputId)) {
-      page.sent.push({ ...input, retry: true });
-    }
-  }
-  private async retryImages(page?: Page): Promise<void> {
-    if (!page || page.view || this.loggingIn) return this.note(dim("open project chat and finish sign-in before retrying images."));
-    await this.recoverImages(page);
-    for (const item of [...page.sent]) if (item.attachments?.length && item.retry) {
-      await this.send(page, item.text, item.submission, item.inputId, item.attachments).catch(error => this.note(dim(String(error)), page));
-    }
-    this.runTurn(page);
-  }
-  /** Ctrl+X: echo every key as parsed until Esc, to see what a terminal really sends. */
-  keyEcho = false;
-  /** Input history while no page is open; a page keeps its own. */
-  private looseHistory: string[] = [];
-  /** How far back ↑ has gone (-1: not recalling), and in whose history. */
-  private historyAt = -1;
-  private historyPage: Page | undefined;
-  private done!: () => void;
-  private readonly finished: Promise<void>;
-  private readonly loginAbort = new AbortController();
-  private frameQueued = false;
-  /** When the last frame was written (wall clock), for the frame throttle. */
-  private lastFrame = 0;
-  private frameTimer: ReturnType<typeof setTimeout> | null = null;
-  /** Pending resize reprint; nothing is drawn until it fires, as the old geometry is stale. */
-  private resizeTimer: ReturnType<typeof setTimeout> | null = null;
-  /**
-   * Set once pages and terminal background are ready. Until then show only
-   * startup notes and transient "opening…" activity at the conversation tail.
-   */
-  private started = false;
-  private stopSpinner: (() => void) | null = null;
-  /** The animation timer's current period. */
-  private tickMs = 0;
-  private readonly imageView = new ImageOverlay(); // an image over the screen (Images page, Kitty graphics); next key closes it
-  private readonly followedInput = new WeakMap<Page, string>();
-  private liveCheckedAt = 0;
-  /** Liveness checks still running, per project; a tick skips a project while its last check is pending. */
-  private readonly liveChecks = new Map<string, Promise<void>>();
-  private closed = false;
-  private refreshing?: Promise<void>;
-  private refreshAgain = false;
-  private refreshForce = false;
-  private readonly deferredRefresh = new Set<Page>();
-  private readonly renderedHeads = new WeakMap<Page, string | undefined>();
-  private readonly refreshedTurns = new WeakSet<Page>();
-  /** Pages whose last rendering left out calls the running turn has not finished (they show as running rows instead); re-rendered once the turn ends. */
-  private readonly hidRunning = new WeakSet<Page>();
-  private readonly notices = new WeakMap<Page, Line[]>();
-  /** Reusable page-scoped progress and ephemeral feedback above the composer. */
-  private readonly feedback = new InputFeedback<Page>();
-
-  /** The active page's oldest open question in the live region, and the keys it takes (questions.ts). */
-  readonly questions: Questions;
+  private current: { conversation: Conversation; transcript: Transcript } | null = null;
+  private head: string | null = "unset";
+  private cached: screens.ScreenItem[] = [];
+  private lastText = "";
+  private events: AgentEvent[] = [];
+  private liveTurn = -1;
+  private liveOffset = 0;
+  private status: DaemonStatus | null = null;
+  private busy = false;
+  private waiting: OpenSpan | null = null;
+  private input: TextInput;
+  private drafts = new Map<string, { input: TextInput; history: Browse }>();
+  private box: { top: number; box: ComposerBox } | null = null;
+  private history: Browse = browsing([]);
+  private cleared = new Map<string, string | null>();
+  private viewClears = new Map<string, number>();
+  private readonly openedAt = Date.now();
+  private images: string[] = [];
+  private queued: Message[] = [];
+  private confirms: Confirm[] = [];
+  private note = "";
+  private noteError = false;
+  private signing: { controller: AbortController; text: string } | null = null;
+  private shownError: string | null = null;
+  private open = new Set<string>();
+  private modal: Modal | null = null;
+  private page: Page | null = null;
+  private uis: BoundUi[] = [];
+  private folds = new Map<string, Fold>();
+  private counts = "";
+  private account = "";
+  private bubbleName: string | null = null;
+  private model = "";
+  private learning = new Set<string>();
+  private settings = "";
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private frame: ReturnType<typeof setInterval> | null = null;
+  private lastSlow = 0;
+  private lastCtrlC = Number.NEGATIVE_INFINITY;
+  private quitting = false;
+  private noBubble = false;
+  private activePlugins: string[] = [];
+  private pluginsPage: { plugins: Awaited<ReturnType<typeof availablePlugins>>; enabled: string[] } | null = null;
+  private openTabs: { id: string; name: string; busy: boolean }[] = [];
+  private bubbles: Awaited<ReturnType<typeof bubbleEntries>> = { entries: [], loose: [] };
+  private readonly alerts: Alerts;
 
   constructor(private readonly deps: AppDeps) {
-    this.finished = new Promise<void>((r) => (this.done = r));
-    const app = this;
-    this.questions = new Questions({
-      page: () => app.page,
-      valid: page => !app.closed && app.pages.includes(page as Page) && !(page as Page).deleting,
-      get input() { return app.input; },
-      set input(v) { app.input = { text: v.text, cursor: v.cursor }; },
-      say: (line, page) => app.note(line, page as Page),
-      note: (text, page) => app.note(text, page as Page),
-      queue: (page, inputId, text) => { (page as Page).sent.push({ inputId, text, question: true }); app.draw(); },
-      unqueue: (page, inputId) => { const sent = (page as Page).sent; const at = sent.findIndex(m => m.inputId === inputId); if (at !== -1) sent.splice(at, 1); },
-      submitted: () => { void app.refreshSessions(); },
-      width: () => app.deps.term.cols,
-      now: () => app.clock.now(),
-      isCommand: (text) => app.commands.has(text.split(" ")[0]!),
-      run: (text) => { app.remember(text); return app.submit(text); },
-      draw: () => app.draw(),
-    }, deps.questions, deps.questionDelayMs ?? QUESTION_DELAY_MS);
-    deps.openMedia ??= async (project, media) =>
-      media.kind === "image" && await app.imageView.show(app.deps.term, () => deliveredImageBytes(project, media))
-        ? "" : openDeliveredMedia(project, media);
-    this.work = new WorkPages({
-      deps, questions: this.questions, get clock() { return app.clock; },
-      page: () => app.page, pages: () => app.pages, valid: page => app.validPage(page),
-      draw: () => app.draw(), reprint: () => app.reprint(),
-      opening: () => { app.beginMenu(); app.menu = null; app.helpTop = null; },
-      input: () => app.input, edit: k => app.edit(k),
-      noteRow: page => app.noteRow(page),
-      images: page => app.imageLists.get(page), readImages: page => app.imageLists.read(page, true), retryImages: page => app.retryImages(page),
-      taskCountChanged: page => app.taskCounts.refresh(page),
-      attach: (page, name, live) => app.attach(page, name, live),
-      openPage: project => app.openPage(project), closePage: index => app.closePage(index), newPage: (directory, bubble) => app.newPage(directory, bubble),
-    });
+    this.alerts = new Alerts(deps.terminal, process.env);
+    this.input = this.composerInput();
   }
 
-  get page(): Page | undefined { return this.pages[this.active]; }
+  private composerInput(): TextInput {
+    return new TextInput({ multiline: true, clipboard: this.clipboard(),
+      onSubmit: () => this.submit("steer"),
+      onVertical: (dir, atEdge) => this.recall(dir, atEdge),
+      onNote: (text, error) => { this.flash(text, error); } });
+  }
 
-  private get clock(): Clock { return this.deps.clock ?? realClock; }
+  private get composer(): editor.EditState { return this.input.state; }
 
-  /** Run until /quit; opens the given project, or every known one plus the repo we were started in, or a fresh orch-xxxx. */
-  async run(project?: string, url?: string): Promise<void> {
-    const { term } = this.deps;
-    term.open();
-    term.setTitle?.(repositoryTitle(this.deps.source ?? process.cwd()));
-    const restoreConsole = this.captureConsole();
-    term.onKey(k => {
-      const send = (key: Key) => { void this.onKey(key).catch(err => this.note(`error: ${err instanceof Error ? err.message : String(err)}`)); };
-      // The terminal can deliver several typed letters in one event. Where letters are commands
-      // (the work page, a menu, help, a confirmation) each is its own key; the rest goes to the composer whole.
-      if (k.name !== "char" || k.ctrl || k.alt || !k.text || [...k.text].length < 2) return send(k);
-      let offset = 0;
-      for (const char of k.text) {
-        if (!this.lettersAreCommands()) return send({ ...k, text: k.text.slice(offset) });
-        send({ ...k, text: char });
-        offset += char.length;
+  private clipboard(): InputClipboard {
+    return { copy: text => this.copyText(text), paste: () => this.deps.pasteText() };
+  }
+
+  private async copyText(text: string): Promise<Result<null>> {
+    const done = await this.deps.copy(text);
+    if (done.ok) return done;
+    return this.deps.terminal.copyOsc52?.(text) === true ? ok(null) : done;
+  }
+
+  private get conversation(): Conversation {
+    if (this.current === null) throw new Error("the TUI used its conversation before start()");
+    return this.current.conversation;
+  }
+
+  private get transcript(): Transcript {
+    if (this.current === null) throw new Error("the TUI used its transcript before start()");
+    return this.current.transcript;
+  }
+
+  conversationId(): string { return this.conversation.id; }
+
+  private chat(): { id: string; name: string } { return { id: this.conversation.id, name: this.conversation.name }; }
+
+  async refresh(): Promise<void> {
+    this.lastSlow = Number.NEGATIVE_INFINITY;
+    await this.poll();
+  }
+
+  private failed(error: unknown): void { this.flash(errorMessage(error), true); }
+
+  async start(): Promise<void> {
+    const here = (await listConversations()).filter(c => c.directory === this.deps.directory);
+    const existing = here.at(0);
+    this.openTabs = [...here].reverse().map(c => ({ id: c.id, name: c.name, busy: false }));
+    await this.switchTo(existing ?? await createConversation(this.deps.directory, null));
+    const fresh = existing === undefined;
+    this.deps.terminal.onKey(key => { this.key(key).catch((error: unknown) => { this.failed(error); }); });
+    this.deps.terminal.onResize(() => { this.head = "unset"; this.draw(); });
+    this.deps.terminal.onAction(action => { this.action(action); });
+    this.deps.terminal.open();
+    this.timer = setInterval(() => { this.poll().catch((error: unknown) => { this.failed(error); }); }, POLL_MS);
+    this.frame = setInterval(() => { if (this.animating()) this.draw(); }, FRAME_MS);
+    await this.poll();
+    if (fresh) this.offerBubble().catch((error: unknown) => { this.failed(error); });
+  }
+
+  stop(): void {
+    if (this.timer !== null) clearInterval(this.timer);
+    if (this.frame !== null) clearInterval(this.frame);
+    this.alerts.leave();
+    this.deps.terminal.close();
+  }
+
+  private async switchTo(conversation: Conversation): Promise<void> {
+    await saveViewer(conversation.id, viewerHere(process.env, process.pid)).catch(() => undefined);
+    if (this.current !== null) this.drafts.set(this.current.conversation.id, { input: this.input, history: this.history });
+    const draft = this.drafts.get(conversation.id);
+    this.input = draft?.input ?? this.composerInput();
+    this.lastSlow = Number.NEGATIVE_INFINITY;
+    this.noBubble = conversation.noBubble;
+    this.bubbleName = null;
+    const known = this.openTabs.find(tab => tab.id === conversation.id);
+    if (known === undefined) this.openTabs.push({ id: conversation.id, name: conversation.name, busy: false });
+    else known.name = conversation.name;
+    this.current = { conversation, transcript: openTranscript(paths.transcript(conversation.id, "orchestrator")) };
+    this.head = "unset";
+    this.events = [];
+    this.liveTurn = -1;
+    this.page = null;
+    this.history = draft?.history ?? browsing(await readInputHistory(conversation.id).catch((): string[] => []));
+    const loaded = await loadUis(conversation.id);
+    this.uis = loaded.uis;
+    this.folds = loaded.folds;
+    this.activePlugins = loaded.active;
+    if (loaded.problems.length > 0) this.flash(loaded.problems.join("; "));
+    this.deps.terminal.setTitle?.(`orca · ${conversation.name}`);
+    this.alerts.focus({ id: conversation.id, name: conversation.name });
+    await this.startDaemon(conversation.id);
+  }
+
+  async poll(): Promise<void> {
+    if (this.quitting) return;
+    const id = this.conversation.id;
+    this.transcript.refresh();
+    if (this.transcript.head() !== this.head) {
+      this.head = this.transcript.head();
+      const all = sinceClear(this.transcript.all(), this.cleared.get(id) ?? null);
+      const list = pieces(all);
+      this.cached = items(list, { cols: this.deps.terminal.cols, open: this.open, folds: this.folds });
+      const last = [...list].reverse().find(p => p.kind === "text");
+      this.lastText = last?.kind === "text" ? last.text : "";
+      this.alerts.notices(this.chat(), pluginNotices(all, this.activePlugins));
+    }
+    this.status = await readStatus(id);
+    const turnError = this.status?.error ?? null;
+    if (turnError !== null && turnError !== this.shownError) this.flash(`last turn failed: ${turnError}`, true);
+    this.shownError = turnError;
+    const pid = await daemonPid(id);
+    this.busy = this.status !== null && this.status.state === "turn" && pid !== null;
+    this.waiting = pid !== null && this.status !== null && this.status.state === "idle" ? this.status.phase : null;
+    this.alerts.turn({ ...this.chat(), busy: this.busy, error: turnError, gist: gistOf(this.lastText) });
+    if (this.busy && this.status !== null) {
+      if (this.status.turns !== this.liveTurn) { this.liveTurn = this.status.turns; this.liveOffset = 0; this.events = []; }
+      const read = await readLive(id, this.liveTurn, this.liveOffset);
+      this.liveOffset = read.offset;
+      this.events.push(...read.events);
+      for (const event of read.events) if (event.kind === "notice") this.flash(event.text);
+    } else this.events = [];
+    this.queued = (await pending(id, "orchestrator")).map(item => item.message).filter(m => m.from === "user");
+    this.confirms = await pendingConfirms(id);
+    if (this.confirms.length > 0 && this.modal === null) this.answerConfirms().catch((error: unknown) => { this.failed(error); });
+    if (this.deps.now() - this.lastSlow > SLOW_MS) {
+      this.lastSlow = this.deps.now();
+      await this.slow(pid);
+    }
+    this.draw();
+  }
+
+  private async slow(pid: number | null): Promise<void> {
+    const id = this.conversation.id;
+    if (pid === null && this.queued.length > 0) await this.deps.ensureDaemon(id).catch((error: unknown) => fail(errorMessage(error)));
+    const runs = await listRuns(id);
+    const running = runs.filter(r => r.agent !== "orchestrator" && live(r)).length;
+    const bubbles = (await bubblesFor(this.conversation.directory)).length;
+    const parts = [`${running} agent${running === 1 ? "" : "s"}`, `${bubbles} bubble${bubbles === 1 ? "" : "s"}`];
+    for (const bound of this.uis) for (const count of bound.ui.counts) {
+      const n = await count.count(bound.ctx).catch(() => null);
+      if (count.id === "questions") this.alerts.questions(this.chat(), n);
+      if (n !== null && n > 0) parts.push(count.label(n));
+    }
+    this.counts = parts.join(" │ ");
+    await this.refreshHeader();
+    for (const tab of this.openTabs) {
+      if (tab.id === id) { tab.busy = this.busy; continue; }
+      const status = await readStatus(tab.id);
+      tab.busy = status !== null && status.state === "turn" && await daemonPid(tab.id) !== null;
+      this.alerts.turn({ id: tab.id, name: tab.name, busy: tab.busy, error: status?.error ?? null, gist: "" });
+    }
+    if (this.page !== null) await this.loadPage();
+  }
+
+  private async refreshHeader(): Promise<void> {
+    const id = this.conversation.id;
+    const config = await loadConfig();
+    const meta = await readConversation(id);
+    const bubbleName = meta?.noBubble === true ? null : meta === null || meta.bubble === null ? null : (await readBubble(meta.bubble))?.name ?? meta.bubble;
+    const viewClear = await readViewClear(id);
+    if (this.conversation.id !== id) return;
+    if (viewClear !== null && viewClear.at > (this.viewClears.get(id) ?? this.openedAt)) {
+      this.viewClears.set(id, viewClear.at);
+      this.cleared.set(id, viewClear.head);
+      this.head = "unset";
+    }
+    if (meta !== null) {
+      this.current = { conversation: meta, transcript: this.transcript };
+      const tab = this.openTabs.find(t => t.id === id);
+      if (tab !== undefined && tab.name !== meta.name) { tab.name = meta.name; this.deps.terminal.setTitle?.(`orca · ${meta.name}`); }
+    }
+    this.alerts.configure(config.notifications, config.notificationChannel);
+    this.model = meta?.model ?? config.model;
+    this.learn(this.model);
+    this.settings = settingsLabel(meta);
+    this.bubbleName = bubbleName;
+    this.noBubble = meta?.noBubble === true;
+    this.account = this.model.startsWith("claude") ? `anthropic:${config.account.length > 0 ? config.account : "default"}` : `openai:${config.openaiAccount.length > 0 ? config.openaiAccount : "default"}`;
+  }
+
+  private async answerConfirms(): Promise<void> {
+    for (const confirm of this.confirms) {
+      const yes = await this.ask({ kind: "confirm", question: `${confirm.agent} asks: ${confirm.question}` });
+      await answerConfirm(this.conversation.id, confirm.id, yes);
+    }
+  }
+
+  private ask(modal: { kind: "confirm"; question: string }): Promise<boolean>;
+  private ask(modal: { kind: "input"; prompt: string; initial: string }): Promise<string | null>;
+  private ask(modal: { kind: "pick"; title: string; options: string[]; opts: PickOptions | undefined }): Promise<number | null>;
+  private ask(modal: { kind: "confirm"; question: string } | { kind: "input"; prompt: string; initial: string } | { kind: "pick"; title: string; options: string[]; opts: PickOptions | undefined }): Promise<boolean | string | number | null> {
+    return new Promise(resolve => {
+      if (modal.kind === "confirm") this.modal = { kind: "confirm", question: modal.question, resolve: yes => { this.modal = null; resolve(yes); this.draw(); } };
+      else if (modal.kind === "input") {
+        const done = (text: string | null): void => { this.modal = null; resolve(text); this.draw(); };
+        const input = new TextInput({ multiline: false, clipboard: this.clipboard(), onSubmit: text => { done(text); }, onNote: (text, error) => { this.flash(text, error); } }, modal.initial);
+        this.modal = { kind: "input", prompt: modal.prompt, input, resolve: done };
       }
-    });
-    term.onResize(() => this.resized());
-    term.onAction(a => { void this.action(a).catch(err => this.note(`error: ${err instanceof Error ? err.message : String(err)}`)); });
-    const poll = setInterval(() => {
-      if (this.page) this.checkLive(this.page.project);
-      this.watchPages();
-      this.questions.poll(this.pages);
-      this.work.poll();
-      void this.refreshSessions(false); // passive snapshots also follow responses consumed in another window
-      if (!this.loggingIn) this.runPending();
-    }, this.deps.pollMs ?? 2000);
-    try {
-      this.draw(); // "opening…" at once
-      const shaded = term.background?.then(() => this.draw()); // the input in the terminal's shade as soon as it is known
-      await this.openStartPages(project, url);
-      await shaded; // restored user rows first enter the viewport in the resolved shade
-      this.started = true;
+      else this.modal = { kind: "pick", state: pickStart(modal.title, modal.options, modal.opts), resolve: index => { this.modal = null; resolve(index); this.draw(); } };
       this.draw();
-      await this.finished;
-    } finally {
-      clearInterval(poll);
-      if (this.started) directories.rememberConversations(this.pages.map(p => p.project), this.page?.project);
-      this.closed = true;
-      for (const t of [this.frameTimer, this.resizeTimer]) if (t) clearTimeout(t);
-      this.stopSpinner?.();
-      this.stopSpinner = null;
-      this.loginAbort.abort();
-      // Closing the TUI leaves the orchestrator daemon and its turn running; dispose only stops following.
-      for (const p of this.pages) { p.orch.dispose?.(); p.view?.leave(); }
-      restoreConsole();
-      term.close();
-      await term.released;
-      this.leave();
+    });
+  }
+
+  private host(bound: BoundUi): UiHost {
+    return { ...bound.ctx, note: text => { this.flash(text); },
+      confirm: question => this.ask({ kind: "confirm", question }),
+      input: (prompt, initial) => this.ask({ kind: "input", prompt, initial }),
+      pick: (title, options, opts) => this.ask({ kind: "pick", title, options, opts }),
+      say: async text => { await say(this.conversation.id, text, [], "steer"); await this.startDaemon(this.conversation.id); },
+      open: async path => { await this.deps.open(path); },
+      attach: async plan => { await this.attach(plan); } };
+  }
+
+  private async startDaemon(conversation: string): Promise<boolean> {
+    const started = await this.deps.ensureDaemon(conversation).catch((error: unknown) => fail(errorMessage(error)));
+    if (!started.ok) this.flash(`daemon: ${started.error}`, true);
+    return started.ok;
+  }
+
+  private animating(): boolean {
+    return this.page === null && this.modal === null && (this.busy || (this.waiting !== null && this.waiting.kind !== "wait-inbox"));
+  }
+
+  private learn(model: string): void {
+    if (this.learning.has(model)) return;
+    this.learning.add(model);
+    learnModel(model).then(learned => { if (learned) this.draw(); }, () => undefined);
+  }
+
+  private flash(text: string, error = false): void { this.note = text.replace(/\s+/g, " ").trim(); this.noteError = error; this.draw(); }
+
+  private async key(key: Key): Promise<void> {
+    keyLog(`app ${JSON.stringify(key)} modal=${this.modal?.kind ?? "none"} page=${String(this.page !== null)}`);
+    if (key.ctrl === true && key.name === "c") { await this.interrupt(); return; }
+    if (this.modal !== null) { await this.modalKey(this.modal, key); return; }
+    if (this.page !== null) { await this.pageKey(key); return; }
+    this.note = "";
+    this.focusComposer();
+    if (key.ctrl === true && await this.chord(key)) { this.draw(); return; }
+    const handled = await this.input.key(key);
+    keyLog(`composer ${handled ? "took" : "left"} ${JSON.stringify(key)} focused=${String(this.input.isFocused)} selection=${JSON.stringify(editor.selection(this.composer))}`);
+    if (handled) { this.draw(); return; }
+    switch (key.name) {
+      case "tab": await this.submit(this.busy ? "follow" : "steer"); break;
+      case "escape": if (this.signing !== null) this.signing.controller.abort(); else await this.takeBack(); break;
+      case "pageup": case "wheelup": this.deps.terminal.scroll(key.name === "pageup" ? "page-up" : "up"); break;
+      case "pagedown": case "wheeldown": this.deps.terminal.scroll(key.name === "pagedown" ? "page-down" : "down"); break;
+      default: break;
     }
-  }
-
-  /** Open this checkout's conversations, or create its first automatically. */
-  private async openStartPages(project?: string, url?: string): Promise<void> {
-    await restoreConversations({ project, directory: url, source: this.deps.source,
-      open: (id, directory) => this.openPage(id, directory), note: text => this.note(text) });
-  }
-
-  /**
-   * Route console output (e.g. the config loader's warning) to temporary status
-   * feedback while the TUI runs, so nothing writes behind the pinned renderer's
-   * back. Returns the undo.
-   */
-  private captureConsole(): () => void {
-    const methods = ["log", "info", "warn", "error", "debug"] as const;
-    const saved = methods.map((m) => console[m]);
-    for (const m of methods) console[m] = (...args: unknown[]) => { for (const l of format(...args).split("\n")) this.note(l); };
-    return () => methods.forEach((m, i) => { console[m] = saved[i]!; });
-  }
-
-  quit(): void { this.work.close(); this.cancelClear(); this.modelGeneration++; this.done(); }
-
-  // --- output -----------------------------------------------------------------
-
-  /** Append a finished line to the page's agent view if one is up, else to the page (or the screen when there is none). */
-  say(line: string, page = this.page): void {
-    if (!page) { this.looseLines.push(line); return this.draw(); }
-    if (page.view) this.toView(page, page.view, [line]);
-    else { this.keepNotice(page, line); this.toPage(page, [line]); }
-  }
-
-  /**
-   * Runtime feedback ("model set to …", a rename, what the daemon
-   * keeper did): bounded text above the composer, replacing the page's
-   * previous note, never in the conversation or its restored history. Like the
-   * project list's status, the next keypress clears it; a mouse event does not.
-   */
-  note(text: string, page = this.page): void {
-    if (Bun.stripANSI(text).trimStart().startsWith("[model request]")) return; // Older daemons still emit lifecycle diagnostics.
-    if (page?.orch?.activity?.() && /^(?:compacting older conversation in the background…|orchestrator: compaction requested;)/.test(text.trim())) return;
-    this.feedback.set(page, "notice", { content: compactedNotice(text.trim()), lifetime: "ephemeral" });
     this.draw();
   }
 
-  /** The next input key clears the note, even before its queued frame paints; scrolling and mouse selection leave it. */
-  private clearNote(k: Key): void {
-    if (/^(?:wheel|mouse|page)/.test(k.name)) return;
-    this.feedback.dismiss(this.page);
-    this.draw();
+  private async chord(key: Key): Promise<boolean> {
+    if (key.shift === true || key.alt === true || key.cmd === true) return false;
+    if ((key.name === "a" && this.composer.text.length > 0) || EDITING_CHORDS.has(key.name)) return false;
+    if (key.name === "n") { await this.newConversation(); return true; }
+    if (key.name === "h" || key.name === "l") { await this.cycle(key.name === "h" ? -1 : 1); return true; }
+    if (key.name === "v") { await this.pasteImage(); return true; }
+    const tab = this.tabs().findIndex(t => t.chord === key.name);
+    if (tab === -1) return false;
+    await this.openPage(tab);
+    return true;
   }
 
-  /** The shown page's note, cut to one row. Rendering never changes its lifetime. */
-  private noteRow(page: Page | undefined): string | undefined {
-    return this.feedbackRows(page)[0];
-  }
-  private feedbackRows(page: Page | undefined): string[] {
-    if (page?.orch?.activity?.()?.compacting) this.feedback.set(page, "compaction", { content: "Compacting…", loading: true, lifetime: "persistent" });
-    else this.feedback.remove(page, "compaction");
-    return this.feedback.rows(page, this.deps.term.cols, this.clock.now());
-  }
-  private keepNotice(page: Page, line: Line): void {
-    const notes = this.notices.get(page) ?? [];
-    notes.push(line); this.notices.set(page, notes);
+  private focusComposer(): void {
+    if (this.modal?.kind === "input") { this.input.blur(); this.modal.input.focus(); return; }
+    if (this.modal !== null || this.page !== null) this.input.blur(); else this.input.focus();
   }
 
-  /** Finished lines of the page's own history; they reach the screen only while it is active and shows no agent. */
-  private toPage(page: Page, lines: Line[]): void {
-    page.lines.push(...lines);
-    this.draw();
+  private recall(dir: -1 | 1, atEdge: boolean): boolean {
+    const recalled = onRecalled(this.history, this.composer);
+    if (!recalled && this.composer.text.length > 0) return false;
+    if (!recalled && this.history.at !== null) this.history = browsing(this.history.entries);
+    const step: Step | null = dir === -1 ? older(this.history, this.composer) : newer(this.history);
+    if (step === null) return atEdge || recalled;
+    this.history = step.browse;
+    this.input.restore(step.state);
+    return true;
   }
 
-  /** Finished lines of an agent view; on screen only while it is what the active page shows. */
-  private toView(_page: Page, view: NonNullable<Page["view"]>, lines: Line[]): void {
-    view.lines.push(...lines);
-    this.draw();
-  }
-
-  /** Folds a click opened, by key (tools.ts `collapseCalls`), per history (a page's or a view's lines); a new history (syncTranscript) carries them over by order. */
-  private readonly openGroups = new WeakMap<readonly Line[], Set<string>>();
-
-  /** The lines a page shows (its agent view's, else its own): runs of finished calls folded into one line each, the clicked-open ones with their calls under it; `all` leaves every call as it is (the quit replay). */
-  private shown(page: Page, lines = page.view?.lines ?? page.lines, all = false): readonly Shown[] {
-    return all ? lines : collapseCalls(lines, this.openGroups.get(lines));
-  }
-
-  /** Model text and legacy tool output remain in conversation; runtime status uses the footer. */
-  private stream(page: Page, text: string, plain = false): void {
-    if (plain && !plainToolLine(text)) return this.note(text, page);
-    page.streamed = true;
-    if (!plain) return this.toPage(page, page.md.feedLines(text));
-    this.endPartial(page);
-    this.toPage(page, text.replace(/\n$/, "").split("\n"));
-  }
-
-  /** Consumption is the only normal path from a queued prompt to conversation history. */
-  private inbox(page: Page, msgs: Message[]): void {
-    this.followIncoming(page, msgs);
-    this.endPartial(page);
-    for (const m of msgs) {
-      if (m.from !== "user") { this.toPage(page, [reportLine(m.from, m.text)]); continue; }
-      // Match identity, not text: an identical external message is not an acknowledgement.
-      // Typed here: show only now, at the consumption boundary (answer-shaped chat stays chat).
-      // A question answered here leaves the queue the same way; settled questions leave no line.
-      const at = m.inputId ? page.sent.findIndex(item => item.inputId === m.inputId) : -1;
-      const item = at === -1 ? undefined : page.sent.splice(at, 1)[0];
-      if (item && !item.question) { this.toPage(page, userLines([m.text, imageLabels(m.attachments)].filter(Boolean).join("\n"))); continue; }
-      // Anything else from elsewhere (`orca msg`) as "> …", a question's answer as nothing: as restore shows them.
-      this.toPage(page, fromUserLines([m.text, imageLabels(m.attachments)].filter(Boolean).join("\n")));
+  private inputMouse(phase: "down" | "drag" | "up", row: number, col: number): void {
+    const at = this.box;
+    if (at === null || this.page !== null) return;
+    const bodyRow = row - at.top - at.box.bodyTop;
+    const inside = bodyRow >= 0 && bodyRow < at.box.bodyRows && col >= at.box.bodyLeft - 2;
+    if (phase === "down" && !inside) return;
+    const target = this.modal?.kind === "input" ? this.modal.input : this.input;
+    if (phase === "down" && this.modal !== null && this.modal.kind !== "input") {
+      if (this.modal.kind === "confirm") this.modal.resolve(false); else this.modal.resolve(null);
     }
-  }
-
-  /** New external input starts fresh activity. Local queued-prompt acknowledgements
-   * and continuing output preserve an intentional scroll through the current turn. */
-  private followIncoming(page: Page, messages: readonly Message[]): void {
-    const incoming = messages.findLast(message => message.from !== "user" || !message.inputId || !page.sent.some(sent => sent.inputId === message.inputId));
-    if (!incoming) return;
-    const key = JSON.stringify([incoming.from, incoming.inputId ?? incoming.event?.id, incoming.ts, incoming.text]);
-    if (this.followedInput.get(page) === key) return;
-    this.followedInput.set(page, key); // Live notification and durable refresh describe the same delivery.
-    if (page !== this.page || page.view) return;
-    this.deps.term.scroll("end");
-  }
-
-  /** A tool call started: it ends the streamed text and runs in the live region until it ends. */
-  private toolStarted(page: Page, call: ToolCall): void {
-    page.streamed = true;
-    this.endPartial(page);
-    page.calls.start(call);
+    target.mouse(phase, bodyRow, col - at.box.bodyLeft, this.deps.now());
     this.draw();
   }
 
-  /** Move what a page's stream still holds into its history. */
-  private endPartial(page: Page): void {
-    const blocks = page.md.flushLines();
-    if (blocks.length) this.toPage(page, blocks);
+  private inputWheel(dir: -1 | 1, row: number): void {
+    const at = this.box;
+    const bodyRow = at === null ? -1 : row - at.top - at.box.bodyTop;
+    const target = this.modal?.kind === "input" ? this.modal.input : this.input;
+    const inside = at !== null && this.page === null && bodyRow >= 0 && bodyRow < at.box.bodyRows;
+    if (!inside || !target.scroll(dir)) this.deps.terminal.scroll(dir === -1 ? "up" : "down");
+    this.draw();
   }
 
-  frame(): Frame {
-    const page = this.page;
-    const status = this.started && page ? this.status(page) : null;
-    const refs = this.images(page);
-    const showImages = refs.length > 0;
-    const notes = this.feedbackRows(page);
-    const { input, area } = this.inputFrame(statusRows(status, this.deps.term.cols - 4, this.composerRows()).length + (showImages ? 1 : 0) + notes.length);
-    if (showImages) {
-      area.lines.unshift(dim(`${imageLabels(refs)} · ctrl+y remove last`.slice(0, this.deps.term.cols)));
-      area.row++;
+  private async remember(text: string): Promise<void> {
+    const id = this.conversation.id;
+    this.history = browsing(remember(this.history.entries, text));
+    const saved = await recordInput(id, text).catch(() => null);
+    if (saved !== null && this.conversation.id === id && this.history.at === null) this.history = browsing(saved);
+  }
+
+  private async modalKey(modal: Modal, key: Key): Promise<void> {
+    if (modal.kind === "confirm") {
+      if (key.name === "char" && (key.text === "y" || key.text === "Y")) modal.resolve(true);
+      else if ((key.name === "char" && (key.text === "n" || key.text === "N")) || key.name === "escape") modal.resolve(false);
+      return;
     }
-    area.lines.unshift(...notes); area.row += notes.length;
+    if (modal.kind === "pick") {
+      const step = pickKey(modal.state, key);
+      if (step.kind === "done") { modal.resolve(step.index); return; }
+      if (step.kind === "move") modal.state = step.state;
+      this.draw();
+      return;
+    }
+    if (key.name === "escape") { modal.resolve(null); return; }
+    modal.input.focus();
+    await modal.input.key(key);
+    if (this.modal === modal) this.draw();
+  }
+
+  private async submit(delivery: "steer" | "follow"): Promise<void> {
+    const text = this.composer.text.trim();
+    if (text.length === 0 && this.images.length === 0) return;
+    const [name = "", ...rest] = text.startsWith("/") ? text.slice(1).split(/\s+/) : [];
+    const known = coreCommand(name);
+    if (known !== null && rejectsArguments(known, rest)) { this.flash(`/${name} takes no arguments`, true); return; }
+    this.input.setValue("");
+    if (text.length > 0) await this.remember(text);
+    else this.history = browsing(this.history.entries);
+    if (text.startsWith("/")) { await this.command(text); return; }
+    await say(this.conversation.id, text, this.images, delivery);
+    this.images = [];
+    this.deps.terminal.scroll("end");
+    await this.startDaemon(this.conversation.id);
+    await this.poll();
+  }
+
+  private async takeBack(): Promise<void> {
+    const last = this.queued.at(-1);
+    if (last === undefined) return;
+    const message = await unsay(this.conversation.id, last.id);
+    if (message === null) return;
+    this.input.setValue(message.text);
+    this.history = browsing(this.history.entries);
+    this.images = message.images;
+    await this.poll();
+  }
+
+  private async pasteImage(): Promise<void> {
+    try {
+      const read = await this.deps.clipboard();
+      if (!read.ok) { this.flash(`paste failed: ${read.error}`, true); return; }
+      const saved = await saveImage(this.conversation.id, read.data);
+      if (!saved.ok) { this.flash(`paste failed: ${saved.error}`, true); return; }
+      this.images.push(saved.data);
+      this.flash(`image attached (${this.images.length})`);
+    } catch (error) { this.flash(`paste failed: ${errorMessage(error)}`, true); }
+  }
+
+  private async cycle(step: number): Promise<void> {
+    const at = this.openTabs.findIndex(tab => tab.id === this.conversation.id);
+    const next = this.openTabs[(at + step + this.openTabs.length) % this.openTabs.length];
+    const conversation = next === undefined || next.id === this.conversation.id ? null : await readConversation(next.id);
+    if (conversation !== null) await this.switchTo(conversation);
+    this.draw();
+  }
+
+  private async closeTab(): Promise<void> {
+    if (this.openTabs.length < 2) { this.flash("the last open chat stays open"); return; }
+    const at = this.openTabs.findIndex(tab => tab.id === this.conversation.id);
+    await this.cycle(at === this.openTabs.length - 1 ? -1 : 1);
+    this.openTabs.splice(at, 1);
+    this.draw();
+  }
+
+  private async newConversation(bubble: string | null = null): Promise<void> {
+    const choice = bubble !== null ? { kind: "join" as const, id: bubble } : await this.chooseBubble("bubble for the new chat");
+    if (choice === null) return;
+    const created = await createConversation(this.deps.directory, null);
+    const applied = await this.applyBubble(created.id, choice);
+    if (!applied) return;
+    this.page = null;
+    await this.switchTo((await readConversation(created.id)) ?? created);
+  }
+
+  private async chooseBubble(title: string): Promise<BubbleChoice | null> {
+    const { options, choices } = await bubbleChoices(this.deps.directory);
+    const pick = await this.ask({ kind: "pick", title, options, opts: undefined });
+    return pick === null ? null : choices[pick] ?? null;
+  }
+
+  private async applyBubble(conversation: string, choice: BubbleChoice): Promise<boolean> {
+    if (choice.kind === "none") { const left = await leaveBubbles(conversation); if (!left.ok) this.flash(left.error, true); return left.ok; }
+    if (choice.kind === "join") { const joined = await joinBubble(conversation, choice.id); if (!joined.ok) this.flash(joined.error, true); return joined.ok; }
+    const name = await this.ask({ kind: "input", prompt: "name the new bubble: ", initial: basename(this.deps.directory) });
+    if (name === null) return false;
+    const made = await createBubble(conversation, name);
+    if (!made.ok) this.flash(made.error, true); else this.flash(`new bubble ${made.data.name}`);
+    return made.ok;
+  }
+
+  private async offerBubble(): Promise<void> {
+    const choice = await this.chooseBubble("bubble for this chat");
+    if (choice === null) return;
+    const id = this.conversation.id;
+    if (!await this.applyBubble(id, choice)) return;
+    const conversation = await readConversation(id);
+    if (conversation !== null && this.conversation.id === id) await this.switchTo(conversation);
+    this.lastSlow = Number.NEGATIVE_INFINITY;
+    await this.poll();
+  }
+
+  private async deleteChat(row: Row | undefined): Promise<void> {
+    const target = bubbleTarget(row);
+    if (target.kind !== "conversation") { this.flash("d deletes a chat: select one under its bubble"); return; }
+    const meta = await readConversation(target.id);
+    if (meta === null) return;
+    const yes = await this.ask({ kind: "confirm", question: `delete chat ${meta.name}? its transcript, agents, worktrees and data go (the bubble stays)` });
+    if (!yes) return;
+    const notes: string[] = [];
+    const removed = await removeConversation(meta.id, text => { notes.push(text.trim()); });
+    if (!removed.ok) { this.flash(`delete: ${removed.error}`, true); return; }
+    this.openTabs = this.openTabs.filter(tab => tab.id !== meta.id);
+    if (meta.id === this.conversation.id) {
+      const page = this.page;
+      const next = this.openTabs[0];
+      const other = next === undefined ? null : await readConversation(next.id);
+      await this.switchTo(other ?? await createConversation(this.deps.directory, null));
+      this.page = page;
+    }
+    this.drafts.delete(meta.id);
+    this.flash(`deleted ${meta.name}${notes.length > 0 ? ` (${notes.join("; ")})` : ""}`);
+  }
+
+  private async command(text: string): Promise<void> {
+    const [name = "", ...rest] = text.slice(1).split(/\s+/);
+    const args = rest.join(" ");
+    if (name === "quit" || name === "close") { await this.quit(); return; }
+    if (name === "kill") { await this.kill(); return; }
+    if (name === "help") { this.flash(`Enter send · Shift+Enter new line · Tab queue after the work · Esc take back · Ctrl+C or /stop stop the turn · Ctrl+C twice or /kill stop every agent and quit · /close quit, the daemon and agents keep running · /close-tab close the tab · Ctrl+A agents · Ctrl+B bubbles · Ctrl+P plugins · Ctrl+V image · Ctrl+N new · Ctrl+H/Ctrl+L switch chats · ↑/↓ earlier input · ⌥←/→ words · ⌘←/→ line · ⌘A select all · ⌘Z/⌘⇧Z undo/redo (Ctrl+Z/Ctrl+Y) · ⌘C/⌘X/⌘V copy/cut/paste · ${COMMANDS.map(c => `/${c.name}`).join(" ")}${this.commands().map(c => ` /${c.name}`).join("")}`); return; }
+    if (name === "close-tab") { await this.closeTab(); return; }
+    if (name === "plugins") { await this.openPage(this.tabs().findIndex(t => t.id === "plugins")); return; }
+    const core = coreCommand(name);
+    if (core !== null && core.run !== null) { await this.runCore(core, core.run, rest.filter(a => a.length > 0)); return; }
+    const own = this.uis.flatMap(bound => bound.ui.commands.map(command => ({ bound, command }))).find(c => c.command.name === name);
+    if (own === undefined) { this.flash(`unknown command /${name}`); return; }
+    try { await own.command.run(args, this.host(own.bound)); } catch (error) { this.flash(`/${name}: ${errorMessage(error)}`, true); }
+  }
+
+  private commandContext(signal: AbortSignal | null, write: (text: string) => void): CommandContext {
+    const id = this.conversation.id;
+    const fallback = this.conversation;
     return {
-      cols: this.deps.term.cols, rows: this.deps.term.rows,
-      partial: page && !page.view ? page.md.pending : "",
-      running: page ? (page.view?.calls ?? page.calls).rows(this.clock.now(), this.deps.term.cols) : [],
-      activity: !this.started ? dim("opening…") : page ? this.activity(page) : undefined,
-      welcome: this.started && !!page && this.newChat(page),
-      status, input, inputArea: area,
-      // Project-owned submitted text only: never reconstruct from conversation
-      // user lines or from the chat/answer draft. This is presentation, not delivery.
-      queued: page ? { project: page.name, texts: [...page.sent.map(item => `${item.retry ? "[not confirmed; t on the Images page retries] " : ""}${item.text}${item.attachments?.length ? " " + imageLabels(item.attachments) : ""}`), ...(this.queued.get(page) ?? []).map(item => `${item.text}${item.attachments?.length ? " " + imageLabels(item.attachments) : ""}`)] } : undefined,
-      menu: this.menu,
-      help: this.helpView(),
-      question: this.questions.view(),
+      conversation: async () => ok((await readConversation(id)) ?? fallback),
+      directory: this.deps.directory,
+      ensureDaemon: conversation => this.deps.ensureDaemon(conversation).catch((error: unknown) => fail(errorMessage(error))),
+      stopAgents: conversation => this.deps.stopAgents(conversation),
+      write,
+      openBrowser: async url => { await this.deps.openUrl(url); },
+      signal,
     };
   }
 
-  private chapter(page: Page) {
-    return { tabs: this.pages, active: this.pages.indexOf(page), account: page.account, bubble: page.bubble, roles: roleLines(page.model, page.settings, page.roles, page.roleSettings), context: this.contextLabel(page), agent: page.view?.name };
-  }
-
-  /** The header's one-row form for the transcript printed on exit. */
-  private header(page: Page): string[] {
-    return chapterRows(this.chapter(page), this.deps.term.cols, 1);
-  }
-
-  /** The header as the screen shows it, with the fin swimming while the conversation works. */
-  private headerModel(page: Page | undefined): screens.ScreenHeader | null {
-    if (!page) return null;
-    this.deps.term.setTitle?.(repositoryTitle(paths.repo(page.project)));
-    // A new chat shows the static orca in the conversation; the fin swims in the header once the first prompt is sent.
-    return fittingHeader(headerView(this.chapter(page), this.started && this.newChat(page) ? null : { time: this.clock.now(), active: page.busy || !!page.view?.live }), this.deps.term.cols, this.deps.term.rows);
-  }
-
-  /** Submission hides the welcome immediately, even before inbox consumption. */
-  private newChat(page: Page): boolean {
-    return !page.view && !page.lines.length && !page.md.pending && !page.busy && !page.calls.size && !page.sent.length && !this.queued.get(page)?.length;
-  }
-
-  /** Independent read generations for captured page objects. */
-  private readonly modelVersions = new WeakMap<Page, number>();
-
-  private readModel(project: string): Promise<string> {
-    return this.deps.projectModel?.(project) ?? effectiveModel(project);
-  }
-
-  /** Refresh after a confirmed save or poll; late reads cannot overwrite newer captured-page state. */
-  async refreshHeader(page = this.page): Promise<void> {
-    if (!page) return;
-    const version = (this.modelVersions.get(page) ?? 0) + 1;
-    this.modelVersions.set(page, version);
-    const model = await this.readModel(page.project);
-    const [settings, account, bubble] = await Promise.all([effectiveSettings(page.project, model).catch(() => undefined), pageAccount(page.project), pageBubble(page.project)]);
-    const roles = activeRoles(page.project, model);
-    const own = Object.fromEntries(await Promise.all(Object.entries(roles).map(async ([role, m]) => [role, await effectiveSettings(page.project, m).catch(() => undefined)] as const)));
-    if (this.modelVersions.get(page) !== version || !this.pages.includes(page) || page.deleting) return; // a newer read or a closed page wins
-    const unchanged = model === page.model && account === page.account && bubble === page.bubble && JSON.stringify([settings, roles, own]) === JSON.stringify([page.settings, page.roles, page.roleSettings]);
-    page.model = model; page.roles = roles; page.account = account; page.bubble = bubble;
-    page.settings = settings; page.roleSettings = own;
-    if (!unchanged && page === this.page) this.draw();
-  }
-
-  /** Agent views show no session context; otherwise the orchestrator's own compaction limit. */
-  private contextLabel(page: Page): string {
-    const model = page.roles?.orchestrator ?? page.model; // the orchestrator's own model, its /model override if set
-    if (page.view || !model) return contextStatus(undefined);
-    return contextStatus(model, page.orch.contextUsage?.(model), page.orch.contextWindow?.(model));
-  }
-
-  private spinner(): string { return SPINNER[Math.floor(this.clock.now() / SPIN_MS) % SPINNER.length]!; }
-
-  /** Counts only: no shortcuts, repeated identities or transient animation in the footer. */
-  status(page: Page): string {
-    const questions = page.questions.loaded && !page.questions.error ? page.questions.open.length : "?";
-    const images = this.imageLists.get(page);
-    return this.taskCounts.withProcesses(page, `${page.agentCount ?? "?"} agents | ${this.taskCounts.label(page)} | ${questions} questions | ${images?.count ?? "?"} ${images?.rows.some(row => row.kind === "video") ? "media" : "images"}`, this.deps.term.cols);
-  }
-
-  /** Only the selected conversation can animate; tool rows already carry their own shimmer. */
-  activity(page: Page): string | undefined {
-    if ((page.view?.calls ?? page.calls).size) return undefined;
-    if (page.view) return page.view.live ? dim(`${this.spinner()} ${shimmer("working…", this.clock.now())}`) : undefined;
-    return page.busy && page.orch.activity?.()?.working !== false ? dim(this.turnStatus(page)) : undefined;
-  }
-
-  /** Fast frames only for visible animation, never because a background page is busy. */
-  private shimmering(): boolean {
-    const page = this.page;
-    return !!page && (!!(page.view?.calls ?? page.calls).size || !!this.activity(page));
-  }
-
-  /** "⠋ thinking… 3s" with the word shimmering; the surrounding dim resumes after it. */
-  private turnStatus(page: Page): string {
-    const now = this.clock.now();
-    const word = shimmer(page.streamed ? "working…" : page.sent.some(item => !item.retry) ? "queued…" : "thinking…", now);
-    return `${this.spinner()} ${word}\x1b[2m ${Math.floor((now - page.busySince) / 1000)}s`;
-  }
-
-  /** Run the spinner timer only while some page is busy or viewing a live agent. */
-  private animate(): void {
-    const fast = this.shimmering();
-    const ms = fast ? TICK_MS : SPIN_MS;
-    const want = !this.closed && (fast || this.pages.some(active) || !!this.page?.orch.activity?.()?.compacting);
-    if (this.tickMs !== ms || !want) { this.stopSpinner?.(); this.stopSpinner = null; }
-    this.tickMs = ms;
-    if (want && !this.stopSpinner) this.stopSpinner = this.clock.every(() => this.tick(), ms);
-  }
-
-  private tick(): void {
-    const now = this.clock.now();
-    if (now - this.liveCheckedAt >= LIVE_CHECK_MS) {
-      this.liveCheckedAt = now;
-      for (const project of new Set(this.pages.filter((p) => p === this.page || p.view?.live).map((p) => p.project))) this.checkLive(project);
-    }
-    this.draw();
-  }
-
-  /** One agents call per project, never overlapping: mark views whose agent has finished. */
-  private checkLive(project: string): void {
-    if (this.liveChecks.has(project)) return;
-    const agents = this.deps.agents ?? activeAgentRows;
-    const check = agents(project)
-      .then((agents) => {
-        const live = new Set(agents.filter((a) => a.live).map((a) => a.name));
-        const count = runningAgentCount(agents);
-        for (const p of this.pages) if (p.project === project) p.agentCount = count;
-        this.draw();
-        for (const p of this.pages) if (p.project === project && p.view?.live && !agents.some(a => a.name === p.view!.name && a.status === "unknown") && !live.has(p.view.name)) { p.view.live = false; this.draw(); }
-      })
-      .catch(() => { for (const p of this.pages) if (p.project === project) p.agentCount = undefined; this.draw(); })
-      .finally(() => this.liveChecks.delete(project));
-    this.liveChecks.set(project, check);
-  }
-
-  /** The input and its laid-out area, keeping the window's top row between frames. */
-  private inputFrame(reserved: number): { input: Input; area: InputArea } {
-    const input: Input = { prompt: this.prompt(), text: this.input.text, cursor: this.input.cursor, top: this.inputTop };
-    const area = inputArea(input, this.deps.term.cols, this.composerRows(), reserved);
-    input.top = this.inputTop = area.top;
-    return { input, area };
-  }
-
-  /** Same available height as stickyRows: fixed header, plus at least one body row. */
-  private composerRows(): number {
-    return Math.max(1, this.deps.term.rows - headerRows(this.headerModel(this.page), this.deps.term.cols) - 1);
-  }
-
-  private inputWidth(prompt: string): number {
-    return inputGeometry(prompt, this.deps.term.cols, this.composerRows()).width;
-  }
-
-  private prompt(): string {
-    const view = this.page?.view;
-    if (this.questions.answering()) return dim("answer> ");
-    return view ? dim(`${view.name} > `) : dim("> ");
-  }
-
-  /** Coalesce changed pinned rows and the conversation viewport into the next frame. */
-  draw(): void {
-    if (this.closed) return;
-    this.questions.sync(); // the input holds the chat draft or the shown question's answer, as the state now wants
-    this.animate();
-    if (this.frameQueued || this.resizeTimer) return;
-    this.frameQueued = true;
-    // Throttled: the first draw after a quiet spell goes at once, a burst coalesces into one frame per FRAME_MS.
-    const wait = Math.max(0, this.lastFrame + FRAME_MS - Date.now());
-    this.frameTimer = setTimeout(() => {
-      this.frameQueued = false;
-      this.frameTimer = null;
-      if (!this.closed && !this.resizeTimer) this.flush();
-    }, wait);
-  }
-
-  /** Reflow the active conversation while preserving the bars and shell scrollback. */
-  reprint(): void {
-    this.draw();
-  }
-
-  /** A resize: wait until it settles, drawing nothing meanwhile (the old region's rows no longer match), then reprint. */
-  private resized(): void {
-    if (this.closed) return;
-    this.cancelClear();
-    if (this.resizeTimer) clearTimeout(this.resizeTimer);
-    this.resizeTimer = setTimeout(() => { this.resizeTimer = null; this.reprint(); }, RESIZE_MS);
-  }
-
-  private flush(): void {
-    this.lastFrame = Date.now();
-    if (this.imageView.active) return; // an image is on the screen; a frame now would paint over it.
-    try {
-      this.questions.sync(); // the input holds the chat draft or the shown question's answer
-      if (this.work.open) { this.deps.term.show(this.work.screen()); return; }
-      const page = this.page, cols = this.deps.term.cols;
-      const shown = !this.started ? [] : page ? this.shown(page) : this.looseLines;
-      this.deps.term.show(chatScreen(this.frame(), chatItems(shown, cols), this.headerModel(page)));
-    } catch (err) {
-      // A bad frame must not take the app down. Its lines are still in the page's history; say so once.
-      const note = `error drawing the screen: ${err instanceof Error ? err.message : String(err)}`;
-      if (note !== this.drawError) { this.drawError = note; this.note(dim(note)); }
-    }
-  }
-
-  /** A click asked for something: open or close a fold, open a link, open a work-page tab, copy the selection. */
-  private async action(a: screens.ScreenAction): Promise<void> {
-    if (a.kind === "copy") return this.copy(a.text);
-    if (a.kind === "link") return this.note(dim(await openLink(a.url, this.deps.openUrl)));
-    if (a.kind === "open") return this.work.show(a.tab);
-    const page = this.page;
-    if (!page) return;
-    const lines = page.view?.lines ?? page.lines;
-    const open = this.openGroups.get(lines) ?? new Set<string>();
-    if (!open.delete(a.key)) open.add(a.key);
-    this.openGroups.set(lines, open);
-    this.draw();
-  }
-
-  /** Copy text to the clipboard. Never awaited in the input path: a stalled pasteboard service (pbcopy can hang for the
-   * whole timeout) must not freeze input or rendering; only a failure surfaces, as a note. */
-  private copy(text: string): void {
-    if (!text) return;
-    void (this.deps.clipboardText ?? writeClipboardText)(text).catch(error => this.note(dim(`copy failed: ${error instanceof Error ? error.message : String(error)}`)));
-  }
-
-  /** The last drawing error said, so a frame that keeps failing is reported once. */
-  private drawError = "";
-
-  /** After restoring the primary screen, print the active history and any partial reply. */
-  private leave(): void {
-    const page = this.page;
-    const held = page && !page.view ? page.md.pending : "";
-    // Folded groups cannot be opened once the TUI is gone: the scrollback gets every call.
-    const history = page ? this.shown(page, undefined, true) : this.looseLines;
-    const lines = [...(page ? this.header(page) : []), ...historyRows(history, this.deps.term.cols), ...(held ? held.split("\n") : [])];
-    this.deps.term.write(`\x1b[0m${commit(lines, this.deps.term.cols)}\x1b[?25h`);
-  }
-
-  // --- pages ------------------------------------------------------------------
-
-  /** Read-only reconciliation. Coalesce bursts, but a request arriving during a
-   * snapshot gets one trailing pass. Submission and turn ownership are separate. */
-  refreshSessions(force = true): Promise<void> {
-    if (force) this.clipboardGeneration++;
-    this.refreshAgain = true;
-    this.refreshForce ||= force;
-    if (this.refreshing) return this.refreshing;
-    this.refreshing = Promise.resolve().then(async () => {
-      do {
-        this.refreshAgain = false;
-        const forced = this.refreshForce;
-        this.refreshForce = false;
-        await Promise.all([
-          ...this.pages.map(page => this.refreshPage(page, forced)),
-        ]);
-        if (forced) await this.work.refresh("projects");
-        await this.refreshTaskViews(this.page, forced);
-      } while (this.refreshAgain && !this.closed);
-    }).finally(() => { this.refreshing = undefined; });
-    return this.refreshing;
-  }
-
-  private validPage(page: Page): boolean {
-    return !this.closed && !page.deleting && this.pages.includes(page);
-  }
-
-  private readonly metadataAt = new WeakMap<Page, number>();
-
-  private async refreshPage(page: Page, forced: boolean): Promise<void> {
-    if (!this.validPage(page)) return;
-    const nameBefore = page.name;
-    const now = this.clock.now();
-    const metadataDue = forced || now - (this.metadataAt.get(page) ?? -Infinity) >= 30_000;
-    const safe: Promise<unknown>[] = [];
-    if (metadataDue) {
-      this.metadataAt.set(page, now);
-      safe.push(this.refreshHeader(page),
-        displayName(page.project).then(name => { if (this.validPage(page) && page.name === nameBefore) page.name = name; }));
-    }
-    if (forced) safe.push(this.questions.refresh(page));
-    this.checkLive(page.project);
-    const results = await Promise.allSettled(safe);
-    try {
-      if (page.busy) this.deferredRefresh.add(page);
-      else if (await page.orch.refresh?.() === false || page.busy) this.deferredRefresh.add(page);
-      else if (this.validPage(page)) {
-        this.deferredRefresh.delete(page);
-        this.syncTranscript(page);
-        if (forced || page.sent.length) await this.recoverImages(page);
+  private async runCore(c: CoreCommand, run: Run, given: string[]): Promise<void> {
+    if (c.name === "login" && this.signing !== null) { this.flash("a sign-in is already waiting; esc cancels it", true); return; }
+    const signing = c.name === "login" ? { controller: new AbortController(), text: "signing in…   esc cancels" } : null;
+    const ctx = this.commandContext(signing === null ? null : signing.controller.signal, text => { if (signing !== null) { signing.text = `${text.trim()}   esc cancels`; this.draw(); } });
+    let args = given;
+    if (args.length === 0 && c.ask !== null) {
+      if (c.ask.kind === "input") {
+        const typed = await this.ask({ kind: "input", prompt: c.ask.prompt, initial: await c.ask.initial(ctx) });
+        if (typed === null) return;
+        args = [typed];
+      } else {
+        const listed = await c.ask.choices(ctx);
+        if (!listed.ok) { this.flash(`/${c.name}: ${listed.error}`, true); return; }
+        const picked = await this.choose(listed.data.title, listed.data.choices);
+        if (picked === null) return;
+        args = [picked];
       }
-      if (metadataDue) {
-        // Don't overwrite a history append/recall that raced the read.
-        const before = page.inputHistory, writing = page.savingHistory;
-        await writing;
-        const saved = await loadHistory(page.project);
-        if (this.validPage(page) && page.inputHistory === before && page.savingHistory === writing && this.historyAt === -1) {
-          page.inputHistory = [...saved.entries, ...before.filter(text => !saved.entries.includes(text))].slice(-MAX_INPUT_HISTORY);
-          page.historyLines = saved.lines;
-        }
-      }
-      const failed = results.find(r => r.status === "rejected");
-      if (failed?.status === "rejected") throw failed.reason;
-    } catch (error) {
-      if (this.validPage(page)) this.note(dim(`refresh failed (input retained): ${error instanceof Error ? error.message : String(error)}`), page);
     }
+    this.signing = signing;
+    this.draw();
+    const done = await run(args, ctx).catch((error: unknown) => fail(errorMessage(error)));
+    if (signing !== null) this.signing = null;
+    if (!done.ok) { this.flash(`/${c.name}: ${done.error}`, true); return; }
+    await this.refreshHeader();
+    this.flash(done.data);
+  }
+
+  private async choose<T>(title: string, choices: Choice<T>[]): Promise<T | null> {
+    if (choices.length === 0) return null;
+    const at = choices.findIndex(c => c.current);
+    const picked = await this.ask({ kind: "pick", title, options: choices.map(c => c.detail.length > 0 ? `${c.label}  ${c.detail}` : c.label), opts: { current: at === -1 ? null : at } });
+    return picked === null ? null : choices[picked]?.value ?? null;
+  }
+
+  private commands(): { name: string }[] {
+    const seen = new Map<string, { name: string }>();
+    for (const command of this.uis.flatMap(bound => bound.ui.commands)) if (!seen.has(command.name)) seen.set(command.name, command);
+    return [...seen.values()];
+  }
+
+  private pluginPages(): Map<string, Tab[]> {
+    return new Map(this.uis.map(bound => [bound.name, bound.ui.tabs]));
+  }
+
+  private openPluginPage(row: Row | undefined): void {
+    const page = this.page;
+    if (page === null || row === undefined || isProblem(row)) return;
+    const at = this.tabs().findIndex(t => t.plugin !== null && t.plugin.name === row.id);
+    if (at === -1) { page.status = this.activePlugins.includes(row.id) ? `${row.id} has no page; it adds tools or background work` : `${row.id} is off; t turns it on`; this.draw(); return; }
+    this.openPage(at).catch((error: unknown) => { this.failed(error); });
+  }
+
+  private async togglePlugin(row: Row | undefined): Promise<void> {
+    if (row === undefined || isProblem(row)) return;
+    const name = row.id, on = this.activePlugins.includes(name) || (this.pluginsPage?.enabled.includes(name) ?? false);
+    const ensured = this.conversation.bubble === null ? await ensureBubble(this.conversation.id) : null;
+    if (ensured !== null && !ensured.ok) { this.flash(ensured.error, true); return; }
+    const bubble = ensured === null ? this.conversation.bubble : ensured.data.id;
+    if (bubble === null) return;
+    const switched = await setBubblePlugin(bubble, name, on ? "off" : "on");
+    if (!switched.ok) { this.flash(switched.error, true); return; }
+    const index = this.page?.index ?? 0;
+    await this.switchTo((await readConversation(this.conversation.id)) ?? this.conversation);
+    await this.openPage(this.tabs().findIndex(t => t.id === "plugins"));
+    if (this.page !== null) { this.page.index = index; this.page.status = `${name} ${on ? "off" : "on"} for this bubble (agents pick it up from their next turn)`; await this.loadPage(); }
     this.draw();
   }
 
-  /** Only durable exact IDs acknowledge pending input. Re-rendering saved tool
-   * entries is presentation, never tool execution. Called idle, pre-stream, or
-   * mid-turn by a daemon client when an entry lands: the durable entries then
-   * supersede what the live events showed, so the stream's partial text and
-   * running calls are dropped with the old rendering (the events still ahead of
-   * the record follow again through the same hooks). */
-  private syncTranscript(page: Page, running = page.busy): void {
-    const consumed = page.orch.consumed?.();
-    const entries = page.orch.entries?.();
-    if (!entries) {
-      if (consumed) page.sent = page.sent.filter(m => !consumed.has(m.inputId));
+
+  private async interrupt(): Promise<void> {
+    const now = this.deps.now();
+    if (now - this.lastCtrlC < AGAIN_MS) { await this.kill(); return; }
+    this.lastCtrlC = now;
+    const stop = coreCommand("stop")?.run ?? null;
+    if (stop === null) return;
+    const running = (await readStatus(this.conversation.id).catch(() => null))?.state === "turn";
+    const done = await stop([], this.commandContext(null, () => undefined)).catch((error: unknown) => fail(errorMessage(error)));
+    if (!done.ok) { this.flash(`${done.error} · Ctrl+C again to stop every agent and quit`, true); return; }
+    this.flash(`${running ? "orchestrator stopped, agents keep running" : "nothing is running"} · Ctrl+C again to stop every agent and quit`);
+  }
+
+  private async kill(): Promise<void> {
+    if (this.quitting) return;
+    this.flash("stopping every agent, then quitting…");
+    const kill = coreCommand("kill")?.run ?? null;
+    for (const tab of this.openTabs) {
+      const meta = await readConversation(tab.id);
+      if (kill === null || meta === null) continue;
+      await kill([], { ...this.commandContext(null, () => undefined), conversation: async () => ok(meta) }).catch(() => undefined);
+    }
+    await this.quit();
+  }
+
+  private async quit(): Promise<void> {
+    this.quitting = true;
+    this.stop();
+    this.deps.exit(0);
+  }
+
+  private action(action: screens.ScreenAction): void {
+    if (action.kind === "toggle") {
+      if (this.open.has(action.key)) this.open.delete(action.key); else this.open.add(action.key);
+      this.head = "unset";
+      this.poll().catch((error: unknown) => { this.failed(error); });
+    } else if (action.kind === "open") {
+      const tab = this.tabs().findIndex(t => t.id === action.tab);
+      if (tab !== -1) this.openPage(tab).catch((error: unknown) => { this.failed(error); });
+    } else if (action.kind === "input") {
+      this.inputMouse(action.phase, action.row, action.col);
+    } else if (action.kind === "wheel") {
+      this.inputWheel(action.dir, action.row);
+    } else if (action.kind === "copy") {
+      const text = action.text;
+      this.copyText(text).then(done => { this.flash(done.ok ? `copied ${text.length} character${text.length === 1 ? "" : "s"}` : `copy failed: ${done.error}`, !done.ok); },
+        (error: unknown) => { this.failed(error); });
+    } else {
+      const url = action.url;
+      if (!OPENABLE.test(url)) { this.flash(`not opened: ${url}`); return; }
+      this.deps.openUrl(url).then(done => { this.flash(done.ok ? `opened ${url}` : `${done.error}: ${url}`, !done.ok); }, (error: unknown) => { this.failed(error); });
+    }
+  }
+
+  private tabs(): (WorkTab & { chord: string | null; plugin: BoundUi | null })[] {
+    return [{ id: "agents", title: "Agents", count: null, chord: "a", plugin: null },
+      ...this.uis.flatMap(bound => bound.ui.tabs.map(tab => ({ id: tab.id, title: tab.title, count: null, chord: tab.chord, plugin: bound }))),
+      { id: "bubbles", title: "Bubbles", count: null, chord: "b", plugin: null },
+      { id: "plugins", title: "Plugins", count: null, chord: "p", plugin: null }];
+  }
+
+  private async openPage(tab: number): Promise<void> {
+    this.page = { tab, index: 0, detailTop: 0, rows: [], details: [], error: null, status: "", archiveOpen: false };
+    await this.loadPage();
+    this.draw();
+  }
+
+  private async loadPage(): Promise<void> {
+    const page = this.page;
+    if (page === null) return;
+    const tab = this.tabs()[page.tab];
+    if (tab === undefined) return;
+    try {
+      if (tab.plugin === null && tab.id === "plugins") {
+        const plugins = await availablePlugins(this.conversation.directory, await trustState(this.conversation.directory) === "trusted");
+        this.pluginsPage = { plugins, enabled: await enabledNames(this.conversation.id) };
+        page.rows = pluginRows(plugins.plugins, plugins.problems, this.pluginsPage.enabled, this.pluginPages());
+      } else if (tab.plugin === null && tab.id === "bubbles") {
+        this.bubbles = await bubbleEntries(this.conversation.directory);
+        page.rows = bubbleRows(this.bubbles, this.conversation.id);
+      } else if (tab.plugin === null) {
+        const runs = await listRuns(this.conversation.id);
+        page.rows = runs.map(r => ({ id: r.agent, name: r.agent, status: r.state === "running" && !live(r) ? "exited" : r.state, info: `${r.bundle} · ${r.lastTool ?? "-"} · ${r.startedAt.slice(11, 16)}`,
+          tone: live(r) ? "good" : r.state === "failed" ? "bad" : "dim" }));
+      } else {
+        const def = tab.plugin.ui.tabs.find(t => t.id === tab.id);
+        const rows = def === undefined ? [] : await def.rows(tab.plugin.ctx);
+        page.rows = shelved(rows, await shelfEntry(this.conversation.id, shelfKey(tab.plugin.name, tab.id)), page.archiveOpen);
+      }
+      page.index = Math.min(page.index, Math.max(0, page.rows.length - 1));
+      page.error = null;
+      const row = page.rows[page.index];
+      page.details = row === undefined ? [] : await this.details(tab, row);
+    } catch (error) { page.error = errorMessage(error); page.rows = []; page.details = []; }
+  }
+
+  private async details(tab: ReturnType<App["tabs"]>[number], row: Row): Promise<Section[]> {
+    if (tab.plugin !== null) {
+      if (isHeading(row)) return [];
+      const own = await tab.plugin.ui.tabs.find(t => t.id === tab.id)?.details(row, tab.plugin.ctx) ?? [];
+      return [...archivedSection(await shelfEntry(this.conversation.id, shelfKey(tab.plugin.name, tab.id)), row), ...own];
+    }
+    if (tab.id === "bubbles") return bubbleDetails(this.bubbles, row);
+    if (tab.id === "plugins") return this.pluginsPage === null ? [] : pluginDetails(this.pluginsPage.plugins.plugins, this.pluginsPage.plugins.problems, this.pluginsPage.enabled, this.pluginPages(), row);
+    const run = (await listRuns(this.conversation.id)).find(r => r.agent === row.id);
+    if (run === undefined) return [];
+    const log = await readFile(run.log, "utf8").catch(() => "");
+    return [{ title: "Run", lines: [`state ${run.state}${live(run) ? " (live)" : ""}`, `bundle ${run.bundle} · branch ${run.branch} · runner ${run.runner}`, `started ${run.startedAt}${run.endedAt === null ? "" : ` · ended ${run.endedAt}`}`, ...(run.error === null ? [] : [`error ${run.error}`]), `log ${run.log}`] },
+      { title: "Log (last lines)", lines: log.split("\n").slice(-30) }];
+  }
+
+  private async pageKey(key: Key): Promise<void> {
+    const page = this.page;
+    if (page === null) return;
+    const tabs = this.tabs();
+    const tab = tabs[page.tab];
+    const char = key.name === "char" ? key.text ?? "" : "";
+    if (key.name === "escape" || char === "q") { this.page = null; this.draw(); return; }
+    if (key.name === "down" || char === "j") page.index = Math.min(page.rows.length - 1, page.index + 1);
+    else if (key.name === "up" || char === "k") page.index = Math.max(0, page.index - 1);
+    else if (key.name === "tab" || key.name === "right" || char === "l") { page.tab = (page.tab + 1) % tabs.length; page.index = 0; }
+    else if (key.name === "left" || char === "h") { page.tab = (page.tab - 1 + tabs.length) % tabs.length; page.index = 0; }
+    else if (/^[1-9]$/.test(char) && Number(char) <= tabs.length) { page.tab = Number(char) - 1; page.index = 0; }
+    else if (key.name === "pagedown") page.detailTop += 10;
+    else if (key.name === "pageup") page.detailTop = Math.max(0, page.detailTop - 10);
+    else if (char === "r") page.status = "";
+    else if (tab?.id === "bubbles" && (key.name === "enter" || char === "n")) { await this.bubbleEnter(page.rows[page.index]); return; }
+    else if (tab?.id === "bubbles" && char === "d") await this.deleteChat(page.rows[page.index]);
+    else if (tab?.id === "plugins" && key.name === "enter") { this.openPluginPage(page.rows[page.index]); return; }
+    else if (tab?.id === "plugins" && char === "t") { await this.togglePlugin(page.rows[page.index]); return; }
+    else if (tab?.id === "agents" && key.name === "enter") { await this.attachAgent(page.rows[page.index]); }
+    else if (tab?.id === "agents" && char === "s") { const row = page.rows[page.index]; if (row !== undefined) page.status = await stopAgent(this.conversation.id, row.id); }
+    else if (tab !== undefined && tab.plugin !== null && (char === "a" || char === "A" || char === "u" || (key.name === "enter" && isHeading(page.rows[page.index])))) await this.shelve(tab.plugin, tab.id, page, char);
+    else if (tab !== undefined && tab.plugin !== null) {
+      const def = tab.plugin.ui.tabs.find(t => t.id === tab.id);
+      const pressed = key.name === "enter" ? "enter" : char;
+      const action = isHeading(page.rows[page.index]) ? undefined : def?.actions.find(a => a.key === pressed);
+      if (action !== undefined) {
+        try { await action.run(page.rows[page.index] ?? null, this.host(tab.plugin)); } catch (error) { page.status = `${action.label}: ${errorMessage(error)}`; }
+      }
+    }
+    await this.loadPage();
+    this.draw();
+  }
+
+  private async shelve(plugin: BoundUi, tabId: string, page: Page, char: string): Promise<void> {
+    const key = shelfKey(plugin.name, tabId), id = this.conversation.id, now = new Date().toISOString();
+    const row = page.rows[page.index];
+    const entry = await shelfEntry(id, key);
+    if (char === "") { page.archiveOpen = !page.archiveOpen; return; }
+    if (char === "A") {
+      const active = page.rows.filter(r => !isHeading(r) && entry.archived[r.id] === undefined);
+      if (active.length === 0) { page.status = "nothing to archive"; return; }
+      if (!await this.ask({ kind: "confirm", question: `archive all ${active.length} on this tab? (u restores)` })) return;
+      await archiveItems(id, key, active.map(r => r.id), now);
+      page.status = `archived ${active.length}`;
       return;
     }
-    const head = entries.at(-1)?.uuid;
-    const previous = this.renderedHeads.get(page);
-    if (previous && previous !== head) {
-      const at = entries.findLastIndex(entry => entry.uuid === previous);
-      // Startup/replay is not new activity; only entries appended after the rendered head count.
-      if (at !== -1) this.followIncoming(page, entries.slice(at + 1).flatMap(entry => entry.type === "message" && !entry.contextSnapshot ? entry.inbox ?? [] : []));
+    if (row === undefined || isHeading(row)) return;
+    if (char === "a") {
+      if (entry.archived[row.id] !== undefined) { page.status = `${row.name} is already archived; u restores it`; return; }
+      await archiveItems(id, key, [row.id], now);
+      page.status = `archived ${row.name}`;
+      return;
     }
-    if (consumed) page.sent = page.sent.filter(m => !consumed.has(m.inputId));
-    this.imageLists.update(page, entries);
-    if (this.renderedHeads.get(page) === head) return;
-    const boundary = entries.findLast(entry => entry.type === "context-boundary")?.uuid, cleared = boundary !== page.contextBoundary;
-    page.contextBoundary = boundary;
-    if (cleared) {
-      this.notices.delete(page); this.feedback.clear(page); this.openGroups.delete(page.lines);
-    }
-    // Status is a live event, never restored from saved metadata or re-emitted by refresh.
-    page.md.reset(); page.calls.clear();
-    const lines = this.restored(page, entries, running);
-    // Keep local diagnostics, but don't duplicate what the record holds.
-    const saved = new Set(lines.map(line => JSON.stringify(line)));
-    const notes = (this.notices.get(page) ?? []).filter(line => !saved.has(JSON.stringify(line)));
-    this.notices.set(page, notes);
-    const next = [...lines, ...notes];
-    if (!cleared) this.carryOpen(page.lines, next);
-    page.lines = next;
-    this.renderedHeads.set(page, head);
-    if (page === this.page && !page.view) this.reprint();
+    if (entry.archived[row.id] === undefined) { page.status = `${row.name} is not archived`; return; }
+    await restoreItems(id, key, [row.id], now);
+    page.status = `restored ${row.name}`;
   }
 
-  /** The folds opened in `from` stay open in `to`, its re-rendering: the same fold is the same kind at the same place in order. */
-  private carryOpen(from: readonly Line[], to: readonly Line[]): void {
-    const open = this.openGroups.get(from);
-    if (!open?.size) return;
-    const ordinal = (keys: string[]) => { const seen = new Map<string, number>(); return keys.map(key => { const kind = key.split(":")[0]!, n = seen.get(kind) ?? 0; seen.set(kind, n + 1); return `${kind}#${n}`; }); };
-    const before = foldKeys(collapseCalls(from, open)), after = foldKeys(collapseCalls(to));
-    const was = new Map(ordinal(before).map((id, i) => [id, before[i]!])), now = ordinal(after);
-    this.openGroups.set(to, new Set(after.filter((_, i) => open.has(was.get(now[i]!) ?? ""))));
+  private async attach(plan: Attach): Promise<void> {
+    if (plan.kind === "shown") { this.flash(plan.note); return; }
+    const code = await this.deps.terminal.handOver(plan.argv);
+    this.head = "unset";
+    this.flash(code === 0 ? "back from the window" : `the window exited ${code}`);
   }
 
-  /** The record as lines. While the turn runs (`running`), the newest entry's calls without a result are left out: the live view shows them running, and the record says how they ended once it does. */
-  private restored(page: Page, entries: Entry[], running: boolean): Line[] {
-    const omit = running ? unresolvedCalls(entries) : undefined;
-    if (omit?.size) this.hidRunning.add(page); else this.hidRunning.delete(page);
-    return restore(entries, this.deps.term.cols, Infinity, omit);
+  private async attachAgent(row: Row | undefined): Promise<void> {
+    if (row === undefined) return;
+    const run = (await listRuns(this.conversation.id)).find(r => r.agent === row.id);
+    if (run === undefined || !live(run)) { this.flash(`${row.id} is not running`); return; }
+    const runner = (await runners(this.conversation.id)).find(r => r.name === run.runner);
+    if (runner === undefined) { this.flash(`${row.id} runs in ${run.runner}, which is off in this bubble`, true); return; }
+    const plan = await runner.attach(this.conversation.id, run.agent);
+    if (!plan.ok) { this.flash(plan.error, true); return; }
+    await this.attach(plan.data);
   }
 
-  async openPage(project: string, url?: string): Promise<Page> {
-    this.clipboardGeneration++;
-    this.modelGeneration++;
-    const existing = this.pages.findIndex((p) => p.project === project);
-    if (existing !== -1) {
-      if (existing !== this.active) { this.active = existing; this.reprint(); }
-      return this.pages[existing]!;
-    }
-    const page: Page = { project, name: project, orch: null as unknown as Orchestrator, lines: [], md: new MarkdownStream(), busy: false, busySince: 0, streamed: false, inputHistory: [], historyLines: 0, savingHistory: Promise.resolve(), sent: [], questions: pageQuestions(), view: null, calls: new Calls(), bubble: null };
-    // Runtime status belongs above the input, including failures and aborted requests.
-    const tools: ToolEvents = { onRefresh: () => { this.syncTranscript(page); this.refreshedTurns.add(page); this.draw(); }, onTool: (call) => this.toolStarted(page, call), onToolResult: (outcome) => this.toPage(page, [page.calls.finish(outcome)]), notice: text => this.note(text, page) };
-    page.orch = await this.deps.openOrchestrator(project, url, (text, plain) => this.stream(page, text, plain), (msgs) => this.inbox(page, msgs), tools);
-    // Like `claude --continue`: the page starts with what its transcript showed live (from the transcript the orchestrator loaded), and ↑ recalls what was typed.
-    // A turn already running elsewhere (the daemon's) shows its unfinished calls live, not as interrupted.
-    this.syncTranscript(page, await page.orch.pending().catch(() => false));
-    this.renderedHeads.set(page, page.orch.entries?.().at(-1)?.uuid);
-    const saved = await loadHistory(project);
-    if (!this.imageLists.has(page)) {
-      try { await this.imageLists.read(page); }
-      catch { /* The footer shows an unknown count. Opening Images reports the read error. */ }
-    }
-    page.inputHistory = saved.entries;
-    page.historyLines = saved.lines;
-    page.name = await displayName(project);
-    this.notices.set(page, [...this.looseLines]);
-    page.lines.unshift(...this.looseLines);
-    this.looseLines = [];
-    this.feedback.move(undefined, page);
-    page.model = await this.readModel(project); page.roles = activeRoles(project, page.model); page.account = await pageAccount(project);
-    page.settings = await effectiveSettings(project, page.model).catch(() => undefined);
-    try { page.sent.push(...(await pendingImageInputs(project, page.orch.consumed?.())).map(input => ({ ...input, retry: true }))); }
-    catch (error) { this.note(dim(`image recovery failed: ${error}`), page); }
-    this.pages.push(page);
-    this.active = this.pages.length - 1;
-    directories.attachConversation(project); // Opening is observation; only fresh input starts execution.
-    this.checkLive(project);
-    this.questions.poll([page]);
-    this.reprint();
-    void this.work.refresh("projects");
-    return page;
-  }
-
-  closePage(index = this.active): void {
-    this.clipboardGeneration++;
-    this.cancelClear();
-    this.helpTop = null;
-    this.modelGeneration++;
-    const page = this.pages[index];
-    if (!page) return;
-    this.questions.hide(page);
-    page.view?.leave();
-    page.orch.dispose?.();
-    this.pages.splice(index, 1);
-    if (index < this.active) this.active--;
-    this.active = Math.min(this.active, Math.max(0, this.pages.length - 1));
-    this.work.pageChanged();
-    this.reprint();
-  }
-
-  switchPage(delta: number): void {
-    this.clipboardGeneration++;
-    if (this.pages.length < 2) return;
-    this.active = (this.active + delta + this.pages.length) % this.pages.length;
-    this.reprint();
-  }
-
-  /** Every project id, open or on disk, with the name it shows, so no two pages read the same. */
-  private async shownNames(): Promise<Map<string, string>> {
-    const shown = new Map<string, string>(this.pages.map((p) => [p.project, p.name]));
-    for (const id of await listProjects()) if (!shown.has(id)) shown.set(id, await displayName(id));
-    return shown;
-  }
-
-  /** Start a conversation in the given local directory, else the current page's checkout, else the launch checkout. */
-  async newPage(url?: string, bubble: string | null = null): Promise<void> {
-    const shown = await this.shownNames();
-    try {
-      const page = await this.openPage(newProjectName([...shown.keys(), ...shown.values()]), url ?? (this.page ? paths.repo(this.page.project) : this.deps.source) ?? undefined);
-      await chooseBubble(page.project, bubble, { open: (title, choices, pick) => this.openMenu(title, choices, pick), note: text => this.note(text, page) });
-    } catch (err) { this.note(`error: ${err instanceof Error ? err.message : String(err)}`); }
-  }
-
-  /** Set the page's display name; the project folder, id and running agents are untouched, so this works mid-turn. */
-  async renamePage(to: string): Promise<void> {
-    const page = this.page;
-    if (!page) return;
-    if (!to) return this.note(dim("usage: /rename <name>"));
-    if (this.pages.some((p) => p !== page && (p.name === to.trim() || p.project === to.trim()))) return this.note(dim(`another page is already called ${to.trim()}`));
-    try {
-      const from = page.name;
-      page.name = await setDisplayName(page.project, to);
-      this.note(`${from} → ${page.name}`, page);
-      await this.work.refresh("projects");
-    } catch (err) { this.note(`error: ${err instanceof Error ? err.message : String(err)}`, page); }
-  }
-
-  private async runTurn(page: Page): Promise<void> {
-    if (page.busy || !this.validPage(page)) return;
-    this.refreshedTurns.delete(page);
-    page.busy = true;
-    page.busySince = this.clock.now();
-    page.streamed = false;
-    this.draw();
-    let failed = false;
-    try {
-      for (const reply of await page.orch.turn()) {
-        this.endPartial(page);
-        this.toPage(page, replyLines(reply));
-      }
-    } catch (err) {
-      failed = true;
-      this.endPartial(page);
-      this.note(`${bold("error")} ${err instanceof Error ? err.message : String(err)}; turn stopped. send another message to resume with retained history; changing model alone does not retry. exited agents require restart.`, page);
-    } finally { this.endTurn(page, failed); }
-  }
-
-  /** A failed turn's lines that the record does not hold stay on the page as notices. */
-  private keepUnsaved(page: Page): void {
-    const saved = restore(page.orch.entries?.() ?? [], this.deps.term.cols, Infinity);
-    const known = new Set([...saved, ...(this.notices.get(page) ?? [])].map(line => JSON.stringify(line)));
-    for (const line of page.lines) if (!known.has(JSON.stringify(line))) this.keepNotice(page, line);
-  }
-
-  /** The turn is over: settle what it showed, keep a failed turn's lines as notices, and show the record's view of what it left running. */
-  private endTurn(page: Page, failed: boolean): void {
-    this.endPartial(page);
-    page.busy = false;
-    const entries = page.orch.entries?.();
-    if (entries) this.imageLists.update(page, entries);
-    // Only a turn that rendered its initial shared snapshot can claim its
-    // subsequent streamed head. Losing turn ownership renders nothing.
-    if (this.refreshedTurns.delete(page)) this.renderedHeads.set(page, page.orch.entries?.().at(-1)?.uuid);
-    this.toPage(page, page.calls.interrupt());
-    if (failed) this.keepUnsaved(page);
-    // Calls left out as running get their marker from the record now that nothing runs (interrupted, or how they ended).
-    if (this.hidRunning.delete(page)) { this.renderedHeads.delete(page); this.syncTranscript(page); }
-    if (this.deferredRefresh.has(page) || page.sent.length) void this.refreshSessions();
+  private async bubbleEnter(row: Row | undefined): Promise<void> {
+    const target = bubbleTarget(row);
+    if (target.kind === "bubble") { await this.newConversation(target.id); return; }
+    if (target.kind !== "conversation") return;
+    const conversation = await readConversation(target.id);
+    if (conversation === null) return;
+    this.page = null;
+    if (conversation.id !== this.conversation.id) await this.switchTo(conversation);
     this.draw();
   }
 
-  // --- menus ------------------------------------------------------------------
-
-  private readonly imageLists = new ImageLists<Page>();
-
-
-  openMenu<T>(title: string, choices: Choice<T>[], pick: (value: T) => Promise<void> | void, modelOperation?: number): void {
-    this.beginMenu(modelOperation);
-    if (!choices.length) return;
-    this.showMenu({
-      title: dim(title) + dim("   ↑↓ enter   esc cancels"),
-      items: choices.map((c) => `${c.current ? "●" : " "} ${c.label}`),
-      index: Math.max(0, choices.findIndex((c) => c.current)),
-      pick: (i) => pick(choices[i]!.value),
-    });
-  }
-
-  /** What opening any menu first closes or invalidates. */
-  private beginMenu(modelOperation?: number): void {
-    this.clipboardGeneration++;
-    this.work.close();
-    this.cancelClear();
-    if (modelOperation === undefined) this.modelGeneration++;
-  }
-
-  private showMenu(menu: ActiveMenu): void {
-    this.helpTop = null;
-    this.menu = menu;
-    this.draw();
-  }
-
-  private async accountsMenu(page?: Page): Promise<void> {
-    this.modelGeneration++;
-    if (!page) return this.note(dim("open a project before choosing its account"));
-    const identity = projectIdentity(page.project);
-    this.openMenu("accounts: enter uses one for this project or signs it in", await accountChoices(dim, page.project), async (account) => {
-      if (!account.ok) return this.login(`${account.provider} ${account.profile}`, page, true);
-      this.note(await useAccount(account, page.project, identity).catch((err: unknown) => dim(err instanceof Error ? err.message : String(err))), page); await this.refreshHeader(page);
-    });
-  }
-
-  private async attach(page: Page, name: string, live: boolean): Promise<void> {
-    this.cancelClear();
-    const stopped = new Promise<void>((r) => (page.view = { name, lines: [], leave: r, live, calls: new Calls() }));
-    const view = page.view!;
-    if (page === this.page) this.reprint();
-    this.note(dim("esc returns"), page);
-    await follow(paths.transcript(page.project, name), (_s, entry) => this.toView(page, view, view.calls.absorb(parts(entry) ?? [])), stopped, 300, () => { if (!view.live) this.toView(page, view, view.calls.interrupt()); }, text => this.note(text, page));
-    if (page.view === view) {
-      page.view = null;
-      if (page === this.page) this.reprint();
+  private draw(): void {
+    const t = this.deps.terminal;
+    this.focusComposer();
+    if (this.page !== null) {
+      const tabs = this.tabs();
+      const tab = tabs[this.page.tab];
+      const actions = tab?.id === "agents" ? "enter attach · s stop" : tab?.id === "bubbles" ? "enter open a chat, or start one in the bubble · d delete a chat" : tab?.id === "plugins" ? "enter open its page · t on/off for this bubble" : [...(tab?.plugin?.ui.tabs.find(x => x.id === tab.id)?.actions.map(a => `${a.key} ${a.label}`) ?? []), ...(tab !== undefined && tab.plugin !== null ? ["a archive", "A all", "u restore"] : [])].join(" · ");
+      const status = this.modal !== null ? this.modalLine(this.modal) : this.note.length > 0 ? this.note : this.page.status.length > 0 ? this.page.status
+        : dim(`j/k move · tab/h/l switch · ${actions}${actions.length > 0 ? " · " : ""}r reload · esc close`);
+      t.show({ kind: "page", rows: renderWork({ tabs: tabs.map(x => ({ id: x.id, title: x.title, count: x.count })), active: this.page.tab, rows: this.page.rows, index: this.page.index,
+        pick: this.modal?.kind === "pick" ? this.modal.state : null, details: this.page.details, detailTop: this.page.detailTop, status, error: this.page.error }, t.cols, t.rows), cursor: 0, col: 0 });
+      return;
     }
-    this.draw();
-  }
-
-  /** Run injected watchers and refresh the task views when a watcher finishes. */
-  private watchPages(): void {
-    const watchers = [this.deps.watchdog, this.deps.merges].filter((w): w is NonNullable<typeof w> => !!w);
-    for (const p of this.pages) {
-      if (this.authorizedPages.has(p)) void this.keepDaemon(p.project, p);
-      if (watchers.length) void Promise.all(watchers.map(w => w(p.project).catch(() => {}))).then(() => this.refreshTaskViews(p));
+    const cols = t.cols;
+    const footer: string[] = [];
+    if (this.signing !== null) for (const line of this.signing.text.split("\n").flatMap(row => wordWrap(row, cols)).slice(0, SIGN_IN_ROWS)) footer.push(dim(line));
+    if (this.note.length > 0) for (const line of wordWrap(this.note, cols).slice(0, NOTE_ROWS)) footer.push(this.noteError ? errorText(line) : dim(line));
+    const waiting = this.busy ? this.queued : [];
+    for (const m of waiting.slice(-4)) footer.push(dim(fit(`queued (${m.delivery === "follow" ? "after the work" : "next"}): ${m.text.replace(/\s+/g, " ")}`, cols)));
+    if (this.images.length > 0) footer.push(dim(`${this.images.length} image${this.images.length === 1 ? "" : "s"} attached`));
+    let cursor: { row: number; col: number } | null = null;
+    if (this.modal !== null && this.modal.kind !== "input") {
+      footer.push(fit(this.modalLine(this.modal), cols));
+      if (this.modal.kind === "pick") footer.push(...pickRows(this.modal.state, cols, PICK_ROWS + 1));
     }
+    const composing = this.modal?.kind === "input" ? { prompt: this.modal.prompt, input: this.modal.input } : { prompt: "› ", input: this.input };
+    const plugins = `${this.activePlugins.length} plugin${this.activePlugins.length === 1 ? "" : "s"} · Ctrl+P`;
+    const box = composerRows(composing, this.counts, plugins, cols, Math.max(1, Math.floor(t.rows / 3)));
+    this.box = { top: footer.length, box };
+    cursor = box.cursor ? { row: footer.length + box.row, col: box.col } : null;
+    footer.push(...box.rows);
+    const fin = this.cached.length === 0 && this.queued.length === 0 && !this.busy ? null : { time: this.deps.now(), active: this.busy };
+    const header: screens.ScreenHeader = { tabs: this.openTabs.map(tab => ({ label: tab.name, active: tab.id === this.conversation.id, busy: tab.id === this.conversation.id ? this.busy : tab.busy })), bubble: this.noBubble ? "no bubble" : this.bubbleName === null ? null : `bubble ${this.bubbleName}`,
+      account: this.account.length > 0 ? `${this.account} · ${this.model}${this.settings}${contextLine(this.status?.contextTokens ?? null, this.model)}` : null, details: [this.conversation.directory], fin };
+    const sent = this.busy ? [] : this.queued.map(m => userItem(m.text, `sent-${m.id}`, { cols, open: this.open }));
+    t.show({ kind: "chat", header, items: [...this.cached, ...sent], tail: tail(this.events, this.lastText, cols, this.deps.now(), this.busy, this.waiting),
+      welcome: whaleRows(cols, t.rows - HEADER_ROWS - footer.length), footer, cursor });
   }
 
-  /** Start the project's orchestrator daemon when none is alive: what it did or why it could not, as temporary feedback. */
-  private async ensureDaemon(project: string): Promise<{ line: string; failed: boolean } | undefined> {
-    if (!this.deps.ensureDaemon) return;
-    try { const line = await this.deps.ensureDaemon(project); return line ? { line, failed: false } : undefined; }
-    catch (error) { return { line: `orchestrator unavailable: ${error instanceof Error ? error.message : String(error)}`, failed: true }; }
+  private modalLine(modal: Modal): string {
+    if (modal.kind === "confirm") return `${modal.question}  y yes · n/esc no`;
+    if (modal.kind === "pick") return dim(pickHint(modal.state));
+    return `${modal.prompt}${modal.input.value}`;
   }
-  /** A repeated failure (a start that keeps failing) is shown once, not once per poll; every (rate-limited) start or restart is noted. */
-  private readonly daemonLines = new WeakMap<Page, string>();
-  private readonly authorizedPages = new WeakSet<Page>();
-  private async keepDaemon(project: string, page: Page): Promise<void> {
-    const outcome = await this.ensureDaemon(project);
-    if (!outcome || !this.validPage(page)) return;
-    if (!outcome.failed) { this.daemonLines.delete(page); return this.note(outcome.line, page); }
-    if (this.daemonLines.get(page) === outcome.line) return;
-    this.daemonLines.set(page, outcome.line);
-    this.note(dim(outcome.line), page);
-  }
+}
 
-  /** Start a turn on every idle page whose orchestrator has unread messages. */
-  private runPending(): void {
-    for (const p of this.pages) if (!p.busy && !p.deleting) p.orch.pending().then((has) => { if (has) this.runTurn(p); }).catch(() => {});
-  }
+const tokens = (n: number): string => n >= 1_000_000 ? `${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
 
-  private async login(arg: string, page?: Page, select = false): Promise<void> {
-    if (this.loggingIn) return this.note(dim("already signing in; /quit cancels"));
-    this.loggingIn = true;
-    this.note(dim("signing in… (/quit cancels)"));
-    let ok = false;
-    try {
-      const result = await (this.deps.login ?? login)(arg, { write: (s) => this.note(s.replace(/\n$/, "")), signal: this.loginAbort.signal }, page && { name: page.project, select });
-      ok = !result.startsWith("usage:");
-      this.note(result);
-    } catch (err) { this.note(`login failed: ${err instanceof Error ? err.message : String(err)}`); }
-    finally { this.loggingIn = false; }
-    // Text typed meanwhile was held back: send it now, or drop it when sign-in failed.
-    await this.drainLogin(ok);
-    this.draw();
-    this.runPending();
-  }
+export function settingsLabel(conversation: Conversation | null): string {
+  if (conversation === null) return "";
+  return `${conversation.effort !== null ? ` · ${conversation.effort}` : ""}${conversation.fast ? " · fast" : ""}`;
+}
 
-  /** Each queued message stays owned until its send attempt ends. A failure is reported by send; later messages are still attempted. */
-  private async drainLogin(ok: boolean): Promise<void> {
-    for (const [page, texts] of [...this.queued]) await this.drainLoginPage(page, texts, ok);
-  }
+export function pluginNotices(entries: Entry[], plugins: string[]): Notice[] {
+  const from = new Set(plugins);
+  return entries.flatMap(entry => entry.type === "message" ? entry.inbox.filter(m => from.has(m.from)).map(m => ({ id: m.id, from: m.from, text: m.text })) : []);
+}
 
-  private async drainLoginPage(page: Page, texts: { text: string; submission?: string; inputId: string; attachments?: ImageRef[] }[], ok: boolean): Promise<void> {
-    const failure = texts.some(m => m.attachments?.length) ? "sign-in failed; image prompts retained (t on the Images page retries)" : `sign-in failed; dropped ${texts.length} queued message(s)`;
-    while (texts.length) {
-      const { text, submission, inputId, attachments } = texts.shift()!; // ownership transfers to send (Page.sent), or an explicit drop report
-      if (ok && this.pages.includes(page)) await this.send(page, text, submission, inputId, attachments).catch(() => {});
-      else {
-        if (attachments?.length) page.sent.push({ text, submission, inputId, attachments, retry: true });
-        this.note(dim(`not sent after sign-in (${page.name}): ${text}${imageLabels(attachments)}${attachments?.length ? "; retry on the Images page" : ""}`), this.pages.includes(page) ? page : this.page);
-      }
-    }
-    if (!ok) this.note(failure, this.pages.includes(page) ? page : this.page);
-    if (!texts.length && this.queued.get(page) === texts) this.queued.delete(page);
-  }
+export function contextLine(used: number | null, model: string): string {
+  const window = contextWindow({}, model);
+  return ` · ctx ${used === null ? "-" : tokens(used)}/${window.estimated ? "~" : ""}${tokens(window.limit)}`;
+}
 
-  // --- input ------------------------------------------------------------------
+async function openUrl(url: string): Promise<Result<null>> {
+  if (process.env.SSH_CONNECTION !== undefined) return fail("over ssh, open it yourself");
+  const opener = process.platform === "darwin" ? "/usr/bin/open" : process.platform === "linux" ? Bun.which("xdg-open") : null;
+  if (opener === null) return fail("no browser opener (xdg-open) found");
+  try {
+    const exited = await Bun.spawn([opener, url], { stdin: "ignore", stdout: "ignore", stderr: "ignore" }).exited;
+    return exited === 0 ? ok(null) : fail(`${opener} exited ${exited}`);
+  } catch (error) { return fail(errorMessage(error)); }
+}
 
-  /**
-   * The slash commands, by name. Every one works at any time: mid-turn, while
-   * viewing an agent and while signing in (a second /login is refused by
-   * login() itself). Table order is the order within a /help group.
-   */
-  readonly commands: ReadonlyMap<string, Command> = new Map<string, Command>([
-    ["/rename", { args: true, run: (args) => this.renamePage(args), help: { group: "projects", label: "/rename <name>", description: "rename conversation and its folder link; keep its identity" } }],
-    ["/quit", { run: () => this.quit(), help: { group: "projects", label: "/quit", description: "exit; keep conversation history" } }],
-    ["/effort", { args: true, run: (args, page) => args ? this.requestSetting(page, args, "effort") : this.effortMenu(page), help: { group: "settings", label: "/effort [level|default]", description: "choose or set project/model reasoning effort" } }],
-    ["/fast", { args: true, run: (args, page) => this.requestSetting(page, args, "fast"), help: { group: "settings", label: "/fast [on|off]", description: "show or set project/model fast mode" } }],
-    ["/clear-context", { run: (_, page) => this.clearCommand(page), help: { group: "conversation", label: "/clear-context", description: "reset the project: history, tasks and agents go" } }],
-    ["/compact", { needsPage: true, run: async (_, page) => { await page!.orch.compact?.(); }, help: { group: "advanced", label: "/compact", description: "summarize model context; keep full history" } }],
-    ["/model", { args: true, run: (args, page) => this.modelCommand(args, page), help: { group: "settings", label: "/model [orch|worker|reviewer]", description: "choose the model for all agents or one role" } }],
-    ["/accounts", { run: (_, page) => this.accountsMenu(page), help: { group: "settings", label: "/accounts", description: "choose a subscription account" } }],
-    ["/login", { args: true, run: (args, page) => this.login(args, page), help: { group: "settings", label: "/login claude|codex [profile]", description: "sign in to a subscription account" } }],
-    ["/help", { run: () => this.toggleHelp(), help: { group: "conversation", label: "/help", description: "commands and keyboard shortcuts; esc closes" } }],
-  ]);
-
-  /** The context reset asks first, and never submits a prompt. */
-  private async clearCommand(page?: Page): Promise<void> {
-    this.cancelClear();
-    if (!page) return this.note(dim("open a project before clearing context"));
-    let operation: ClearConfirmation | undefined;
-    try {
-      this.checkClearPage(page);
-      operation = { page, identity: projectIdentity(page.project), controller: new AbortController() };
-      this.clearing = operation;
-      await page.orch.checkClear!();
-      if (!this.clearCurrent(operation)) return;
-      this.checkClearPage(page);
-      const losing = await deletionSummary({ name: page.project }).catch(() => "");
-      this.helpTop = null; this.work.close();
-      this.menu = operation.menu = {
-        title: dim(`clear ${page.name}? removes its history${losing ? `, ${losing}` : ""}; name, folder and settings stay. ↑↓ enter · esc`),
-        items: ["cancel", "clear context"], index: 0,
-        pick: index => { if (index === 1) return this.confirmClear(operation!); this.cancelClear(); this.draw(); },
-      };
-      this.draw();
-    } catch (error) {
-      if (!operation || this.clearCurrent(operation)) {
-        this.cancelClear();
-        this.note(dim(`cannot clear: ${error instanceof Error ? error.message : error}`), page);
-      }
-    }
-  }
-
-  private checkClearPage(page: Page): void { checkContextClear(page, this.page, this.pages, this.queued.get(page)); }
-
-  private clearCurrent(operation: ClearConfirmation): boolean {
-    return this.clearing === operation && !operation.controller.signal.aborted && !this.closed
-      && this.page === operation.page && this.pages.includes(operation.page);
-  }
-
-  private cancelClear(): void {
-    const operation = this.clearing;
-    if (!operation) return;
-    operation.controller.abort(new Error("clear cancelled"));
-    if (this.menu === operation.menu) this.menu = null;
-    this.clearing = undefined;
-  }
-
-  private async confirmClear(operation: ClearConfirmation): Promise<void> {
-    if (!this.clearCurrent(operation) || operation.committing) return;
-    operation.committing = true;
-    const page = operation.page;
-    try {
-      this.checkClearPage(page); await page.orch.checkClear!(); // Input may have landed since the question opened.
-      if (projectIdentity(page.project) !== operation.identity) throw new Error("project changed; reopen it before clearing context");
-      // The project as if just created (commands/project.ts): its page closes once the checks pass and reopens in the same tab.
-      const at = this.pages.indexOf(page), draft = this.input;
-      await (this.deps.resetProject ?? resetProject)(page.project, { ...this.deps.projects, beforeRemove: () => { if (!this.clearCurrent(operation)) throw new Error("you moved to another page"); this.closePage(at); } });
-      const fresh = await this.openPage(page.project);
-      this.pages.splice(at, 0, ...this.pages.splice(this.pages.indexOf(fresh), 1)); this.active = at; this.input = draft;
-      this.note("cleared: history, tasks, questions, images and agents removed.", fresh);
-    } catch (error) {
-      this.note(dim(`cannot clear: ${error instanceof Error ? error.message : error}`), this.pages.includes(page) ? page : this.page);
-    } finally {
-      if (this.clearing === operation) this.cancelClear();
-      this.draw();
-    }
-  }
-
-  /** Own all typing/paste/question keys, even when a tiny footer hides the modal.
-   * Navigation cancels first; Enter only confirms after an explicit plain arrow selection. */
-  private clearKey(k: Key): Promise<void> | void {
-    if (k.ctrl && k.name === "c") { this.cancelClear(); return this.interrupt(); }
-    if (k.name === "escape") { this.cancelClear(); return this.draw(); }
-    if (k.ctrl && ["n", "h", "l", "b"].includes(k.name)) { this.cancelClear(); return this.onKey(k); }
-    const operation = this.clearing!;
-    if (operation.committing || !operation.menu || k.ctrl || k.alt || k.shift) return;
-    const menu = operation.menu;
-    if (k.name === "home") menu.index = 0;
-    if (k.name === "end") menu.index = 1;
-    if (k.name === "up" || k.name === "down") menu.index = 1 - menu.index;
-    if (k.name === "enter") {
-      if (menu.index === 1) return this.confirmClear(operation);
-      this.cancelClear();
-    }
-    this.draw();
-  }
-
-  /** /effort <level|default>, /fast [on|off]: a report saves nothing; a change is validated, then confirmed like /model. */
-  private async requestSetting(page: Page | undefined, args: string, setting: "effort" | "fast"): Promise<void> {
-    const operation = ++this.modelGeneration;
-    if (!page) return this.note(dim("open a project before changing its model settings"));
-    const change = await settingChange(page.project, setting, args);
-    return typeof change === "string" ? this.note(change, page) : this.saveSetting(page, operation, `set ${setting} for ${change.model} to ${change.value}?`, change.save);
-  }
-
-  /** A confirmed /effort or /fast save: its result or refusal is a note on the captured page. */
-  private saveSetting(page: Page, operation: number, question: string, save: () => Promise<string>): Promise<void> {
-    return this.confirmAll(page, operation, question, async () => {
-      if (!this.modelPageCurrent(page, operation)) return;
-      this.note(await save().catch((err) => dim(err instanceof Error ? err.message : String(err))), page);
-      await this.refreshHeader(page);
-    });
-  }
-
-  /** /effort opens the picker for the project's current model; it saves for exactly that model. */
-  private async effortMenu(page?: Page): Promise<void> {
-    const operation = ++this.modelGeneration;
-    if (!page) return this.note(dim("open a project before changing its model settings"));
-    const identity = projectIdentity(page.project);
-    this.note("fetching effort levels…", page);
-    let picker: Awaited<ReturnType<typeof effortChoices>>;
-    try { picker = await (this.deps.effortChoices ?? effortChoices)(page.project); }
-    catch (err) { this.feedback.clear(page); return this.note(dim(err instanceof Error ? err.message : String(err)), page); }
-    if (this.feedback.clear(page)) this.draw();
-    if (!this.modelPageCurrent(page, operation)) return;
-    if (picker.note) this.note(picker.note, page);
-    this.openMenu(`effort for ${picker.model}   (/effort <level|default> sets directly)`, picker.choices, (level) => this.saveSetting(page, operation, `set effort for ${picker.model} to ${level}?`, () => setEffort(page.project, picker.model, level, identity)), operation);
-  }
-
-  /** /model [orch|worker|reviewer]: the scope step, then the picker of the project's account's models (commands/model-flow.ts); no id argument. */
-  private async modelCommand(args: string, page?: Page): Promise<void> {
-    const operation = ++this.modelGeneration;
-    if (!page) return this.note(dim("open a project before changing its model"));
-    const { project } = page, identity = projectIdentity(project);
-    await chooseModel(args, {
-      project, identity, dim,
-      current: () => this.modelPageCurrent(page, operation),
-      note: (text) => this.note(text, page),
-      unnote: () => { if (this.feedback.clear(page)) this.draw(); },
-      open: (title, choices, pick) => this.openMenu(title, choices, pick, operation),
-      confirm: (question, scope, save) => this.confirmAll(page, operation, question, save, scope),
-      projectModel: () => this.readModel(project),
-      choices: () => (this.deps.modelChoices ?? modelChoices)(dim, project),
-      saveAll: (id) => (this.deps.saveModel ?? setModel)(id, project, identity),
-      refresh: () => this.refreshHeader(page),
-      observe: (id) => void page.orch.observeModel?.(id).then(ack => this.note(`orchestrator: ${ack}`, page), error => this.note(dim(`orchestrator did not acknowledge the model: ${error instanceof Error ? error.message : String(error)}`), page)),
-    });
-  }
-
-  private modelPageCurrent(page: Page, operation: number): boolean {
-    return operation === this.modelGeneration && this.page === page && this.pages.includes(page) && !page.deleting;
-  }
-
-  /** A change agents read before their next request (/model, /effort, /fast): saved at once unless workers or reviewers of `scope` run, else after "switch …". */
-  private async confirmAll(page: Page, operation: number, question: string, save: () => Promise<void>, scope: Scope = "all"): Promise<void> {
-    if (!this.modelPageCurrent(page, operation)) return;
-    const agents = await Promise.try(this.deps.modelAgents ?? liveAgentsOrNull, page.project).catch(() => null);
-    if (!this.modelPageCurrent(page, operation)) return;
-    if (agents === null) return this.note(dim("could not determine running agents; try again"), page);
-    const confirm = switchAllMenu(question, agents, scope);
-    return confirm ? this.openMenu(confirm.title, confirm.choices, async (confirmed) => { if (confirmed) await save(); }, operation) : save();
-  }
-
-  /**
-   * A sent line, guarded in this order:
-   * 1. a known command that needs no page runs at once (agent view, sign-in, no page: all fine);
-   * 2. with no page open, anything else (/compact, an unknown command, plain text) opens a fresh orch-xxxx and is dropped;
-   * 3. a known command runs on the page;
-   * 4. an unknown one (or arguments to a command that takes none) notes "unknown command /x" above the composer;
-   * 5. plain text goes to the selected agent or orchestrator; orchestrator input queues while signing in.
-   */
-  private async submit(text: string, attachments: ImageRef[] = []): Promise<void> {
-    this.clipboardGeneration++;
-    this.cancelClear();
-    const call = parseCommand(text, this.commands);
-    if (call && call.name !== "/model") this.modelGeneration++;
-    if (call?.command && !call.command.needsPage) return call.command.run(call.args, this.page);
-    const page = this.page;
-    if (!page) return this.newPage();
-    if (call?.command) return call.command.run(call.args, page);
-    if (call) return this.note(`unknown command ${call.name}`);
-    return this.talk(page, text, attachments);
-  }
-
-  /** Plain text follows the visible recipient; feedback can resume an idle worker. */
-  private async talk(page: Page, text: string, attachments: ImageRef[] = []): Promise<void> {
-    if (page.view) { try { this.note(await (this.deps.feedback ?? sendAgentFeedback)(page.project, page.view.name, text, attachments)); } catch (e) { this.note(`feedback: ${e instanceof Error ? e.message : String(e)}`); } return; }
-    const submission = page.orch.submission?.();
-    const inputId = crypto.randomUUID();
-    // While signing in the text waits in the app; login() sends it only if sign-in succeeds.
-    if (this.loggingIn || this.queued.has(page)) {
-      // Append to the same owner while login is draining too, so a new submit
-      // cannot overtake older held input during an asynchronous inbox write.
-      const texts = this.queued.get(page) ?? [];
-      texts.push({ text, submission, inputId, ...(attachments.length ? { attachments } : {}) });
-      void this.refreshSessions();
-      this.queued.set(page, texts);
-      if (attachments.length) await saveImageInput(page.project, { text, submission, inputId, attachments });
-      return this.note(dim("queued; runs after sign-in"), page);
-    }
-    await this.send(page, text, submission, inputId, attachments);
-    this.runTurn(page);
-  }
-
-  private lastInterrupt = -Infinity;
-  private async interrupt(): Promise<void> {
-    this.cancelClear();
-    const now = this.clock.now();
-    if (now - this.lastInterrupt <= 2000) return this.quit();
-    this.lastInterrupt = now;
-    const page = this.page;
-    page?.orch.cancel?.();
-    // Persistent-stop feedback replaces this hint in the same temporary row.
-    this.note("stopping conversation + agents; send to resume. ctrl+c within 2s exits.", page);
-    this.draw();
-  }
-
-  /** A project tab switch from anywhere: it closes whatever is open over the conversation. */
-  private switchTab(delta: number): void { this.menu = null; this.work.close(); this.switchPage(delta); }
-
-  /** When the last g of a gg was pressed in a list (a menu, help, a confirmation), else -Infinity. */
-  private gAt = -Infinity;
-  /** In lists nothing is typed, so j/k move, gg and G jump to the ends. */
-  private listNavigation(k: Key): Key {
-    if (k.ctrl || k.alt || k.name !== "char") return k;
-    const g = k.text === "g" && this.clock.now() - this.gAt < 1500;
-    this.gAt = k.text === "g" && !g ? this.clock.now() : -Infinity;
-    if (g) return { name: "home" };
-    const name = ({ j: "down", k: "up", G: "end" } as Record<string, string>)[k.text ?? ""];
-    return name ? { name } : k;
-  }
-
-  /** Ctrl chords that work everywhere (plain control bytes, so they arrive in every terminal; raw mode, so ^Z does not suspend). */
-  private readonly chords = new Map<string, () => Promise<void> | void>([
-    ["a", () => this.work.show("agents")],
-    ["t", () => this.work.toggle("tasks")],
-    ["q", () => this.work.show("questions")],
-    ["g", () => this.work.toggle("images")],
-    ["p", () => this.work.toggle("processes")],
-    ["b", () => this.work.toggle("projects")],
-    ["h", () => this.switchTab(-1)],
-    ["l", () => this.switchTab(1)],
-    ["c", () => this.interrupt()],
-    ["n", () => this.newPage()],
-    ["x", () => { this.keyEcho = true; this.note(dim("press keys; esc ends")); }],
-  ]);
-
-  /**
-   * Who gets a key the work page did not take: the first layer whose (pure) `takes` says yes. In order:
-   * 0. clear: local Cancel-default confirmation owns all keys; navigation cancels it first;
-   * 1. keyEcho: Ctrl+X echoes every key except Ctrl+C until Esc;
-   * 2. chords: Ctrl+C cancels (twice exits), Ctrl+N opens a page, Ctrl+H / Ctrl+L switch pages, Ctrl+A/T/Q/G/P/B open the work page on Agents/Tasks/Questions/Images/Processes/Bubbles (T, G, P and B close it when it already shows that tab), Ctrl+X starts the key echo;
-   * 3. menu: every key while a settings menu is open;
-   * 4. help: scroll or dismiss the explicit help panel, preserving the composer;
-   * 5. images: Ctrl+V attaches the clipboard image, Ctrl+Y removes the last one;
-   * 6. escape: leaves the agent view, else clears the input;
-   * 7. enter: Enter without Shift or Alt submits;
-   * 8. editor: the rest edits the input (EDITS, ↑↓ history).
-   */
-  readonly keyLayers: readonly KeyLayer[] = [
-    { name: "clear", takes: () => !!this.clearing, handle: k => this.clearKey(this.listNavigation(k)) },
-    { name: "keyEcho", takes: (k) => this.keyEcho && !(k.ctrl && k.name === "c"), handle: (k) => this.echoKey(k) },
-    { name: "chords", takes: (k) => !!k.ctrl && this.chords.has(k.name), handle: (k) => this.chords.get(k.name)!() },
-    { name: "menu", takes: () => !!this.menu, handle: (k) => this.menuKey(k) },
-    { name: "help", takes: () => this.helpTop !== null, handle: (k) => this.helpKey(k) },
-    { name: "images", takes: k => !!k.ctrl && !k.alt && ["v", "y"].includes(k.name), handle: k => k.name === "v" ? this.pasteImage() : this.removeImage() },
-    { name: "escape", takes: (k) => k.name === "escape", handle: () => this.escapeKey() },
-    { name: "enter", takes: (k) => k.name === "enter" && !k.shift && !k.alt, handle: () => this.enterKey() },
-    { name: "editor", takes: () => true, handle: (k) => { this.edit(k); this.draw(); } },
-  ];
-
-  /** Mouse reports reach the app only from a full-screen page (the work page's table); the chat's are its own (tui/otui). */
-  private async mouse(k: Key): Promise<void> {
-    if (this.work.open && !this.clearing && k.name === "mousedown") await this.work.key(k);
-    this.draw();
-  }
-
-  async onKey(k: Key): Promise<void> {
-    // An image overlay owns the next key: close it, and an undefined screen forces a full repaint.
-    if (this.imageView.active) { this.imageView.close(this.deps.term); this.reprint(); return; }
-    // Kitty/modifyOtherKeys may report Shift+letter separately; legacy terminals
-    // send the uppercase character. Normalize both without changing Ctrl/Alt.
-    if (k.shift && !k.ctrl && !k.alt && /^[a-z?/]$/.test(k.name)) k = { name: "char", text: k.name === "/" ? "?" : k.name.toUpperCase() };
-    this.clearNote(k);
-    if (!this.keyEcho && !this.clearing && !this.work.confirming) {
-      if (k.ctrl && !k.alt && this.chords.has(k.name)) return this.chords.get(k.name)!();
-      const text = !k.ctrl && !k.alt && k.name === "char" ? k.text : undefined;
-      // A find or a typed answer on the work page takes letters as text, q included.
-      if (!this.work.typing && text === "q" && (this.work.open || this.menu || this.helpTop !== null || this.page?.view)) k = { name: "escape" };
-    }
-    // Ctrl+C retains the global cancellation/double-press exit path even when
-    // the page is loading, failed, or waiting on an unresponsive registry.
-    if (!this.keyEcho && ["mousedown", "mousemove", "mouseup"].includes(k.name)) return this.mouse(k);
-    if (!this.keyEcho && k.ctrl && k.name === "o") return this.copy(this.deps.term.selection());
-    if (this.work.open && !this.keyEcho && !this.clearing && !(k.ctrl && k.name === "c")) return this.work.key(k);
-    this.clearNote(k);
-    // Editing within this draft is fine. Navigation/modal/send/clear/history keys
-    // invalidate asynchronous reads, even if the user returns before completion.
-    if (!(k.ctrl && k.name === "v") && !typedText(k) && !["left", "right", "backspace", "delete"].includes(k.name)) this.clipboardGeneration++;
-    if (this.canScroll(k)) return this.scroll(k);
-    if (k.name === "escape") this.modelGeneration++;
-    for (const layer of this.keyLayers) if (layer.takes(k)) return layer.handle(k);
-  }
-
-  private canScroll(k: Key): boolean {
-    return ["pageup", "pagedown", "wheelup", "wheeldown"].includes(k.name) && !this.clearing && !this.keyEcho && !this.menu && this.helpTop === null;
-  }
-
-  /** Page Up/Down and the wheel (when a terminal sends it as keys) scroll the conversation; the terminal keeps the rows. */
-  private scroll(k: Key): void {
-    this.deps.term.scroll(k.name === "pageup" ? "page-up" : k.name === "pagedown" ? "page-down" : k.name === "wheelup" ? "up" : "down");
-  }
-
-  private lettersAreCommands(): boolean {
-    return this.work.open && !this.work.typing || !!this.menu || !!this.clearing || this.helpTop !== null;
-  }
-
-  /** Only rewrap on width/context changes, not on every live-activity tick. */
-  private helpView(): Help | null {
-    if (this.helpTop === null) return null;
-    const cols = this.deps.term.cols, inView = !!this.page?.view;
-    if (this.helpContent?.cols !== cols || this.helpContent.inView !== inView) {
-      this.helpContent = { cols, inView, lines: helpLines(this.commands, inView, cols) };
-    }
-    return { lines: this.helpContent.lines, top: this.helpTop };
-  }
-
-  /** Explicit modal, independent of chat/answer buffers and conversation scroll. */
-  private toggleHelp(): void {
-    this.work.close();
-    this.cancelClear();
-    this.helpTop = this.helpTop === null ? 0 : null;
-    if (this.helpTop !== null) this.menu = null;
-    this.draw();
-  }
-
-  private helpKey(k: Key): void {
-    // Typing a letter or digit closes help and goes to the composer.
-    if (k.name === "char" && typedText(k) && !/^[jkgG]$/.test(k.text ?? "")) { this.helpTop = null; this.edit(k); this.draw(); return; }
-    k = this.listNavigation(k);
-    if (k.name === "escape") { this.helpTop = null; this.draw(); return; }
-    if (k.ctrl || k.alt) return;
-    const panel = helpPanel({ ...this.frame(), rows: this.composerRows() });
-    const step = Math.max(1, panel.bodyHeight - 1);
-    const delta: Record<string, number> = { up: -1, down: 1, pageup: -step, pagedown: step, wheelup: -3, wheeldown: 3 };
-    const top = k.name === "home" ? 0 : k.name === "end" ? panel.maxTop : panel.top + (delta[k.name] ?? 0);
-    this.helpTop = Math.max(0, Math.min(panel.maxTop, top));
-    this.draw();
-  }
-
-  private readonly taskSnapshot = new WeakMap<Page, { stamp: string; at: number }>();
-
-  private async refreshTaskViews(page = this.page, force = true): Promise<void> {
-    if (!page || !this.validPage(page)) return;
-    const now = this.clock.now();
-    if (!force && !this.deps.tasks && !this.deps.taskCount && !this.deps.treeTasks) {
-      const info = await stat(`${paths.project(page.project)}/tasks.json`, { bigint: true }).catch(() => undefined);
-      const stamp = info ? `${info.ino}:${info.mtimeNs}:${info.size}` : "missing";
-      const previous = this.taskSnapshot.get(page);
-      // SQL is authoritative if a projection write was interrupted.
-      if (previous?.stamp === stamp && now - previous.at < 30_000) return;
-      this.taskSnapshot.set(page, { stamp, at: now });
-    }
-    await this.work.refresh("tasks", page);
-    await this.taskCounts.refresh(page);
-  }
-
-  /** Ctrl+X: show each key as parsed; Esc ends. */
-  private echoKey(k: Key): void {
-    if (k.name !== "escape") return this.note(dim(JSON.stringify(k)));
-    this.keyEcho = false;
-    this.note(dim("done"));
-  }
-
-  /** Navigate the settings menu, confirm a selection or dismiss it. */
-  private async menuKey(k: Key): Promise<void> {
-    const m = this.menu!;
-    const navigation = this.listNavigation(k);
-    const id = menuKeyId(navigation);
-    const n = Math.max(1, m.items.length);
-    if (navigation.name === "home") m.index = 0;
-    else if (navigation.name === "end") m.index = n - 1;
-    else if (id === "up") m.index = (m.index + n - 1) % n;
-    else if (id === "down") m.index = (m.index + 1) % n;
-    else if (id === "enter") { this.menu = null; await m.pick(m.index); }
-    else if (id === "escape") { this.modelGeneration++; this.menu = null; }
-    return this.draw();
-  }
-
-  /** Esc: leave the agent view, else clear the input. */
-  private escapeKey(): void {
-    if (this.page?.view) this.page.view.leave();
-    else { this.input = { text: "", cursor: 0 }; if (this.page) this.draftImages.delete(this.page); }
-    return this.draw();
-  }
-
-  /** Enter: send the input, dropping blank lines around it but keeping the first line's indent. */
-  private enterKey(): Promise<void> | void {
-    const text = this.input.text.replace(/^\s*\n/, "").trimEnd();
-    const attachments = this.images();
-    if (attachments.length && text.trimStart().startsWith("/")) {
-      this.note(dim("draft images are not sent with slash commands. ctrl+y removes the last image; esc clears this draft."));
-      return this.draw();
-    }
-    if (attachments.length && Buffer.byteLength(text) > 60000) return this.note(dim("image prompt text exceeds 60,000 bytes; shorten it before sending. draft retained."));
-    if (attachments.length && this.page?.view) return this.note(dim("return to project chat before sending images."));
-    if (this.page) this.draftImages.delete(this.page);
-    if (text !== "/help") this.deps.term.scroll("end");
-    this.input = { text: "", cursor: 0 };
-    this.historyAt = -1;
-    if (!text && !attachments.length) return this.draw();
-    this.remember(text);
-    this.draw();
-    return this.submit(text, attachments);
-  }
-
-  /** Editing on the input area; the logic lives in editor.ts. */
-  private edit(k: Key): void {
-    const text = typedText(k);
-    if (text) { this.input = ed.insert(this.input, text); return; }
-    if (k.name === "up" || k.name === "down") return this.upDown(k.name === "up" ? -1 : 1);
-    const action = EDITS[`${k.ctrl ? "C-" : ""}${k.alt ? "M-" : ""}${k.name}`];
-    if (action) this.input = action(this.input);
-  }
-
-  /** Up / Down move between rows; on the first / last row they walk the history. */
-  private upDown(dir: -1 | 1): void {
-    const moved = ed.vertical(this.input, this.inputWidth(this.prompt()), dir);
-    if (moved) this.input = moved;
-    else this.recall(dir);
-  }
-
-
-  /** Track input until an exact committed receipt (local callback or shared refresh); failed writes are reported explicitly. */
-  private async send(page: Page, text: string, submission?: string, inputId: string = crypto.randomUUID(), attachments: ImageRef[] = []): Promise<void> {
-    const sent = page.sent.find(m => m.inputId === inputId) ?? { inputId, text, submission, ...(attachments.length ? { attachments } : {}), retry: false };
-    if (!page.sent.includes(sent)) page.sent.push(sent);
-    sent.retry = false;
-    this.draw();
-    try {
-      // Start publication before refresh and never await a refresh to submit.
-      const publish = async () => {
-        if (attachments.length) await saveImageInput(page.project, { inputId, text, submission, attachments });
-        return { writing: page.orch.say(text, submission, sent.inputId, attachments) };
-      };
-      const prior = this.sending.get(page);
-      const prepared = prior ? prior.then(publish) : publish();
-      // Reserve inbox invocation order, not completion: put owns disk FIFO, and
-      // later sends must still be attempted after an earlier delayed failure.
-      const gate = prepared.then(() => {}, () => {});
-      this.sending.set(page, gate);
-      void gate.then(() => { if (this.sending.get(page) === gate) this.sending.delete(page); });
-      void this.refreshSessions(false);
-      const { writing } = await prepared;
-      await writing;
-      this.authorizedPages.add(page);
-      await this.keepDaemon(page.project, page);
-    }
-    catch (err) {
-      const at = page.sent.indexOf(sent);
-      if (attachments.length) sent.retry = true;
-      else if (at !== -1) page.sent.splice(at, 1);
-      this.note(dim(`not sent: ${text}${imageLabels(attachments)}${attachments.length ? "; retained in this window (t on the Images page retries)" : ""}`), page);
-      throw err;
-    } finally { this.draw(); }
-  }
-
-  /** Add a sent line (only plain messages and harmless commands; nothing while signing in) to the active page's input history and save it (or keep it in memory while no page is open). */
-  private remember(text: string): void {
-    if (!keepable(text, this.loggingIn)) return;
-    const page = this.page;
-    if (!page) { this.looseHistory = remember(this.looseHistory, text); return; }
-    const before = page.inputHistory;
-    page.inputHistory = remember(before, text);
-    if (page.inputHistory === before) return;
-    page.savingHistory = page.savingHistory
-      .then(async () => { page.historyLines = await appendHistory(page.project, text, page.historyLines); })
-      .catch((err) => this.note(dim(`could not save input history: ${err instanceof Error ? err.message : String(err)}`), page));
-  }
-
-  private recall(dir: -1 | 1): void {
-    if (this.images().length) return this.note(dim("remove draft images (ctrl+y) before recalling a different prompt from history."));
-    const page = this.page;
-    if (this.historyPage !== page) { this.historyPage = page; this.historyAt = -1; }
-    const history = page?.inputHistory ?? this.looseHistory;
-    if (dir === -1 && this.historyAt + 1 < history.length) this.historyAt++;
-    else if (dir === 1 && this.historyAt >= 0) this.historyAt--;
-    else return;
-    const t = this.historyAt === -1 ? "" : history[history.length - 1 - this.historyAt]!;
-    this.input = { text: t, cursor: t.length };
-  }
+export async function startTui(directory: string): Promise<number> {
+  const { openTuiTerminal } = await import("./otui");
+  const opened = openTuiTerminal();
+  if (!opened.ok) { process.stderr.write(`orca: ${opened.error}\n`); return 1; }
+  const terminal = opened.data;
+  return new Promise<number>(resolve => {
+    const app = new App({ terminal, directory, now: () => Date.now(),
+      ensureDaemon: conversation => ensureDaemon(conversation, null),
+      clipboard: async () => { const image = await readClipboardImage(); return image.ok ? ok(image.data.bytes) : image; },
+      copy: text => writeClipboardText(text),
+      pasteText: () => readClipboardText(),
+      openUrl,
+      stopAgents,
+      open: async path => { await Bun.spawn(process.platform === "darwin" ? ["open", path] : ["xdg-open", path], { stdout: "ignore", stderr: "ignore" }).exited; },
+      exit: code => { terminal.released.then(() => { resolve(code); }, () => { resolve(code); }); } });
+    const abandon = (error: string): void => { app.stop(); process.stderr.write(`orca: ${error}\n`); resolve(1); };
+    terminal.launched.then(launched => { if (!launched.ok) abandon(launched.error); }, (error: unknown) => { abandon(errorMessage(error)); });
+    app.start().catch((error: unknown) => { abandon(errorMessage(error)); });
+  });
 }

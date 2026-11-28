@@ -1,16 +1,30 @@
-import { createCliRenderer, type CliRenderer, type CliRendererConfig, type KeyEvent, type PasteEvent } from "@opentui/core";
-import { BG_REPLY_MS, imageProtocol, plainText, useTerminalBackground, type Key, type Terminal, type screens } from "../components";
+import { errorMessage, fail, ok, type Result } from "../../config";
+import { createCliRenderer, NativeSession, type CliRenderer, type CliRendererConfig, type KeyEvent, type PasteEvent } from "@opentui/core";
+import { BG_REPLY_MS, imageProtocol, keyLog, plainText, useTerminalBackground, type Key, type Terminal, type screens } from "../components";
 import { Display, type ScrollBy } from "./display";
 import { keyFrom, pasteFrom } from "./keys";
 
-export type PaintingTerminal = Terminal & { released: Promise<void> };
+export type PaintingTerminal = Terminal & { released: Promise<void>; launched: Promise<Result<null>> };
 
-type Live = { renderer: CliRenderer; display: Display };
+type Live = { renderer: CliRenderer; display: Display; raw: Raw };
+type Raw = (bytes: Uint8Array) => boolean;
+export type Launched = { renderer: CliRenderer; raw: Raw };
 
 type Output = { write: (text: string) => unknown; columns: number | undefined; rows: number | undefined; isTTY: boolean | undefined };
 type Input = { isTTY: boolean | undefined };
 
-export type Launch = (config: CliRendererConfig) => Promise<CliRenderer>;
+export type Launch = (config: CliRendererConfig) => Promise<Launched>;
+
+const launchNative: Launch = async config => {
+  const session = new NativeSession(process.stdout);
+  try {
+    const renderer = await createCliRenderer({ ...config, nativeSession: session });
+    return { renderer, raw: bytes => session.open && session.write(bytes) };
+  } catch (error) {
+    if (!session.disposed) await session.close().catch(() => undefined);
+    throw error;
+  }
+};
 
 type Event = "SIGTERM" | "SIGHUP" | "uncaughtException";
 type Listener = (reason: unknown) => void;
@@ -35,9 +49,9 @@ export function hexColor(hex: string): { r: number; g: number; b: number } | nul
 
 const size = (value: number | undefined, fallback: number): number => value !== undefined && value > 0 ? value : fallback;
 
-export function openTuiTerminal(launch: Launch = createCliRenderer, stdin: Input = process.stdin, stdout: Output = process.stdout, proc: Proc = realProc): PaintingTerminal {
-  if (stdin.isTTY !== true || stdout.isTTY !== true) throw new Error("orca start needs a terminal; run it from an interactive shell");
-  return new OpenTuiTerminal(launch, stdout, proc);
+export function openTuiTerminal(launch: Launch = launchNative, stdin: Input = process.stdin, stdout: Output = process.stdout, proc: Proc = realProc): Result<PaintingTerminal> {
+  if (stdin.isTTY !== true || stdout.isTTY !== true) return fail("orca start needs a terminal; run it from an interactive shell");
+  return ok(new OpenTuiTerminal(launch, stdout, proc));
 }
 
 class OpenTuiTerminal implements PaintingTerminal {
@@ -46,8 +60,9 @@ class OpenTuiTerminal implements PaintingTerminal {
   inlineImages = false;
   imageCell: { width: number; height: number } | undefined = undefined;
   imageProtocol: "kitty" | null = imageProtocol(process.env);
-  background: Promise<void> = Promise.resolve();
   released: Promise<void> = Promise.resolve();
+  private readonly launchDone = Promise.withResolvers<Result<null>>();
+  readonly launched: Promise<Result<null>> = this.launchDone.promise;
   private live: Live | null = null;
   private opened = false;
   private shut = false;
@@ -79,6 +94,15 @@ class OpenTuiTerminal implements PaintingTerminal {
 
   onAction(handler: (action: screens.ScreenAction) => void): void { this.actionHandlers.push(handler); }
 
+  signal(sequence: string): boolean {
+    if (this.live === null || this.shut || sequence.length === 0) return false;
+    try { return this.live.raw(new TextEncoder().encode(sequence)); } catch { return false; }
+  }
+
+  answersStatus(): boolean {
+    return this.live?.renderer.capabilities?.program_status === true;
+  }
+
   show(screen: screens.Screen): void {
     this.latest = screen;
     if (this.live !== null) this.live.display.show(screen);
@@ -92,13 +116,29 @@ class OpenTuiTerminal implements PaintingTerminal {
     return this.live === null ? "" : this.live.display.selection();
   }
 
+  copyOsc52(text: string): boolean {
+    return this.live !== null && this.live.renderer.copyToClipboardOSC52(text);
+  }
+
+  async handOver(argv: string[]): Promise<number> {
+    const renderer = this.live?.renderer ?? null;
+    if (renderer !== null) await renderer.suspend();
+    try {
+      const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== "TMUX" && key !== "TMUX_PANE"));
+      return await Bun.spawn(argv, { stdin: "inherit", stdout: "inherit", stderr: "inherit", env }).exited;
+    } finally {
+      if (renderer !== null) await renderer.resume();
+      if (this.latest !== null) this.live?.display.show(this.latest);
+    }
+  }
+
   open(): void {
     if (this.opened) return;
     this.opened = true;
     for (const [event, listener] of this.handlers) this.proc.on(event, listener);
-    this.background = this.start().catch((error: unknown) => {
+    this.start().then(() => { this.launchDone.resolve(ok(null)); }, (error: unknown) => {
       this.shut = true;
-      throw error;
+      this.launchDone.resolve(fail(`terminal renderer did not start: ${errorMessage(error)}`));
     });
   }
 
@@ -114,13 +154,13 @@ class OpenTuiTerminal implements PaintingTerminal {
   }
 
   private async start(): Promise<void> {
-    const renderer = await this.launch({ exitOnCtrlC: false, exitSignals: [], useMouse: true, autoFocus: false, screenMode: "alternate-screen" });
+    const { renderer, raw } = await this.launch({ exitOnCtrlC: false, exitSignals: [], useMouse: true, autoFocus: false, screenMode: "alternate-screen", useKittyKeyboard: { disambiguate: true, alternateKeys: true } });
     if (this.shut) { renderer.destroy(); return; }
     const display = new Display(renderer, action => { this.act(action); }, key => { this.emit(key); });
     renderer.keyInput.on("keypress", (event: KeyEvent) => { this.key(event); });
     renderer.keyInput.on("paste", (event: PasteEvent) => { this.emit(pasteFrom(event.bytes)); });
     renderer.on("resize", (width: number, height: number) => { this.resized(width, height); });
-    this.live = { renderer, display };
+    this.live = { renderer, display, raw };
     this.cols = renderer.width;
     this.rows = renderer.height;
     if (this.title.length > 0) renderer.setTerminalTitle(this.title);
@@ -133,6 +173,7 @@ class OpenTuiTerminal implements PaintingTerminal {
     const hex = palette === null ? null : palette.defaultBackground;
     const background = typeof hex === "string" ? hexColor(hex) : null;
     if (background !== null) useTerminalBackground(background);
+    keyLog(`start kittyKeyboard=${String(renderer.useKittyKeyboard)} capabilities=${JSON.stringify(renderer.capabilities)}`);
     this.images(renderer);
   }
 
@@ -156,7 +197,9 @@ class OpenTuiTerminal implements PaintingTerminal {
   }
 
   private key(event: KeyEvent): void {
-    this.emit(keyFrom(event));
+    const key = keyFrom(event);
+    keyLog(`key raw=${JSON.stringify(event.raw)} name=${event.name} ctrl=${String(event.ctrl)} alt=${String(event.meta || event.option)} shift=${String(event.shift)} super=${String(event.super === true)} type=${event.eventType} source=${event.source} -> ${JSON.stringify(key)}`);
+    this.emit(key);
   }
 
   private act(action: screens.ScreenAction): void {

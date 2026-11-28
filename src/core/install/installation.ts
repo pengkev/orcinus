@@ -1,113 +1,110 @@
-import { constants } from "node:fs";
-import { chmod, copyFile, lstat, mkdir, readFile, rename, rm, realpath, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { constants, type Stats } from "node:fs";
+import { chmod, copyFile, lstat, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { z } from "zod";
+import { errorCode, errorMessage, fail, ok, parseJson, type Result } from "../../config";
 
+export const BINARY = "orca";
 const RECEIPT = ".orca-install.json";
+const LOCK = ".orca-install.lock";
 const KIND = "orca-local-install-v1";
-const digest = (bytes: Uint8Array) => new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+const Receipt = z.object({ kind: z.string(), sha256: z.string() });
+const digest = (bytes: Uint8Array): string => new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
 
-async function stat(path: string) {
-  try { return await lstat(path); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw error;
+async function stat(path: string): Promise<Result<Stats | null>> {
+  try { return ok(await lstat(path)); } catch (error) { return errorCode(error) === "ENOENT" ? ok(null) : fail(errorMessage(error)); }
+}
+
+export async function owned(path: string, directory: boolean): Promise<Result<Stats | null>> {
+  const found = await stat(path);
+  if (!found.ok || found.data === null) return found;
+  const s = found.data;
+  const shape = directory ? s.isDirectory() : s.isFile() && s.nlink === 1;
+  if (s.isSymbolicLink() || !shape || s.uid !== process.getuid?.() || (s.mode & 0o022) !== 0) {
+    return fail(`refusing unsafe ${directory ? "directory" : "file"}: ${path} (must be owned by you, not a symlink, and not group/world writable)`);
   }
+  return found;
 }
 
-export async function owned(path: string, directory = false) {
-  const s = await stat(path);
-  if (s && (s.isSymbolicLink() || (directory ? !s.isDirectory() : !s.isFile() || s.nlink !== 1)
-    || s.uid !== process.getuid!() || (s.mode & 0o022))) {
-    throw new Error(`refusing unsafe ${directory ? "directory" : "file"}: ${path} (must be owned by you, not a symlink, and not group/world writable)`);
-  }
-  return s;
+async function ensureDirectory(path: string): Promise<Result<null>> {
+  const found = await owned(path, true);
+  if (!found.ok) return found;
+  if (found.data === null) await mkdir(path, { mode: 0o755 });
+  return ok(null);
 }
 
-async function ensureDirectory(path: string) {
-  if (!await owned(path, true)) await mkdir(path, { mode: 0o755 });
-}
-
-async function previous(bin: string): Promise<string | null> {
-  const target = join(bin, "orca"), receipt = join(bin, RECEIPT);
-  const executable = await owned(target), record = await owned(receipt);
-  if (!executable && !record) return null;
-  if (!executable || !record) throw new Error(`refusing incomplete or unowned installation at ${target}; inspect it manually`);
-  const data = JSON.parse(await readFile(receipt, "utf8"));
+async function previous(bin: string): Promise<Result<string | null>> {
+  const target = join(bin, BINARY), receipt = join(bin, RECEIPT);
+  const executable = await owned(target, false), record = await owned(receipt, false);
+  if (!executable.ok) return executable;
+  if (!record.ok) return record;
+  if (executable.data === null && record.data === null) return ok(null);
+  if (executable.data === null || record.data === null) return fail(`refusing incomplete or unowned installation at ${target}; inspect it manually (a launcher script you wrote yourself counts: remove it first)`);
+  const json = parseJson(await readFile(receipt, "utf8"));
+  const data = json.ok ? Receipt.safeParse(json.data) : null;
   const hash = digest(await readFile(target));
-  if (data.kind !== KIND || data.sha256 !== hash) throw new Error(`refusing to overwrite unrelated or modified executable: ${target}`);
-  return hash;
+  if (data === null || !data.success || data.data.kind !== KIND || data.data.sha256 !== hash) return fail(`refusing to overwrite unrelated or modified executable: ${target}`);
+  return ok(hash);
 }
 
-export interface Installation {
-  target: string;
-  /** Replace while holding this installation's lock, after rechecking its receipt. */
-  replace(source: string): Promise<string>;
-}
+export type Installation = { target: string; replace: (source: string) => Promise<Result<string>> };
 
-/** One shared lock covers manual installation and the entire pull/deps/build/install
- * operation. Existing locks are never stolen, including after a crashed updater.
- */
-export async function withInstallation<T>(home: string, requireExisting: boolean, body: (installation: Installation) => Promise<T>): Promise<T> {
-  if (process.platform === "win32") throw new Error("installation requires macos or linux (git and tmux)");
+export async function withInstallation<T>(home: string, requireExisting: boolean, body: (installation: Installation) => Promise<Result<T>>): Promise<Result<T>> {
+  if (process.platform === "win32") return fail("installation requires macos or linux");
   const root = await realpath(home);
-  await owned(root, true);
+  const rootOwned = await owned(root, true);
+  if (!rootOwned.ok) return rootOwned;
   for (const path of [join(root, ".local"), join(root, ".local", "bin")]) {
     if (requireExisting) {
-      if (!await owned(path, true)) throw new Error(`missing installation: ${path}; install with bun run install:local first`);
-    } else await ensureDirectory(path);
+      const found = await owned(path, true);
+      if (!found.ok) return found;
+      if (found.data === null) return fail(`missing installation: ${path}; install with bun run install:local first`);
+    } else {
+      const made = await ensureDirectory(path);
+      if (!made.ok) return made;
+    }
   }
-  const bin = join(root, ".local", "bin"), target = join(bin, "orca");
-  const lock = join(bin, ".orca-install.lock");
-  try { await mkdir(lock, { mode: 0o700 }); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error(`installation/update lock already exists: ${lock}; wait for the other operation, or inspect a stale lock manually`);
-    throw error;
+  const bin = join(root, ".local", "bin"), target = join(bin, BINARY), lock = join(bin, LOCK);
+  try { await mkdir(lock, { mode: 0o700 }); } catch (error) {
+    if (errorCode(error) === "EEXIST") return fail(`installation/update lock already exists: ${lock}; wait for the other operation, or inspect a stale lock manually`);
+    return fail(errorMessage(error));
   }
   try {
     const before = await previous(bin);
-    if (requireExisting && !before) throw new Error(`missing installation: ${target}; install with bun run install:local first`);
-    return await body({ target, replace: (source) => replaceBinary(source, bin, lock, before) });
+    if (!before.ok) return before;
+    if (requireExisting && before.data === null) return fail(`missing installation: ${target}; install with bun run install:local first`);
+    return await body({ target, replace: source => replaceBinary(source, bin, lock, before.data) });
   } finally {
-    // Cleanup must not turn a successful final binary rename into a reported
-    // installation failure. A leftover lock is safe: the next operation refuses.
-    await rm(lock, { recursive: true, force: true }).catch(error => console.error(`install: inspect leftover lock ${lock}: ${error}`));
+    await rm(lock, { recursive: true, force: true }).catch((error: unknown) => { process.stderr.write(`install: inspect leftover lock ${lock}: ${errorMessage(error)}\n`); });
   }
 }
 
-async function replaceBinary(source: string, bin: string, lock: string, before: string | null): Promise<string> {
-  const sourceStat = await owned(source);
-  if (!sourceStat || !(sourceStat.mode & 0o111)) throw new Error(`not a compiled executable: ${source}`);
-  const staged = join(lock, "orca");
+async function replaceBinary(source: string, bin: string, lock: string, before: string | null): Promise<Result<string>> {
+  const sourceStat = await owned(source, false);
+  if (!sourceStat.ok) return sourceStat;
+  if (sourceStat.data === null || (sourceStat.data.mode & 0o111) === 0) return fail(`not a compiled executable: ${source}`);
+  const staged = join(lock, BINARY);
   await copyFile(source, staged, constants.COPYFILE_EXCL);
   await chmod(staged, 0o755);
   const sha256 = digest(await readFile(staged));
-  await writeFile(join(lock, "receipt"), JSON.stringify({ kind: KIND, sha256 }) + "\n", { flag: "wx", mode: 0o600 });
-  // Do not replace a destination edited while fetching/building/copying.
-  if (await previous(bin) !== before) throw new Error("installation changed during operation; refusing replacement");
-  const receipt = join(bin, RECEIPT), target = join(bin, "orca");
-  if (before) await copyFile(receipt, join(lock, "old-receipt"), constants.COPYFILE_EXCL);
-  // Publish the receipt first, binary LAST. Any failed operation before the
-  // final rename leaves the old executable intact. Restore metadata on failure;
-  // abrupt interruption between renames remains fail-closed, not guessed ownership.
+  await writeFile(join(lock, "receipt"), `${JSON.stringify({ kind: KIND, sha256 })}\n`, { flag: "wx", mode: 0o600 });
+  const now = await previous(bin);
+  if (!now.ok) return now;
+  if (now.data !== before) return fail("installation changed during operation; refusing replacement");
+  const receipt = join(bin, RECEIPT), target = join(bin, BINARY);
+  if (before !== null) await copyFile(receipt, join(lock, "old-receipt"), constants.COPYFILE_EXCL);
   await rename(join(lock, "receipt"), receipt);
-  try { await rename(staged, target); }
-  catch (error) {
-    if (before) await rename(join(lock, "old-receipt"), receipt);
-    else await rm(receipt);
-    throw error;
+  try { await rename(staged, target); } catch (error) {
+    if (before !== null) await rename(join(lock, "old-receipt"), receipt); else await rm(receipt);
+    return fail(errorMessage(error));
   }
-  return target;
+  return ok(target);
 }
 
-/** Copy a locally built artifact, never execute an existing destination to identify it. */
-export function installBinary(source: string, home = homedir()): Promise<string> {
-  return withInstallation(home, false, installation => installation.replace(source));
-}
-
-export async function prepareArtifact(app: string): Promise<string> {
-  const artifact = join(app, "dist", "orca");
-  await ensureDirectory(dirname(artifact));
-  await owned(artifact);
-  return artifact;
+export async function prepareArtifact(app: string): Promise<Result<string>> {
+  const artifact = join(app, "dist", BINARY);
+  const made = await ensureDirectory(dirname(artifact));
+  if (!made.ok) return made;
+  const found = await owned(artifact, false);
+  return found.ok ? ok(artifact) : found;
 }

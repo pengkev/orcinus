@@ -10,14 +10,13 @@
     "dev": "bun src/cli/main.ts",
     "check": "tsc --noEmit",
     "test": "bun test",
+    "lint": "bun --bun eslint . --max-warnings 0",
     "build": "bun src/cli/scripts/build.ts",
     "install:local": "bun src/cli/scripts/install.ts",
-    "lint": "bun --bun eslint . --max-warnings 0"
+    "migrate-home": "bun src/cli/scripts/migrate-home.ts"
   },
   "devDependencies": {
-    "@babel/parser": "^8.0.7",
     "@types/bun": "^1.4.3",
-    "@typescript/native": "npm:typescript@^7",
     "eslint": "^10.15.0",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
     "typescript-eslint": "^8.73.0"
