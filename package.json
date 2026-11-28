@@ -12,7 +12,8 @@
     "test": "bun test",
     "lint": "bun --bun eslint . --max-warnings 0",
     "build": "bun src/cli/scripts/build.ts",
-    "install:local": "bun src/cli/scripts/install.ts"
+    "install:local": "bun src/cli/scripts/install.ts",
+    "migrate-home": "bun src/cli/scripts/migrate-home.ts"
   },
   "devDependencies": {
     "@types/bun": "^1.4.3",
