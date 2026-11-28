@@ -1,14 +1,23 @@
 # orca
 
-orca v2: a small core harness plus plugins. It lives beside v1 and shares nothing with it at runtime: its own
-package, tests, binary (`orca`), home (`~/.orca`, `ORCA_HOME` in tests) and sign-in. The design is
-`docs/PLUGINS.md` on branch `docs/plugins-plan`.
+orca: a small core harness plus plugins. Binary `orca`, home `~/.orca` (`ORCA_HOME` overrides it; tests always set a
+temporary one). This was `orca2` (home `~/.orca2`, under `v2/` beside the old v1 harness); v1 is gone and the v2
+tree is now the repository root.
+
+Coming from orca2: stop every orca2 chat and agent, then run `bun run migrate-home --dry-run` and `bun run
+migrate-home` from a checkout. It renames `~/.orca2` to `~/.orca` only when `~/.orca` does not exist, rewrites the
+absolute `~/.orca2/…` paths stored in its records (conversation `meta.json`, `runs/*.json`, plugin data JSON such as
+`data/processes/*.json`, `bubble.json`, transcripts and `spans.jsonl`, and the `archive.sqlite` text), and runs
+`git worktree repair` in each worktree under `~/.orca/worktrees/`. It never runs on its own at startup. Then build
+the `orca` binary from the moved clone (`cd ~/.orca/.runtime/app && git pull --ff-only origin main && bun install
+--frozen-lockfile && bun run install:local`; an old `orca2 pull` cannot, it builds from `v2/`) and remove
+`~/.local/bin/orca2` by hand. A folder's own plugins now live in `.orca/plugins/` (was `.orca2/plugins/`).
 
 Install (a dedicated clone in `~/.orca/.runtime/app`, the compiled binary in `~/.local/bin/orca`), then update and
 tidy up:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/wabarurse/orca/main/v2/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/wabarurse/orca/main/install.sh | sh
 orca pull                 # fast-forward the clone to origin/main, rebuild, reinstall, hand running daemons over
 orca clean --preview      # list leftover storage; orca clean removes it after asking (--yes skips, --json for scripts)
 ```
@@ -16,7 +25,7 @@ orca clean --preview      # list leftover storage; orca clean removes it after a
 From a checkout instead:
 
 ```bash
-cd v2 && bun install
+bun install
 bun run install:local                        # build dist/orca and install it to ~/.local/bin/orca
 bun src/cli/main.ts login anthropic          # or openai; --import copies an existing Claude Code / Codex login
 bun src/cli/main.ts                          # TUI for the current folder's conversation
@@ -84,7 +93,7 @@ stop, siblings), `inbox` (messages only), `memory` (the bubble's tree; `search` 
 `notebook`, `behavior` (user-wide and per-bubble preferences; explicit lines must trace to a real user message),
 `skill`, `web_search`, `mcp`.
 
-v1's `context` tool (the working brief) is gone. What the brief held is kept elsewhere: the goal, decisions and
+The old `context` tool (the working brief) is gone. What the brief held is kept elsewhere: the goal, decisions and
 usable results (with their locations) are what the rolling summary is asked to keep first; the user's latest
 messages stay in the verbatim tail (`rolling.test.ts` checks both); sections a plugin keeps (a task list) are
 rendered verbatim beside the summary. `runtime` became `subagent list`; `history` and `task search_history` became
@@ -191,7 +200,8 @@ not shipped).
 - **Where**: orca ships no plugins. User plugins live in `~/.orca/plugins/`, outside this repository; a folder's
   own in `.orca/plugins/` (unless the folder is untrusted).
 - **Imports**: a plugin imports `orca/plugin` (the types and helpers such as `definePlugin`, `writeAtomic`, `exec`,
-  `z`) and, in its tests, `orca/plugin/testing`. orca provides both when it loads a plugin, the installed binary
+  `z`) and, in its tests, `orca/plugin/testing`. The old `orca2/plugin` and `orca2/plugin/testing` still resolve
+  to the same modules (deprecated aliases, so plugins written for orca2 keep loading); new plugins use `orca/plugin`. orca provides both when it loads a plugin, the installed binary
   included (`src/core/plugins/modules.ts`); for `bun test` and an editor, the plugins folder carries a `bunfig.toml`
   preloading `src/core/plugins/preload.ts` and a `tsconfig.json` mapping both paths to an orca checkout.
 - **Enablement**: `plugins = [...]` in `~/.orca/config.toml` is the default for every bubble (without the line: none);
@@ -215,10 +225,10 @@ To enable several installed plugins together, run `orca plugin enable images san
 
 ```
 src/config   paths (~/.orca), config.toml, state.sqlite, usage.jsonl
-src/api      providers, accounts, OAuth (copied from v1)
+src/api      providers, accounts, OAuth
 src/core     types, transcript, inbox, bubbles, archive, images, loop/, tools/, plugins/, runner/, daemon/,
              session (one run assembled), headless, trust, knowledge (reference sections)
-src/tui      OpenTUI view (copied from v1's tui/otui), the app shell, the work page
+src/tui      OpenTUI view, the app shell, the work page
 src/cli      orca commands
 src/test     shared test fixtures, plugins/example included
 skills/      skills shipped with orca
