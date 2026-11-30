@@ -95,6 +95,17 @@ describe("orca plugin", () => {
     await writeFile(join(dir, "index.ts"), pluginTemplate(name)["index.ts"] ?? "");
     return dir;
   }
+  test("plugin check passes a ui.ts written before blocks existed, typed as PluginUi through defineUi", async () => {
+    const dir = join(home.path(), "drafts", "older-ui");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "index.ts"), (pluginTemplate("older-ui")["index.ts"] ?? "").replace("ui: null", "ui: \"./ui.ts\""));
+    await writeFile(join(dir, "ui.ts"), `import { defineUi, type PluginUi } from "orca2/plugin";\nconst ui: PluginUi = defineUi({ tabs: [], counts: [], commands: [], toolLines: {}, folds: {} });\nexport default ui;\n`);
+    const { code, output } = await cli("check", dir);
+    expect(output).toContain("ok   types");
+    expect(output).toContain("older-ui: all checks passed");
+    expect(code).toBe(0);
+  }, 60_000);
+
   test("an agent approves the exact local version and changes only its conversation's bubble", async () => {
     registerBuiltins([]);
     const a = await createConversation(home.path(), "a"),

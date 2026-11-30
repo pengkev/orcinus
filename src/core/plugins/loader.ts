@@ -9,8 +9,9 @@ import { z } from "zod";
 import type { Tool } from "../tools/registry";
 import type { GuardInput } from "../tools/bash/guard";
 import { RoleRecord } from "../roles";
+import { LISTENED_EVENT } from "./core-events";
 import { registerPluginModules } from "./modules";
-import type { AfterTool, BeforeRequest, BeforeTool, BlockSlot, Listener, OnInput, Plugin, PluginBackground, PluginEvent, PluginUi, Retention, Service } from "./types";
+import type { AfterTool, BeforeRequest, BeforeTool, BlockSlot, Listener, ListenerBlock, OnInput, Plugin, PluginBackground, PluginEvent, PluginUi, Retention, Service } from "./types";
 
 export function repoPluginsDir(directory: string): string {
   const current = join(directory, ".orca", "plugins"), deprecated = join(directory, ".orca2", "plugins");
@@ -77,7 +78,7 @@ const PluginRecord = z.object({
   provides: z.array(z.object({ name: z.string().regex(/^[a-z][a-z0-9-]{0,39}$/), about: z.string(), run: fn<Service["run"]>() })).default([]),
   uses: z.array(z.string()).default([]),
   emits: z.array(z.object({ name: z.string().regex(/^[a-z][a-z0-9-]{0,39}$/), about: z.string(), check: fn<PluginEvent["check"]>() })).default([]),
-  on: z.array(z.object({ event: z.string().regex(/^[a-z][a-z0-9-]{0,39}\/[a-z][a-z0-9-]{0,39}$/), run: fn<Listener["run"]>() })).default([]),
+  on: z.array(z.object({ event: z.string().regex(LISTENED_EVENT), run: fn<Listener["run"]>(), block: fn<ListenerBlock>().nullable().default(null) })).default([]),
   ui: z.string().nullable(), background: z.string().nullable(),
 });
 const BlockSlots = z.record(z.string().regex(/^[a-z][a-z0-9-]{0,39}$/), z.object({ render: fn<BlockSlot["render"]>() }));
@@ -97,6 +98,7 @@ const field = (value: unknown, key: string): unknown => {
 
 function pluginProblem(p: Record<string, unknown>, folder: string): string | null {
   if (typeof p.name !== "string" || !NAME.test(p.name)) return "name must be lowercase letters, digits and dashes";
+  if (p.name === "core") return "name \"core\" is reserved for the core's events";
   if (RESERVED_DATA.includes(p.name)) return `name "${p.name}" is reserved for $ORCA_DATA/${p.name}`;
   if (p.name !== folder) return `name "${p.name}" must match its folder "${folder}"`;
   if (typeof p.description !== "string" || p.description.length === 0) return "description is required";

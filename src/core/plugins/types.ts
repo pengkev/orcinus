@@ -33,7 +33,8 @@ export type Links = {
 export type LinkContext = BackgroundContext & { from: string };
 export type Service = { name: string; about: string; run: (input: unknown, ctx: LinkContext) => Promise<Result<unknown>> };
 export type PluginEvent = { name: string; about: string; check: (payload: unknown) => Result<unknown> };
-export type Listener = { event: string; run: (payload: unknown, ctx: LinkContext) => Promise<void> };
+export type ListenerBlock = (payload: unknown) => BlockPost | null;
+export type Listener = { event: string; run: (payload: unknown, ctx: LinkContext) => Promise<void>; block: ListenerBlock | null };
 
 const parsed = <T>(schema: z.ZodType<T>, value: unknown, what: string): Result<T> => {
   const result = schema.safeParse(value);
@@ -49,7 +50,11 @@ export function defineEvent<P>(name: string, about: string, payload: z.ZodType<P
 }
 
 export function listen<P>(event: string, payload: z.ZodType<P>, run: (payload: P, ctx: LinkContext) => Promise<void>): Listener {
-  return { event, run: async (raw, ctx) => { const value = parsed(payload, raw, `${event} payload`); if (value.ok) await run(value.data, ctx); } };
+  return { event, run: async (raw, ctx) => { const value = parsed(payload, raw, `${event} payload`); if (value.ok) await run(value.data, ctx); }, block: null };
+}
+
+export function blockOn<P>(event: string, payload: z.ZodType<P>, block: (payload: P) => BlockPost | null): Listener {
+  return { event, run: async () => {}, block: raw => { const value = parsed(payload, raw, `${event} payload`); return value.ok ? block(value.data) : null; } };
 }
 
 export type ToolCallInfo = { name: string; input: Record<string, unknown> };
@@ -143,8 +148,10 @@ export const span = (text: string, tone: Tone = "normal"): BlockSpan => ({ text,
 
 export type PluginUi = { tabs: Tab[]; counts: Count[]; commands: Command[]; toolLines: Record<string, ToolLine>; folds: Record<string, Fold>; blocks: Record<string, BlockSlot> };
 
-export function defineUi(ui: PluginUi): PluginUi {
-  return ui;
+export function defineUi(ui: PluginUi): PluginUi;
+export function defineUi(ui: Omit<PluginUi, "blocks">): PluginUi;
+export function defineUi(ui: PluginUi | Omit<PluginUi, "blocks">): PluginUi {
+  return "blocks" in ui ? ui : { ...ui, blocks: {} };
 }
 
 export type BackgroundContext = Omit<PluginContext, "agent" | "role" | "cwd" | "branch"> & {

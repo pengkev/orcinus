@@ -1,7 +1,7 @@
 import { errorMessage, fail, ok, type Result } from "../../config";
 import { pluginData } from "../bubbles";
 import { readConversation } from "../conversations";
-import { blockPoster, noBlocks } from "../blocks";
+import { blockPoster, noBlocks, postBlock } from "../blocks";
 import { put } from "../inbox";
 import { listRuns, live } from "../runner/runs";
 import { trustState } from "../trust";
@@ -17,6 +17,33 @@ async function enabledPlugins(conversation: string): Promise<Result<Enabled>> {
   const { plugins } = await availablePlugins(meta.directory, await trustState(meta.directory) === "trusted");
   const names = await enabledNames(conversation);
   return ok({ directory: meta.directory, plugins: names.flatMap(name => { const loaded = plugins.get(name); return loaded === undefined ? [] : [loaded]; }) });
+}
+
+async function deliver(conversation: string, enabled: Enabled, event: string, payload: unknown, from: string): Promise<number> {
+  let delivered = 0;
+  for (const listener of enabled.plugins) {
+    let boxed = false;
+    for (const on of listener.plugin.on) {
+      if (on.event !== event) continue;
+      const name = listener.plugin.name;
+      try {
+        await on.run(payload, { ...backgroundContext(conversation, name, enabled.directory), from });
+        const post = boxed || on.block === null ? null : on.block(payload);
+        if (post !== null) {
+          boxed = true;
+          const posted = await postBlock(conversation, "orchestrator", name, post);
+          if (!posted.ok) process.stderr.write(`${name} on ${event}: ${posted.error}\n`);
+        }
+        delivered++;
+      } catch (error) { process.stderr.write(`${name} on ${event}: ${errorMessage(error)}\n`); }
+    }
+  }
+  return delivered;
+}
+
+export async function deliverEvent(conversation: string, event: string, payload: unknown, from: string): Promise<Result<number>> {
+  const enabled = await enabledPlugins(conversation);
+  return enabled.ok ? ok(await deliver(conversation, enabled.data, event, payload, from)) : enabled;
 }
 
 export function linksFor(conversation: string, from: string, agent = "orchestrator"): Links {
@@ -39,13 +66,7 @@ export function linksFor(conversation: string, from: string, agent = "orchestrat
       if (declared === undefined) return fail(`${from} does not declare the event ${event}`);
       const checked = declared.check(payload);
       if (!checked.ok) return checked;
-      let delivered = 0;
-      for (const listener of enabled.data.plugins) for (const on of listener.plugin.on) {
-        if (on.event !== `${from}/${event}`) continue;
-        try { await on.run(checked.data, { ...backgroundContext(conversation, listener.plugin.name, enabled.data.directory), from }); delivered++; }
-        catch (error) { process.stderr.write(`${listener.plugin.name} on ${from}/${event}: ${errorMessage(error)}\n`); }
-      }
-      return ok(delivered);
+      return ok(await deliver(conversation, enabled.data, `${from}/${event}`, checked.data, from));
     },
     async runner() {
       const { selectedRunner } = await import("../runner/runtime");

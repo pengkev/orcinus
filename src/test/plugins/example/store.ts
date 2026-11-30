@@ -29,3 +29,5 @@ export async function writePins(dir: string, pins: Pin[]): Promise<void> {
 
 export const PinCard = z.object({ id: z.string(), text: z.string(), by: z.string(), total: z.number() });
 export type PinCard = z.infer<typeof PinCard>;
+
+export const Report = z.object({ agent: z.string(), branch: z.string() });

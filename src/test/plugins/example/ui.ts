@@ -1,5 +1,5 @@
 import { defineUi, span, type BlockLine, type PluginUi } from "orca/plugin";
-import { PinCard, readPins, shownPins, writePins } from "./store";
+import { PinCard, readPins, Report, shownPins, writePins } from "./store";
 
 function cardLines(data: unknown): BlockLine[] {
   const card = PinCard.parse(data);
@@ -77,7 +77,10 @@ const ui: PluginUi = defineUi({
   }],
   toolLines: { pin: { label: input => `pin(${String(input.action)}${typeof input.text === "string" ? `: ${input.text.slice(0, 40)}` : ""})`, summary: outcome => ({ summary: outcome.text.split("\n")[0] ?? "", failed: !outcome.ok || outcome.text.startsWith("refused") }) } },
   folds: { pin: { title: n => `${n} pin${n === 1 ? "" : "s"}`, items: (input, outcome) => input.action === "add" && outcome.ok && typeof input.text === "string" ? [input.text] : [], opens: "pins" } },
-  blocks: { card: { render: data => cardLines(data) } },
+  blocks: {
+    card: { render: data => cardLines(data) },
+    report: { render: data => { const report = Report.parse(data); return [[span("● ", "good"), { ...span(report.agent), bold: true }, span(" reported")], [span(`branch ${report.branch}`, "dim")]]; } },
+  },
 });
 
 export default ui;

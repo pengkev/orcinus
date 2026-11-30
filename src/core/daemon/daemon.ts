@@ -1,9 +1,12 @@
 import { watch, type FSWatcher } from "node:fs";
 import { archiveDue } from "../retention";
 import { mkdir } from "node:fs/promises";
-import { BUILD_ID, errorMessage, paths } from "../../config";
+import { join } from "node:path";
+import { z } from "zod";
+import { BUILD_ID, errorMessage, parseJson, paths } from "../../config";
 import { drainBlocks } from "../blocks";
-import { readConversation } from "../conversations";
+import { readConversation, writeAtomic } from "../conversations";
+import { drainEvents, emitCore } from "../events";
 import { consume, pending, put } from "../inbox";
 import { tryStorageLock } from "../lock";
 import type { RollingCompactor } from "../loop/rolling";
@@ -50,8 +53,24 @@ async function exitWatchdog(conversation: string): Promise<void> {
     if (run.agent === "orchestrator" || (run.state !== "running" && run.state !== "starting") || run.pid === null || live(run)) continue;
     if (run.state === "starting" && Date.now() - Date.parse(run.startedAt) < 30_000) continue;
     await updateRun(conversation, run.agent, { state: "exited", endedAt: new Date().toISOString() });
+    await emitCore(conversation, "agent.stopped", { agent: run.agent, role: run.role, branch: run.branch, state: "exited" });
     await put(conversation, "orchestrator", run.agent, `[agent-exit] ${run.agent} stopped unexpectedly (last tool: ${run.lastTool ?? "none"}; log: ${run.log})`, { images: [], delivery: "steer" });
   }
+}
+
+const PluginsSeen = z.array(z.string());
+
+async function pluginSwitches(conversation: string): Promise<void> {
+  const file = join(paths.daemon(conversation), "plugins-seen.json");
+  const now = await enabledNames(conversation);
+  const raw = parseJson(await Bun.file(file).text().catch(() => ""));
+  const seen = raw.ok ? PluginsSeen.safeParse(raw.data) : null;
+  if (seen !== null && seen.success) {
+    for (const plugin of seen.data.filter(name => !now.includes(name))) await emitCore(conversation, "plugin.disabled", { plugin });
+    for (const plugin of now.filter(name => !seen.data.includes(name))) await emitCore(conversation, "plugin.enabled", { plugin });
+    if (seen.data.length === now.length && seen.data.every(name => now.includes(name))) return;
+  }
+  await writeAtomic(file, JSON.stringify(now));
 }
 
 async function drainUser(conversation: string, transcript: Transcript, seen: Set<string>): Promise<void> {
@@ -94,7 +113,11 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
     }
   };
   let lastWatch = 0, lastArchive = 0, archiving = false;
+  const events = async (): Promise<void> => {
+    await drainEvents(conversation).catch((error: unknown) => { options.log(`events: ${String(error)}\n`); });
+  };
   const maintenance = async (): Promise<void> => {
+    await events();
     await drainBlocks(conversation, "orchestrator", transcript).catch((error: unknown) => { options.log(`blocks: ${String(error)}\n`); });
     if (Date.now() - lastWatch < WATCH_MS) return;
     lastWatch = Date.now();
@@ -104,6 +127,7 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
       void archiveDue(conversation, Date.now(), true).catch((error: unknown) => { options.log(`archive: ${String(error)}\n`); }).finally(() => { archiving = false; });
     }
     await exitWatchdog(conversation).catch((error: unknown) => { options.log(`watchdog: ${String(error)}\n`); });
+    await pluginSwitches(conversation).catch((error: unknown) => { options.log(`plugins: ${String(error)}\n`); });
     await drainUser(conversation, transcript, userSeen).catch(() => {});
     for (const item of watchers) {
       if (item.running || Date.now() < item.next) continue;
@@ -115,7 +139,7 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
 
   let wake: (() => void) | null = null;
   const watchers_: FSWatcher[] = [];
-  for (const dir of [paths.inbox(conversation, "orchestrator"), `${paths.daemon(conversation)}/commands`, paths.blocks(conversation, "orchestrator")]) {
+  for (const dir of [paths.inbox(conversation, "orchestrator"), `${paths.daemon(conversation)}/commands`, paths.blocks(conversation, "orchestrator"), paths.events(conversation)]) {
     await mkdir(dir, { recursive: true });
     try { watchers_.push(watch(dir, () => { wake?.(); })); } catch {}
   }
@@ -129,9 +153,11 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
         const turn = status.turns + 1;
         const writer = liveWriter(conversation, turn);
         turnAbort = new AbortController();
-        const poll = setInterval(() => { void handleCommands().catch((error: unknown) => { options.log(`commands: ${String(error)}\n`); }); }, 100);
+        const poll = setInterval(() => { void handleCommands().catch((error: unknown) => { options.log(`commands: ${String(error)}\n`); }).then(events); }, 100);
         idle.close();
         await setStatus({ state: "turn", turns: turn, error: null, phase: null });
+        await emitCore(conversation, "turn.started", { agent: "orchestrator", turns: turn });
+        let ended: { status: "done" | "cancelled" | "failed"; error: string | null } = { status: "failed", error: null };
         try {
           const manual = compactRequested;
           compactRequested = false;
@@ -143,18 +169,21 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
             }, signal: turnAbort.signal,
             runtime: runtimeFor(conversation, "orchestrator", fileConfirm(conversation, "orchestrator", turnAbort.signal)),
             compactRequested: () => manual, model: options.model, keep: { transcript, rolling }, resolve: null });
-          if (!opened.ok) await setStatus({ error: opened.error });
+          if (!opened.ok) { await setStatus({ error: opened.error }); ended = { status: "failed", error: opened.error }; }
           else {
             rolling = opened.data.rolling;
             const result = await opened.data.run();
+            ended = { status: result.status, error: result.error };
             await setStatus({ error: result.error });
             if (result.error !== null) options.log(`\nturn failed: ${result.error}\n`);
           }
         } catch (error) {
+          ended = { status: "failed", error: errorMessage(error) };
           await setStatus({ error: errorMessage(error) });
         } finally {
           clearInterval(poll);
           turnAbort = null;
+          await emitCore(conversation, "turn.ended", { agent: "orchestrator", turns: turn, ...ended });
           await drainUser(conversation, transcript, userSeen).catch(() => {});
           await drainBlocks(conversation, "orchestrator", transcript).catch(() => []);
           await writer.end();
@@ -176,6 +205,8 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
     idle.close();
     await flushSpans();
     rolling?.dispose();
+    await events();
+    await drainBlocks(conversation, "orchestrator", transcript).catch(() => []);
     await runBackgroundHooks(conversation, "stop", options.log);
     await setStatus({ state: "stopped", phase: null });
     await updateRun(conversation, "orchestrator", { state: "stopped", endedAt: new Date().toISOString() });

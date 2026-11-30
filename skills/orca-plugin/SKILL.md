@@ -186,6 +186,29 @@ on: [listen("tasks/merged", z.object({ number: z.number() }), async (payload, ct
 - **Events** announce: `await ctx.links.emit("added", { id })` reaches every enabled plugin listening to
   `<your plugin>/added`, in the process that sends it. Only declared events can be sent, the payload is checked, and a
   listener that throws does not stop the others. It returns how many listeners ran.
+- **Core events** need no polling: listen to `core/<event>` and the conversation's daemon calls you (with
+  `ctx.from === "core"`, a background context) shortly after the fact, from a queue the owning process writes. The
+  payloads are Zod schemas in `CORE_EVENTS` (exported from `orca/plugin`):
+
+  | event | payload | sent by |
+  | --- | --- | --- |
+  | `core/agent.started` | `{ agent, role, branch, state }` | the agent's process, once it runs |
+  | `core/agent.reported` | same, `state: "reported"` | the agent, when its inbox message to the orchestrator is sent |
+  | `core/agent.stopped` | same, the final state (`reported`, `exited`, `failed`, `stopped`) | the agent at its end, or the daemon's watchdog when it died |
+  | `core/turn.started` | `{ agent, turns }` | the daemon (orchestrator, turn number) and each agent run (`turns: 1`) |
+  | `core/turn.ended` | `{ agent, turns, status, error }` | the same; `status` is done, cancelled or failed |
+  | `core/compaction` | `{ agent, before, after }` (estimated tokens) | the agent loop, when compaction shrank its context |
+  | `core/plugin.enabled`, `core/plugin.disabled` | `{ plugin }` | the daemon, when the chat's plugin set changed since it last looked |
+
+  `listen("core/agent.reported", CORE_EVENTS["agent.reported"], async (p, ctx) => ...)`. A listener for an unknown
+  core event fails to load; no plugin may be named `core`. Delivery is at most once, and nothing is replayed for
+  events before your plugin was on. An agent killed by `stop` without exiting sends no `agent.stopped`.
+- **A box per event**: `blockOn(event, schema, payload => BlockPost | null)` turns an event (a core event or another
+  plugin's) into a block in the orchestrator's chat, drawn by your ui.ts `blocks[kind]` (see "Blocks in the
+  conversation"); return null to show nothing. One emit makes at most one box per plugin (the first `blockOn` that
+  returns one); the block's caps and fallback apply. Example:
+  `blockOn("core/agent.reported", CORE_EVENTS["agent.reported"], r => ({ kind: "report", data: { agent: r.agent }, title: null, model: null }))`.
+  A listener object written by hand has `block: null` (or the mapping); `listen` and `blockOn` fill it in.
 - **The runner** is the one shared contract: `await ctx.links.runner()` is the runner `/mux` chose (plain, tmux, rex or
   a plugin's), `ctx.links.runnerNamed(name)` a specific one. `start` runs any long-lived command under a label,
   `alive`/`stop` take that label, and `attach(conversation, label)` returns how to show it (`host.attach(plan)` in a tab
@@ -250,7 +273,8 @@ A block is a boxed card in the chat, between the messages, headed `from plugin <
 - `data` is JSON, at most 16 KiB; `kind` is lowercase letters, digits and dashes; `title` at most 120 characters;
   `model` at most 4000. `model: null` is display only: the model never sees it. Otherwise the model reads
   `[block from plugin <name>: <title>] <model>` in the user turn next to where the block sits. Keep it short.
-- `blocks: { <kind>: { render: (data, width) => BlockLine[] } }` in ui.ts draws it. A `BlockLine` is a list of spans
+- `blocks: { <kind>: { render: (data, width) => BlockLine[] } }` in ui.ts draws it (`defineUi` fills in
+  `blocks: {}` when a ui has none). A `BlockLine` is a list of spans
   `{ text, tone, bold, link }` (`span(text, tone)` makes one; `tone` as for rows; `link` an http(s) or mailto URL or
   null). UI is data: escapes and control characters are removed, lines are wrapped to `width` and a block shows at
   most 20 rows (the rest as "… N more"). Parse `data` with Zod: stored blocks outlive versions of your plugin.

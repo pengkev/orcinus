@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { z, defineEvent, definePlugin, defineService, type Links, type Plugin } from "orca/plugin";
+import { z, blockOn, CORE_EVENTS, defineEvent, definePlugin, defineService, type Links, type Plugin } from "orca/plugin";
 import { readPins, shownPins, writePins, type PinCard } from "./store";
 
 const MAX = 200;
@@ -82,7 +82,7 @@ const plugin: Plugin = definePlugin({
   })],
   uses: [],
   emits: [defineEvent("pinned", "a pin was added: { id, text }", z.object({ id: z.string(), text: z.string() }))],
-  on: [],
+  on: [blockOn("core/agent.reported", CORE_EVENTS["agent.reported"], report => ({ kind: "report", data: { agent: report.agent, branch: report.branch }, title: null, model: null }))],
   ui: "./ui.ts",
   background: "./background.ts",
 });

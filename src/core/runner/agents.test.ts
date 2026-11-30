@@ -1,5 +1,5 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { z } from "zod";
@@ -10,7 +10,7 @@ import { createConversation } from "../conversations";
 import { readStatus } from "../daemon/channel";
 import { ensureDaemon, say, stopDaemon } from "../daemon/client";
 import { runHeadless } from "../headless";
-import { registerBuiltins } from "../plugins/loader";
+import { pluginHash, registerBuiltins } from "../plugins/loader";
 import { defineBackground, definePlugin, noHooks, type Runner } from "../plugins/types";
 import { spanReport } from "../span-report";
 import { readSpans } from "../spans";
@@ -257,4 +257,81 @@ describe("end to end through the CLI", () => {
     for (const agent of report.agents) expect(total(agent.kinds)).toBe(agent.wallMs);
     expect(report.agents.map(agent => agent.agent).sort()).toEqual(["orchestrator", "worker-fix"]);
   }, 30_000);
+});
+
+describe("core events end to end", () => {
+  let conversation = "";
+  afterAll(async () => {
+    if (conversation.length > 0) await stopDaemon(conversation);
+    delete process.env.ORCA_SCRIPTED;
+    delete process.env.ORCA_SELF;
+  });
+  const home = tempHome("events-e2e");
+  const tool = (id: string, name: string, input: unknown) => ({ type: "tool_use", id, name, input });
+  const text = (t: string) => ({ type: "text", text: t, citations: null });
+  const RECORDER = `import { appendFile, mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import { CORE_EVENT_NAMES, definePlugin, listen, noHooks, z } from "orca/plugin";
+export default definePlugin({ name: "recorder", description: "records core events", tools: [], prompt: [], skills: [], storage: [], hooks: noHooks(), guard: [], bundles: [], retention: [],
+  provides: [], uses: [], emits: [], ui: null, background: null,
+  on: CORE_EVENT_NAMES.map(name => listen("core/" + name, z.unknown(), async (payload, ctx) => {
+    const dir = await ctx.data("conversation");
+    if (!dir.ok) return;
+    await mkdir(dir.data, { recursive: true });
+    await appendFile(join(dir.data, "events.jsonl"), JSON.stringify({ name, payload }) + "\\n");
+  })) });
+`;
+
+  test("a worker's start, report and end, and both agents' turns reach plugin listeners in the daemon; the example shows the report as a box that survives a reopen", async () => {
+    registerBuiltins([]);
+    const example = join(paths.plugins, "example"), recorder = join(paths.plugins, "recorder");
+    cpSync(resolve(import.meta.dir, "../../test/plugins/example"), example, { recursive: true });
+    mkdirSync(recorder, { recursive: true });
+    writeFileSync(join(recorder, "index.ts"), RECORDER);
+    await saveConfig({ plugins: ["example", "recorder"], approved: [`example@${await pluginHash(example)}`, `recorder@${await pluginHash(recorder)}`] });
+    const repo = join(home.path(), "repo");
+    mkdirSync(repo, { recursive: true });
+    for (const args of [["init", "-q", "-b", "main"], ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"]]) {
+      expect(Bun.spawnSync(["git", ...args], { cwd: repo }).exitCode).toBe(0);
+    }
+    const scripts = join(home.path(), "scripts");
+    mkdirSync(scripts, { recursive: true });
+    writeFileSync(join(scripts, "orchestrator.json"), JSON.stringify([
+      [tool("o1", "subagent", { action: "spawn", branch: "fix", brief: "report done" })],
+      [text("started a worker")],
+      [text("the worker is done")],
+    ]));
+    writeFileSync(join(scripts, "worker-fix.json"), JSON.stringify([[tool("w1", "inbox", { to: "orchestrator", text: "done" })], [text("reported")]]));
+    process.env.ORCA_SCRIPTED = scripts;
+    process.env.ORCA_SELF = JSON.stringify([process.execPath, resolve(import.meta.dir, "../../cli/main.ts")]);
+    const c = await createConversation(repo, "events");
+    conversation = c.id;
+    await say(c.id, "go", [], "steer");
+    expect((await ensureDaemon(c.id, null)).ok).toBe(true);
+    const Line = z.object({ name: z.string(), payload: z.record(z.string(), z.unknown()) });
+    const file = join(paths.data(c.id), "recorder", "events.jsonl");
+    const events = (): z.infer<typeof Line>[] => { try { return readFileSync(file, "utf8").split("\n").filter(l => l.length > 0).map(l => Line.parse(JSON.parse(l))); } catch { return []; } };
+    const done = (): boolean => events().some(e => e.name === "turn.ended" && e.payload.agent === "orchestrator" && e.payload.turns === 2);
+    for (let i = 0; i < 300 && !done(); i++) await Bun.sleep(100);
+    const log = (agent: string): string => { try { return readFileSync(join(paths.logs(c.id), `${agent}.log`), "utf8"); } catch { return "(no log)"; } };
+    const seen = events().map(e => [e.name, e.payload]);
+    expect(done(), `events: ${JSON.stringify(seen)}\n${log("orchestrator")}\n${log("worker-fix")}`).toBe(true);
+    const worker = { agent: "worker-fix", role: "worker", branch: "fix" };
+    for (const wanted of [
+      ["turn.started", { agent: "orchestrator", turns: 1 }],
+      ["agent.started", { ...worker, state: "running" }],
+      ["turn.started", { agent: "worker-fix", turns: 1 }],
+      ["agent.reported", { ...worker, state: "reported" }],
+      ["turn.ended", { agent: "worker-fix", turns: 1, status: "done", error: null }],
+      ["agent.stopped", { ...worker, state: "reported" }],
+      ["turn.ended", { agent: "orchestrator", turns: 1, status: "done", error: null }],
+      ["turn.started", { agent: "orchestrator", turns: 2 }],
+    ]) expect(seen).toContainEqual(wanted);
+    const order = (name: string, agent: string): number => events().findIndex(e => e.name === name && e.payload.agent === agent);
+    expect(order("agent.started", "worker-fix")).toBeLessThan(order("agent.reported", "worker-fix"));
+    expect(order("agent.reported", "worker-fix")).toBeLessThan(order("agent.stopped", "worker-fix"));
+    const boxes = (): unknown[] => openTranscript(paths.transcript(c.id, "orchestrator")).all().flatMap(e => e.type === "block" ? [[e.plugin, e.kind, e.data]] : []);
+    for (let i = 0; i < 50 && boxes().length === 0; i++) await Bun.sleep(100);
+    expect(boxes()).toEqual([["example", "report", { agent: "worker-fix", branch: "fix" }]]);
+  }, 40_000);
 });

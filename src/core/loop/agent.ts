@@ -5,6 +5,7 @@ import { restartable } from "../../api/errors";
 import type { RequestSettings } from "../../api/model";
 import { asRecord, errorMessage, fail, ok, type Result, usageEvent } from "../../config";
 import { drainBlocks } from "../blocks";
+import { emitCore } from "../events";
 import { materialize, withImages } from "../images";
 import { consume, format } from "../inbox";
 import type { GuardRule } from "../tools/bash/guard";
@@ -120,6 +121,7 @@ export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> 
     const query = [...setup.transcript.chain()].reverse().find(message => message.role === "user" && typeof message.content === "string");
     await appendContext(setup.transcript, await setup.context(typeof query?.content === "string" ? query.content.slice(-4000) : ""));
     const compacting = Date.now();
+    const before = Math.round(budget(window, setup.transcript.chain()));
     let worked = false;
     try {
       if (setup.rolling !== null) worked = await setup.rolling.boundary({ window, provider: next.provider, signal: setup.signal, notice }, manual);
@@ -130,6 +132,11 @@ export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> 
       }
     } finally {
       if (worked) setup.spans.begin("compaction", setup.rolling !== null ? "rolling memory" : "context", compacting, null).end({ manual: manual ? 1 : 0 });
+    }
+    const after = Math.round(budget(window, setup.transcript.chain()));
+    if (worked && after < before) {
+      setup.emit({ kind: "compaction", before, after });
+      await emitCore(setup.conversation, "compaction", { agent: setup.agent, before, after });
     }
     requireFits(window, setup.transcript.chain(), "model request");
     return ok(next);
