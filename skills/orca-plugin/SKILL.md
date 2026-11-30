@@ -16,7 +16,7 @@ permissions, and approval is recorded for an exact version. When the user asks y
 2. Edit `index.ts` (and `ui.ts` / `background.ts` if the plugin has them).
 3. `orca plugin check <folder>`: loads it, type-checks it against orca's types and runs its `*.test.ts` against a
    temporary home. Fix everything it reports. Run it again after every change.
-4. For requested installs use `orca plugin enable <name> --from <folder> --yes`. After changing an installed plugin run `orca plugin update <name> [--from <folder>] --yes`, never `enable` (it also turns the plugin on). New agents load the change at once; a running chat keeps what it loaded until it is restarted (`orca daemon stop`, then reopen orca). Verify with `orca plugin list --json`. The `orca skill` guide has the exact commands and scopes.
+4. For requested installs use `orca plugin enable <name> --from <folder> --yes`. After changing an installed plugin run `orca plugin update <name> [--from <folder>] --yes`, never `enable` (it also turns the plugin on). New agents load the change at once; a running chat keeps what it loaded until `orca reload` (allowed on your own conversation; it reloads after the current turn, and the TUI follows). Verify with `orca plugin list --json`. The `orca skill` guide has the exact commands and scopes.
 
 Names: lowercase letters, digits and dashes (`pr-watch`); the folder name and `name` must match; `bubble` and `global`
 are reserved (they are `$ORCA_DATA`'s shared folders). Tool names:
@@ -265,7 +265,8 @@ export default background;
   `runner = "<name>"` in config.toml; with none enabled the core's plain runner starts agents. Build `start` on
   `launchCommand(launch)`: it puts `launch.env` in a 0600 file the command sources and deletes, and tees the output
   to `launch.log`; run its `argv` and call its `cleanup()` when the window never opened.
-- `stop` runs when the daemon stops (an `orca daemon stop`, a deletion, or a signal; not after a crash): processes you
+- `stop` runs when the daemon stops (an `orca daemon stop`, a deletion, or a signal; not after a crash, and not on
+  `orca reload`, which keeps the conversation going in a fresh daemon whose watchers start again): processes you
   started may keep running and the next daemon's watcher can pick them up. `remove` runs when the conversation is
   deleted, for anything kept outside `$ORCA_DATA` (and to kill what you started).
 - There is no hook for an agent ending; a watcher can notice it through `ctx.agents()`.

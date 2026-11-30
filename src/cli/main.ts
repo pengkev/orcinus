@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
-import { BUILD_ID, errorMessage, fail, ok, type Result } from "../config";
+import { realpathSync } from "node:fs";
+import { BUILD_ID, errorMessage, fail, ok, paths, type Result } from "../config";
 import { conversationFor, listConversations, readConversation } from "../core/conversations";
 import { removeConversation } from "../core/lifecycle";
 import { runDaemon } from "../core/daemon/daemon";
@@ -136,8 +137,8 @@ export async function main(argv: string[]): Promise<number> {
     const colour = process.stdout.isTTY && process.env.NO_COLOR === undefined;
     return pull({ write: text => process.stdout.write(text), isTTY: process.stdout.isTTY }, { write: text => process.stderr.write(text), isTTY: process.stderr.isTTY }, colour);
   }
-  if (command === "reload") {
-    if (args.length > 0) { out("reload takes no arguments\n"); return 2; }
+  if (command === "handoff" || (command === "reload" && args.length === 0 && legacyHandoff())) {
+    if (args.length > 0) { out("handoff takes no arguments\n"); return 2; }
     await reloadRunningDaemons();
     return 0;
   }
@@ -152,6 +153,12 @@ export async function main(argv: string[]): Promise<number> {
   }
   out(`unknown command ${command}\nusage:\n  ${USAGE}\n`);
   return 2;
+}
+
+function legacyHandoff(): boolean {
+  if (process.env.ORCA_CONVERSATION !== undefined) return false;
+  const real = (path: string): string => { try { return realpathSync(path); } catch { return path; } };
+  return real(process.cwd()) === real(paths.root);
 }
 
 if (import.meta.main) {

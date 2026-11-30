@@ -34,7 +34,7 @@ function startReload(binary: string): Result<string> {
     mkdirSync(runtime, { recursive: true, mode: 0o700 });
     const path = join(runtime, "updates.log"), log = openSync(path, "a", 0o600);
     try {
-      Bun.spawn([binary, "reload"], { cwd: home, env: { ...process.env, ORCA_HOME: home }, stdin: "ignore", stdout: log, stderr: log, detached: true }).unref();
+      Bun.spawn([binary, "handoff"], { cwd: home, env: { ...process.env, ORCA_HOME: home }, stdin: "ignore", stdout: log, stderr: log, detached: true }).unref();
       return ok(path);
     } finally { closeSync(log); }
   } catch (error) { return fail(errorMessage(error)); }

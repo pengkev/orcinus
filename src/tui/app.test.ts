@@ -1,14 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { main } from "../cli/main";
-import { loadConfig, saveConfig } from "../config";
+import { loadConfig, paths, saveConfig } from "../config";
 import { ensureBubble, readBubble } from "../core/bubbles";
 import { COMMANDS, type Run } from "../core/commands";
 import { askUser, pendingConfirms } from "../core/confirm";
 import { createConversation, readConversation } from "../core/conversations";
+import { writeStatus } from "../core/daemon/channel";
 import { pending } from "../core/inbox";
+import { pluginHash } from "../core/plugins/loader";
 import { registerBuiltins } from "../core/plugins";
 import { setTrust } from "../core/trust";
 import { tempHome } from "../test/home";
@@ -77,6 +79,43 @@ describe("the app", () => {
       expect((await pending(id, "orchestrator")).map(i => i.message.text)).toEqual(["hello"]);
       expect(t.text()).toContain("› later");
       t.app.stop();
+    });
+
+    test("when the daemon's plugin set changes (orca reload after a plugin update), the open TUI reloads that plugin's commands and tabs by itself", async () => {
+      registerBuiltins([]);
+      const dir = join(paths.plugins, "glow");
+      const install = async (version: string): Promise<string> => {
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "index.ts"), `import { definePlugin, noHooks } from "orca/plugin";
+export default definePlugin({ name: "glow", description: "glow", tools: [], prompt: [], skills: [], storage: [], hooks: noHooks(), bundles: [], guard: [],
+  retention: [], provides: [], uses: [], emits: [], on: [], ui: "./ui.ts", background: null });
+`);
+        writeFileSync(join(dir, "ui.ts"), `import { defineUi } from "orca/plugin";
+export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, commands: [{ name: "glow", description: "glow", run: async (_args, host) => { host.note("glow ${version}"); } }] });
+`);
+        const hash = await pluginHash(dir);
+        await saveConfig({ plugins: ["glow"], approved: [`glow@${hash}`] });
+        return hash;
+      };
+      const folder = mkdtempSync(join(tmpdir(), "orca-tui-reload-"));
+      const first = await install("v1");
+      const t = await app(folder);
+      const id = t.app.conversationId();
+      const status = { pid: process.pid, run: "r1", build: "test", state: "idle" as const, since: new Date().toISOString(), turns: 0, error: null, contextTokens: null, phase: null };
+      await writeStatus(id, { ...status, plugins: { glow: first } });
+      await t.app.poll();
+      await t.type("/glow");
+      await t.press({ name: "enter" });
+      expect(await t.shows("glow v1")).toContain("glow v1");
+      const second = await install("v2");
+      await writeStatus(id, { ...status, run: "r2", plugins: { glow: second } });
+      await t.app.poll();
+      expect(await t.shows("plugins reloaded")).toContain("plugins reloaded");
+      await t.type("/glow");
+      await t.press({ name: "enter" });
+      expect(await t.shows("glow v2")).toContain("glow v2");
+      t.app.stop();
+      await saveConfig({ plugins: [], approved: [] });
     });
 
     test("a new folder opens without a trust question; a plugin tab, its count and its command work", async () => {

@@ -5,9 +5,10 @@ import { put, withdraw } from "../inbox";
 import { launch, selectedRunner } from "../runner/runtime";
 import { newRun, readRun, writeRun } from "../runner/runs";
 import type { Delivery, Message } from "../types";
-import { daemonPid, readStatus, request } from "./channel";
+import { daemonPid, readStatus, reloadSummary, request } from "./channel";
 
 export const STOP_WAIT_MS = 10_000;
+export const RELOAD_WAIT_MS = 20_000;
 
 export async function ensureDaemon(conversation: string, model: string | null): Promise<Result<number>> {
   const running = await daemonPid(conversation);
@@ -54,4 +55,24 @@ export async function stopDaemon(conversation: string): Promise<void> {
 export async function busy(conversation: string): Promise<boolean> {
   const status = await readStatus(conversation);
   return status !== null && status.state === "turn" && pidAlive(status.pid);
+}
+
+export async function reloadDaemon(conversation: string, start: (conversation: string) => Promise<Result<number>>, waitMs = RELOAD_WAIT_MS): Promise<Result<string>> {
+  const pid = await daemonPid(conversation);
+  const old = await readStatus(conversation);
+  if (pid === null || old === null || old.state === "stopped") {
+    const started = await start(conversation);
+    if (!started.ok) return fail(`daemon: ${started.error}`);
+    return ok("no daemon was running; started one with the installed plugins");
+  }
+  await request(conversation, "reload");
+  if (old.state === "turn") return ok("reloading after this turn");
+  const deadline = Date.now() + waitMs;
+  while (Date.now() < deadline) {
+    const now = await readStatus(conversation);
+    if (now !== null && now.run !== old.run && now.state !== "stopped" && now.pid !== pid) return ok(reloadSummary(old.plugins, now.plugins));
+    if (now !== null && now.run === old.run && now.state === "turn") return ok("reloading after this turn");
+    await Bun.sleep(100);
+  }
+  return fail("the daemon did not come back after the reload; see the orchestrator log");
 }
