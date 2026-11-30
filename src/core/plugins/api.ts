@@ -1,6 +1,6 @@
 export type {
-  AfterTool, Attach, BackgroundContext, BackgroundHook, BeforeRequest, BeforeTool, BeforeToolResult, Bundle, Command, Count, Fold, GuardInput, GuardRule, Launch, Links, LinkContext, Listener,
-  ShellCommand, OnInput, Plugin, PluginBackground, PluginContext, PluginEvent, PluginHooks, PluginMemory, PickOptions, PluginTool, PluginUi, RequestShape, Retention, Row, Runner, Section, Service, SettledItem,
+  AfterTool, Attach, BackgroundContext, BackgroundHook, BeforeRequest, BeforeTool, BeforeToolResult, BlockLine, BlockPost, BlockSlot, BlockSpan, Bundle, Command, Count, Fold, GuardInput, GuardRule, Launch, Links, LinkContext, Listener,
+  ShellCommand, OnInput, Plugin, PluginBackground, PluginContext, PluginEvent, PluginHooks, PluginMemory, PickOptions, PluginTool, PluginUi, PostBlock, RequestShape, Retention, Row, Runner, Section, Service, SettledItem,
   StorageScope, Tab, TabAction, Tone, ToolCallInfo, ToolLine, UiHost, Watcher,
 } from "./types";
 export type { AgentInfo, Runtime, Tool, ToolContext, ToolResult } from "../tools/registry";
@@ -8,7 +8,7 @@ export type { Message, Role } from "../types";
 export type { Result } from "../../config";
 export type { Answer } from "../runner/launch";
 export type { Viewer } from "../viewer";
-export { defineBackground, defineEvent, definePlugin, defineService, defineUi, listen, noHooks } from "./types";
+export { defineBackground, defineEvent, definePlugin, defineService, defineUi, listen, noHooks, span } from "./types";
 export { asRecord, errorCode, errorMessage, fail, ok, parseJson, paths } from "../../config";
 export { sniffImage, validateImage } from "../../api";
 export { writeAtomic } from "../conversations";

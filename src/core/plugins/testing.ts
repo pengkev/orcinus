@@ -17,6 +17,7 @@ export const noLinks: Links = {
   emit: async () => ({ ok: true, data: 0 }),
   runner: async () => { const { plainRunner } = await import("../runner/plain"); return plainRunner; },
   runnerNamed: async () => null,
+  block: async () => ({ ok: true, data: "test-block" }),
 };
 
 const idleRuntime: Runtime = {

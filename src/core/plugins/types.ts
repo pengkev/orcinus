@@ -19,11 +19,15 @@ export type PluginContext = {
   links: Links;
 };
 
+export type BlockPost = { kind: string; data: unknown; title: string | null; model: string | null };
+export type PostBlock = (block: BlockPost) => Promise<Result<string>>;
+
 export type Links = {
   call: (plugin: string, service: string, input: unknown) => Promise<Result<unknown>>;
   emit: (event: string, payload: unknown) => Promise<Result<number>>;
   runner: () => Promise<Runner>;
   runnerNamed: (name: string) => Promise<Runner | null>;
+  block: PostBlock;
 };
 
 export type LinkContext = BackgroundContext & { from: string };
@@ -131,7 +135,13 @@ export type Command = { name: string; description: string; run: (args: string, h
 export type ToolLine = { label: (input: Record<string, unknown>) => string; summary: (outcome: { ok: boolean; text: string }) => { summary: string; failed: boolean } };
 export type Fold = { title: (n: number) => string; items: (input: Record<string, unknown>, outcome: { ok: boolean; text: string }) => string[]; opens: string | null };
 
-export type PluginUi = { tabs: Tab[]; counts: Count[]; commands: Command[]; toolLines: Record<string, ToolLine>; folds: Record<string, Fold> };
+export type BlockSpan = { text: string; tone: Tone; bold: boolean; link: string | null };
+export type BlockLine = BlockSpan[];
+export type BlockSlot = { render: (data: unknown, width: number) => BlockLine[] };
+
+export const span = (text: string, tone: Tone = "normal"): BlockSpan => ({ text, tone, bold: false, link: null });
+
+export type PluginUi = { tabs: Tab[]; counts: Count[]; commands: Command[]; toolLines: Record<string, ToolLine>; folds: Record<string, Fold>; blocks: Record<string, BlockSlot> };
 
 export function defineUi(ui: PluginUi): PluginUi {
   return ui;

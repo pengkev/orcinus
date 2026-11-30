@@ -2,6 +2,7 @@ import { watch, type FSWatcher } from "node:fs";
 import { archiveDue } from "../retention";
 import { mkdir } from "node:fs/promises";
 import { BUILD_ID, errorMessage, paths } from "../../config";
+import { drainBlocks } from "../blocks";
 import { readConversation } from "../conversations";
 import { consume, pending, put } from "../inbox";
 import { tryStorageLock } from "../lock";
@@ -94,6 +95,7 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
   };
   let lastWatch = 0, lastArchive = 0, archiving = false;
   const maintenance = async (): Promise<void> => {
+    await drainBlocks(conversation, "orchestrator", transcript).catch((error: unknown) => { options.log(`blocks: ${String(error)}\n`); });
     if (Date.now() - lastWatch < WATCH_MS) return;
     lastWatch = Date.now();
     if (!archiving && Date.now() - lastArchive >= ARCHIVE_MS) {
@@ -113,7 +115,7 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
 
   let wake: (() => void) | null = null;
   const watchers_: FSWatcher[] = [];
-  for (const dir of [paths.inbox(conversation, "orchestrator"), `${paths.daemon(conversation)}/commands`]) {
+  for (const dir of [paths.inbox(conversation, "orchestrator"), `${paths.daemon(conversation)}/commands`, paths.blocks(conversation, "orchestrator")]) {
     await mkdir(dir, { recursive: true });
     try { watchers_.push(watch(dir, () => { wake?.(); })); } catch {}
   }
@@ -154,6 +156,7 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
           clearInterval(poll);
           turnAbort = null;
           await drainUser(conversation, transcript, userSeen).catch(() => {});
+          await drainBlocks(conversation, "orchestrator", transcript).catch(() => []);
           await writer.end();
           await setStatus({ state: "idle" });
         }

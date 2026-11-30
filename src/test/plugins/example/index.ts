@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { z, defineEvent, definePlugin, defineService, type Links, type Plugin } from "orca/plugin";
-import { readPins, shownPins, writePins } from "./store";
+import { readPins, shownPins, writePins, type PinCard } from "./store";
 
 const MAX = 200;
 
@@ -37,7 +37,10 @@ const plugin: Plugin = definePlugin({
         }
         const text = typeof input.text === "string" ? input.text.trim() : "";
         if (text.length === 0) return "refused: a pin needs text";
-        return `pinned ${await addPin(dir, text, ctx.agent, ctx.links)}`;
+        const id = await addPin(dir, text, ctx.agent, ctx.links);
+        const card: PinCard = { id, text, by: ctx.agent, total: pins.length + 1 };
+        await ctx.links.block({ kind: "card", data: card, title: "pinned", model: null });
+        return `pinned ${id}`;
       },
     },
   }],

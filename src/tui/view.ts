@@ -1,14 +1,16 @@
 import type { MessageParam } from "@anthropic-ai/sdk/resources/messages";
-import type { Fold } from "../core/plugins/types";
+import { blockHeader, renderBlock } from "../core/blocks";
+import type { BlockLine, Fold, Tone } from "../core/plugins/types";
+import { slotFor, type BlockSlots } from "../core/plugins/uis";
 import { RESULT_MARK, TOOL_MARK, toolView, type ToolView } from "../core/toolview";
 import { clock, phaseText } from "../core/spans";
-import type { AgentEvent, Entry, OpenSpan, ToolCall, ToolOutcome } from "../core/types";
+import type { AgentEvent, BlockEntry, Entry, OpenSpan, ToolCall, ToolOutcome } from "../core/types";
 import { z } from "zod";
-import { dim, expandTabs, fit, pastel, railMark, renderMarkdown, sanitize, type screens, shimmer, swimming, userFill, visibleLength, wordWrap, type TextInput } from "./components";
+import { dim, expandTabs, fit, LINK_CLOSE, linkOpen, noColour, pastel, railMark, renderMarkdown, sanitize, type screens, shimmer, swimming, userFill, visibleLength, wordWrap, type TextInput } from "./components";
 
 type Item = screens.ScreenItem;
 type Call = { call: ToolCall; outcome: ToolOutcome | null };
-export type Piece = { kind: "text"; text: string } | { kind: "call"; call: Call } | { kind: "user"; text: string } | { kind: "from"; from: string; text: string } | { kind: "note"; text: string };
+export type Piece = { kind: "text"; text: string } | { kind: "call"; call: Call } | { kind: "user"; text: string } | { kind: "from"; from: string; text: string } | { kind: "note"; text: string } | { kind: "block"; block: BlockEntry };
 
 const InputRecord = z.record(z.string(), z.unknown());
 const inputRecord = (input: unknown): Record<string, unknown> => { const parsed = InputRecord.safeParse(input); return parsed.success ? parsed.data : {}; };
@@ -26,6 +28,7 @@ export function pieces(entries: Entry[]): Piece[] {
   for (const entry of entries) {
     if (entry.type === "summary") { out.push({ kind: "note", text: "older conversation summarized (rolling memory)" }); continue; }
     if (entry.type === "replies") { for (const m of entry.messages) out.push({ kind: "from", from: m.from, text: m.text }); continue; }
+    if (entry.type === "block") { out.push({ kind: "block", block: entry }); continue; }
     if (entry.type !== "message") continue;
     const message = entry.message;
     if (message.role === "assistant") {
@@ -86,7 +89,32 @@ export function userItem(text: string, key: string, state: { cols: number; open:
   return { kind: "user", key, gap: true, rows: more > 0 && !open ? rows.slice(0, USER_ROWS) : rows, fill: userFill(), open, more };
 }
 
-export function items(list: Piece[], state: ViewState): Item[] {
+export type BlockView = { slots: BlockSlots; cache: Map<string, string[]> };
+
+const TONES: Record<Tone, string> = { normal: "", good: pastel.green, warn: pastel.yellow, bad: pastel.red, dim: "2" };
+
+export function blockRow(line: BlockLine): string {
+  return line.map(s => {
+    const codes = [...(s.bold ? ["1"] : []), ...(noColour() && s.tone !== "dim" ? [] : TONES[s.tone].length > 0 ? [TONES[s.tone]] : [])];
+    const styled = codes.length > 0 ? `\x1b[${codes.join(";")}m${s.text}\x1b[0m` : s.text;
+    return s.link === null ? styled : `${linkOpen(s.link)}${styled}${LINK_CLOSE}`;
+  }).join("");
+}
+
+export const BLOCK_INSET = 4;
+
+export function blockItem(block: BlockEntry, key: string, cols: number, view: BlockView): Item {
+  const width = Math.max(6, Math.max(10, cols - 2) - BLOCK_INSET);
+  const slot = slotFor(view.slots, block.plugin, block.kind);
+  const cacheKey = `${block.uuid}:${width}:${slot === null ? "-" : "+"}`;
+  const rows = view.cache.get(cacheKey) ?? renderBlock(block, slot, width).lines.map(blockRow);
+  view.cache.set(cacheKey, rows);
+  return { kind: "block", key, gap: true, title: blockHeader(block), rows };
+}
+
+export const noBlockView = (): BlockView => ({ slots: new Map(), cache: new Map() });
+
+export function items(list: Piece[], state: ViewState, blocks: BlockView = noBlockView()): Item[] {
   const out: Item[] = [];
   const width = Math.max(10, state.cols - 2);
   let run: Call[] = [];
@@ -117,6 +145,7 @@ export function items(list: Piece[], state: ViewState): Item[] {
     flush();
     const key = `p-${index}`;
     if (piece.kind === "user") out.push(userItem(piece.text, key, state));
+    else if (piece.kind === "block") out.push(blockItem(piece.block, `b-${piece.block.id}`, state.cols, blocks));
     else if (piece.kind === "text") out.push({ kind: "rows", key, gap: true, rows: renderMarkdown(piece.text, width) });
     else if (piece.kind === "from") out.push({ kind: "fold", key, gap: true, title: `${FROM_MARK} from agent ${piece.from}`, failed: "", open: state.open.has(key), rows: renderMarkdown(piece.text, width - 2), opens: null });
     else out.push({ kind: "rows", key, gap: true, rows: [dim(fit(`· ${sanitize(piece.text)}`, width))] });

@@ -17,7 +17,10 @@ export type Entry =
   | { type: "message"; uuid: string; parent: string | null; ts: string; message: MessageParam; inbox: Message[] }
   | { type: "summary"; uuid: string; parent: string | null; ts: string; text: string; retained: MessageParam[]; memory: RollingMemory | null }
   | { type: "meta"; uuid: string; parent: string | null; ts: string; role: Role; agent: string; model: string; plugins: string[] }
-  | { type: "replies"; uuid: string; parent: string | null; ts: string; messages: { from: string; text: string }[] };
+  | { type: "replies"; uuid: string; parent: string | null; ts: string; messages: { from: string; text: string }[] }
+  | BlockEntry;
+
+export type BlockEntry = { type: "block"; uuid: string; parent: string | null; ts: string; id: string; plugin: string; kind: string; title: string | null; data: unknown; model: string | null };
 
 export type NewEntry = Entry extends infer E ? E extends Entry ? Omit<E, "uuid" | "parent" | "ts"> : never : never;
 
@@ -38,6 +41,7 @@ export type AgentEvent =
   | { kind: "tool_start"; call: ToolCall }
   | { kind: "tool_end"; call: ToolCall; outcome: ToolOutcome }
   | { kind: "notice"; text: string }
+  | { kind: "block"; block: BlockEntry }
   | { kind: "usage"; model: string; input: number; cached: number; output: number }
   | { kind: "compaction"; before: number; after: number }
   | { kind: "span_start"; span: OpenSpan }

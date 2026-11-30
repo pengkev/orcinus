@@ -9,6 +9,7 @@ import { ok, paths } from "../../config";
 import { fakeProvider, text, toolUse } from "../../test/fake-provider";
 import { tempHome } from "../../test/home";
 import { searchArchive } from "../archive";
+import { blockPoster } from "../blocks";
 import { createConversation } from "../conversations";
 import { pending, put } from "../inbox";
 import { noLinks } from "../plugins/testing";
@@ -76,6 +77,24 @@ describe("an agent turn", () => {
       const sent = s.provider.calls[0]?.messages ?? [];
       const use = sent.findIndex(m => JSON.stringify(m.content).includes("tool_use"));
       expect(JSON.stringify(sent[use + 1]?.content)).toContain("tool_result");
+    });
+
+    test("blocks a tool posts land after its result; the next request carries the model text and never a display-only block", async () => {
+      let conversation = "";
+      const s = await setup([[toolUse("t1", "echo", { text: "a" })], [text("seen")]], [echoTool(async () => {
+        const post = blockPoster(conversation, "cards", "orchestrator");
+        await post({ kind: "card", data: { secret: "only on screen" }, title: null, model: null });
+        await post({ kind: "card", data: { n: 1 }, title: "status", model: "build is green" });
+      })]);
+      conversation = s.conversation;
+      await put(conversation, "orchestrator", "user", "go", { images: [], delivery: "steer" });
+      expect((await s.agent.run()).text).toBe("seen");
+      expect(s.transcript.all().map(e => e.type === "message" ? e.message.role : e.type)).toEqual(["user", "assistant", "user", "block", "block", "assistant"]);
+      expect(s.events.flatMap(e => e.kind === "block" ? [e.block.title] : [])).toEqual([null, "status"]);
+      const sent = JSON.stringify(s.provider.calls[1]?.messages.at(-1)?.content);
+      expect(sent).toContain("tool_result");
+      expect(sent).toContain("[block from plugin cards: status] build is green");
+      expect(JSON.stringify(s.provider.calls[1]?.messages)).not.toContain("only on screen");
     });
 
     test("steer input joins the next tool batch; follow-up input waits until the work is done", async () => {

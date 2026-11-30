@@ -10,7 +10,7 @@ import type { Tool } from "../tools/registry";
 import type { GuardInput } from "../tools/bash/guard";
 import { RoleRecord } from "../roles";
 import { registerPluginModules } from "./modules";
-import type { AfterTool, BeforeRequest, BeforeTool, Listener, OnInput, Plugin, PluginBackground, PluginEvent, PluginUi, Retention, Service } from "./types";
+import type { AfterTool, BeforeRequest, BeforeTool, BlockSlot, Listener, OnInput, Plugin, PluginBackground, PluginEvent, PluginUi, Retention, Service } from "./types";
 
 export function repoPluginsDir(directory: string): string {
   const current = join(directory, ".orca", "plugins"), deprecated = join(directory, ".orca2", "plugins");
@@ -80,9 +80,13 @@ const PluginRecord = z.object({
   on: z.array(z.object({ event: z.string().regex(/^[a-z][a-z0-9-]{0,39}\/[a-z][a-z0-9-]{0,39}$/), run: fn<Listener["run"]>() })).default([]),
   ui: z.string().nullable(), background: z.string().nullable(),
 });
-const UiShape = z.object({ tabs: z.array(z.unknown()), counts: z.array(z.unknown()), commands: z.array(z.unknown()), toolLines: z.record(z.string(), z.unknown()), folds: z.record(z.string(), z.unknown()) });
+const BlockSlots = z.record(z.string().regex(/^[a-z][a-z0-9-]{0,39}$/), z.object({ render: fn<BlockSlot["render"]>() }));
+const UiShape = z.object({ tabs: z.array(z.unknown()), counts: z.array(z.unknown()), commands: z.array(z.unknown()), toolLines: z.record(z.string(), z.unknown()), folds: z.record(z.string(), z.unknown()), blocks: BlockSlots.optional() });
 const BackgroundShape = z.object({ watchers: z.array(z.unknown()), memory: z.unknown(), runner: z.unknown(), stop: z.unknown(), remove: z.unknown() });
-const UiModule = z.custom<PluginUi>(value => UiShape.safeParse(value).success);
+const UiModule = z.custom<Omit<PluginUi, "blocks">>(value => UiShape.safeParse(value).success).transform((ui): PluginUi => {
+  const blocks = BlockSlots.safeParse(field(ui, "blocks"));
+  return { ...ui, blocks: blocks.success ? blocks.data : {} };
+});
 const BackgroundModule = z.custom<PluginBackground>(value => BackgroundShape.safeParse(value).success);
 
 const listOf = (value: unknown): unknown[] | null => Array.isArray(value) ? value : null;

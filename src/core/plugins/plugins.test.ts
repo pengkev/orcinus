@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { item, pluginContext, present, toolContext } from "orca/plugin/testing";
+import { item, pluginContext, present, recordingHost, toolContext } from "orca/plugin/testing";
 import { z } from "zod";
 import { defineEvent, defineService, linksFor, listen } from ".";
 import { paths, saveConfig } from "../../config";
@@ -11,16 +11,19 @@ import { tempHome } from "../../test/home";
 import background from "../../test/plugins/example/background";
 import plugin from "../../test/plugins/example/index";
 import ui from "../../test/plugins/example/ui";
+import { EXAMPLE } from "../../test/plugins";
+import { drainBlocks, renderBlock } from "../blocks";
 import { ensureBubble, setBubblePlugin } from "../bubbles";
 import { createConversation } from "../conversations";
 import { pending } from "../inbox";
 import { newRun, writeRun } from "../runner/runs";
 import { bash } from "../tools/bash";
+import { contextMessages, openTranscript } from "../transcript";
 import type { Tool, ToolContext } from "../tools/registry";
 import { assemble } from "./assemble";
 import { backgroundContext } from "./context";
 import { enabledNames } from "./enable";
-import { availablePlugins, pluginHash, registerBuiltins } from "./loader";
+import { availablePlugins, loadForCheck, pluginHash, registerBuiltins } from "./loader";
 import { noLinks } from "./testing";
 import { definePlugin, noHooks, type Plugin } from "./types";
 
@@ -88,6 +91,21 @@ describe("loading and enabling plugins", () => {
       expect((await availablePlugins(null, false)).plugins.has("mine")).toBe(true);
       writeFileSync(join(dir, "index.ts"), `export default { name: "mine", description: "changed", tools: [], prompt: [], skills: [], storage: [], hooks: { beforeTool: [], afterTool: [], beforeRequest: [], onInput: [] }, bundles: [], ui: null, background: null };\n`);
       expect((await availablePlugins(null, false)).plugins.has("mine")).toBe(false);
+    });
+
+    test("a ui written before blocks existed still loads, with no blocks; a block slot without a render function does not", async () => {
+      const load = async (name: string, blocks: string) => {
+        const dir = join(home.path(), name);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "index.ts"), `export default { name: "${name}", description: "o", tools: [], prompt: [], skills: [], storage: [], hooks: { beforeTool: [], afterTool: [], beforeRequest: [], onInput: [] }, bundles: [], ui: "./ui.ts", background: null };\n`);
+        writeFileSync(join(dir, "ui.ts"), `export default { tabs: [], counts: [], commands: [], toolLines: {}, folds: {}${blocks} };\n`);
+        const loaded = await loadForCheck(dir, name);
+        if (!loaded.ok) throw new Error(loaded.error);
+        return loaded.data.ui();
+      };
+      const older = await load("older", "");
+      expect(older.ok ? older.data?.blocks : older.error).toEqual({});
+      expect((await load("broken", ", blocks: { card: { render: 1 } }")).ok).toBe(false);
     });
 
     test("a folder's own plugins load only when it is trusted", async () => {
@@ -182,6 +200,32 @@ describe("the example plugin end to end", () => {
     expect(await item(ui.counts, 0).count(pctx)).toBe(1);
     const bctx = backgroundContext(conversation.id, "example", home);
     expect(await present(background.memory, "memory").text(bctx)).toBe("- p1: ship on friday");
+  });
+
+  test("its tool shows a pin card for the agent that pinned, and the tab's show action one the model also reads", async () => {
+    registerBuiltins([EXAMPLE]);
+    await saveConfig({ plugins: ["example"] });
+    try {
+      const conversation = await createConversation(home, "cards");
+      const built = await assemble({ conversation: conversation.id, agent: "worker-w", bundle: "worker", branch: null, cwd: home, directory: home, trusted: false });
+      if (!built.ok) throw new Error(built.error);
+      const pin = present(built.data.tools.find(t => t.spec.name === "pin"), "pin tool");
+      expect(await pin.run({ action: "add", text: "ship on friday" }, toolContext(conversation.id, home, { agent: "worker-w" }))).toBe("pinned p1");
+      const worker = openTranscript(paths.transcript(conversation.id, "worker-w"));
+      const [card] = await drainBlocks(conversation.id, "worker-w", worker);
+      expect(card === undefined ? null : [card.plugin, card.kind, card.title, card.model, card.data]).toEqual(["example", "card", "pinned", null, { id: "p1", text: "ship on friday", by: "worker-w", total: 1 }]);
+
+      const recorded = recordingHost(pluginContext(conversation.id, "example", home, { links: linksFor(conversation.id, "example") }), { pick: null, input: null, confirm: true });
+      const show = present(item(ui.tabs, 0).actions.find(a => a.key === "c"), "show action");
+      await show.run({ id: "p1", name: "ship on friday", status: "worker-w", info: "", tone: "normal" }, recorded.host);
+      expect(recorded.notes).toEqual(["p1 shown in the chat"]);
+      const chat = openTranscript(paths.transcript(conversation.id, "orchestrator"));
+      const [shown] = await drainBlocks(conversation.id, "orchestrator", chat);
+      if (shown === undefined) throw new Error("no block in the chat");
+      expect(contextMessages(chat.all())).toEqual([{ role: "user", content: [{ type: "text", text: "[block from plugin example: shown by the user] The user showed pin p1: ship on friday" }] }]);
+      const rendered = renderBlock(shown, present(ui.blocks.card, "card slot"), 40);
+      expect([rendered.fallback, rendered.lines.map(line => line.map(s => s.text).join(""))]).toEqual([false, ["◆ p1  ship on friday", "by worker-w · 1 pin in this conversation"]]);
+    } finally { registerBuiltins([]); await saveConfig({ plugins: [] }); }
   });
 
   test("the beforeTool hook blocks an over-long pin", async () => {

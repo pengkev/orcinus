@@ -3,13 +3,15 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { main } from "../cli/main";
-import { loadConfig, saveConfig } from "../config";
+import { loadConfig, paths, saveConfig } from "../config";
+import { drainBlocks } from "../core/blocks";
 import { ensureBubble, readBubble } from "../core/bubbles";
 import { COMMANDS, type Run } from "../core/commands";
 import { askUser, pendingConfirms } from "../core/confirm";
 import { createConversation, readConversation } from "../core/conversations";
 import { pending } from "../core/inbox";
 import { registerBuiltins } from "../core/plugins";
+import { openTranscript } from "../core/transcript";
 import { setTrust } from "../core/trust";
 import { tempHome } from "../test/home";
 import { EXAMPLE, runnerPlugin } from "../test/plugins";
@@ -98,6 +100,34 @@ describe("the app", () => {
       expect(t.text()).toContain("[Pins]");
       expect(t.text()).toContain("buy milk");
       a.stop();
+    });
+
+    test("a plugin tab action shows a block in the chat: it wakes the daemon, which appends it, and the chat draws it boxed", async () => {
+      registerBuiltins([EXAMPLE]);
+      await saveConfig({ plugins: ["example"] });
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-block-"));
+      const t = fakeTerminal();
+      const started: string[] = [];
+      const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, ensureDaemon: async c => { started.push(c); return { ok: true, data: 0 }; }, clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {} });
+      await a.start();
+      await t.dismiss();
+      await t.type("/pin buy milk");
+      await t.press({ name: "enter" });
+      await t.press({ name: "a", ctrl: true });
+      await t.press({ name: "tab" });
+      expect(await t.shows("buy milk")).toContain("[Pins]");
+      const before = started.length;
+      await t.press({ name: "char", text: "c" });
+      expect(await t.shows("p1 shown in the chat")).toContain("p1 shown in the chat");
+      expect(started.length).toBeGreaterThan(before);
+      await drainBlocks(a.conversationId(), "orchestrator", openTranscript(paths.transcript(a.conversationId(), "orchestrator")));
+      await t.press({ name: "escape" });
+      await a.poll();
+      const screen = t.screen();
+      const blocks = screen?.kind === "chat" ? screen.items.flatMap(i => i.kind === "block" ? [[i.title, ...i.rows.map(r => Bun.stripANSI(r))]] : []) : [];
+      expect(blocks).toEqual([["from plugin example · shown by the user", "◆ p1  buy milk", "by user · 1 pin in this conversation"]]);
+      a.stop();
+      registerBuiltins([]);
     });
 
     test("/effort and /fast open v1's menus: the current choice marked and selected, Enter saves it for the chat and the header shows it", async () => {

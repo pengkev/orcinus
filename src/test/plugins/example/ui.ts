@@ -1,5 +1,13 @@
-import { defineUi, type PluginUi } from "orca/plugin";
-import { readPins, shownPins, writePins } from "./store";
+import { defineUi, span, type BlockLine, type PluginUi } from "orca/plugin";
+import { PinCard, readPins, shownPins, writePins } from "./store";
+
+function cardLines(data: unknown): BlockLine[] {
+  const card = PinCard.parse(data);
+  return [
+    [{ ...span(`◆ ${card.id}`, "good"), bold: true }, span(`  ${card.text}`)],
+    [span(`by ${card.by} · ${card.total} pin${card.total === 1 ? "" : "s"} in this conversation`, "dim")],
+  ];
+}
 
 const ui: PluginUi = defineUi({
   tabs: [{
@@ -38,6 +46,17 @@ const ui: PluginUi = defineUi({
         await writePins(folder.data, read.data.map(p => p.id === row.id ? { ...p, by: chosen } : p));
         host.note(`${row.id} pinned by ${chosen}`);
       },
+    }, {
+      key: "c", label: "show in chat",
+      run: async (row, host) => {
+        if (row === null) return;
+        const pins = await shownPins(await host.data("conversation"));
+        const pin = pins.find(p => p.id === row.id);
+        if (pin === undefined) return;
+        const card: PinCard = { id: pin.id, text: pin.text, by: pin.by, total: pins.length };
+        const posted = await host.links.block({ kind: "card", data: card, title: "shown by the user", model: `The user showed pin ${pin.id}: ${pin.text}` });
+        host.note(posted.ok ? `${pin.id} shown in the chat` : posted.error);
+      },
     }],
   }],
   counts: [{ id: "pins", count: async ctx => (await shownPins(await ctx.data("conversation"))).length, label: n => `${n} pin${n === 1 ? "" : "s"}` }],
@@ -58,6 +77,7 @@ const ui: PluginUi = defineUi({
   }],
   toolLines: { pin: { label: input => `pin(${String(input.action)}${typeof input.text === "string" ? `: ${input.text.slice(0, 40)}` : ""})`, summary: outcome => ({ summary: outcome.text.split("\n")[0] ?? "", failed: !outcome.ok || outcome.text.startsWith("refused") }) } },
   folds: { pin: { title: n => `${n} pin${n === 1 ? "" : "s"}`, items: (input, outcome) => input.action === "add" && outcome.ok && typeof input.text === "string" ? [input.text] : [], opens: "pins" } },
+  blocks: { card: { render: data => cardLines(data) } },
 });
 
 export default ui;

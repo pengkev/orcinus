@@ -30,7 +30,7 @@ export type Assembled = {
 
 export type AssembleInput = { conversation: string; agent: string; bundle: string; branch: string | null; cwd: string; directory: string; trusted: boolean };
 
-const ownedBy = (tool: Tool, owner: string): Tool => ({ ...tool, run: (input, ctx) => tool.run(input, { ...ctx, links: linksFor(ctx.conversation, owner) }) });
+const ownedBy = (tool: Tool, owner: string): Tool => ({ ...tool, run: (input, ctx) => tool.run(input, { ...ctx, links: linksFor(ctx.conversation, owner, ctx.agent) }) });
 
 export async function assemble(input: AssembleInput): Promise<Result<Assembled>> {
   const { plugins: available, problems } = await availablePlugins(input.directory, input.trusted);
@@ -62,7 +62,7 @@ export async function assemble(input: AssembleInput): Promise<Result<Assembled>>
     }
   }
 
-  const ctxFor = (loaded: LoadedPlugin): PluginContext => ({ plugin: loaded.plugin.name, conversation: input.conversation, agent: input.agent, role, branch: input.branch, cwd: input.cwd, links: linksFor(input.conversation, loaded.plugin.name),
+  const ctxFor = (loaded: LoadedPlugin): PluginContext => ({ plugin: loaded.plugin.name, conversation: input.conversation, agent: input.agent, role, branch: input.branch, cwd: input.cwd, links: linksFor(input.conversation, loaded.plugin.name, input.agent),
     data: scope => pluginData(input.conversation, loaded.plugin.name, scope) });
   const bind = <H>(pick: (loaded: LoadedPlugin) => H[]): Bound<H>[] => used.flatMap(loaded => pick(loaded).map(hook => ({ hook, ctx: ctxFor(loaded) })));
   const hooks: LoopHooks = {

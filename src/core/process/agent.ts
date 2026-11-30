@@ -1,4 +1,6 @@
+import { plainBox } from "../blocks";
 import { put } from "../inbox";
+import { blockSlots, slotFor, type BlockSlots } from "../plugins/uis";
 import { callText, resultText } from "../toolview";
 import { fileConfirm, runtimeFor } from "../runner/runtime";
 import { readRun, updateRun } from "../runner/runs";
@@ -14,8 +16,10 @@ export async function agentProcess(args: AgentArgs, out: (text: string) => void 
   const signals: NodeJS.Signals[] = ["SIGTERM", "SIGHUP", "SIGINT"];
   for (const signal of signals) process.on(signal, () => { abort.abort(new Error(`killed by ${signal}`)); });
   const progress: { reported: boolean; lastTool: string | null } = { reported: false, lastTool: null };
+  const slots = await blockSlots(args.conversation).catch((): BlockSlots => new Map());
   const emit = (event: AgentEvent): void => {
     if (event.kind === "text") out(event.text);
+    else if (event.kind === "block") out(`\n${plainBox(event.block, slotFor(slots, event.block.plugin, event.block.kind), Math.min(100, process.stdout.columns > 0 ? process.stdout.columns : 80)).join("\n")}\n`);
     else if (event.kind === "notice") out(`\n${event.text}\n`);
     else if (event.kind === "tool_start") { out(`\n${callText(event.call)}\n`); progress.lastTool = event.call.name; void updateRun(args.conversation, args.agent, { lastTool: progress.lastTool, state: "running" }).catch(() => {}); }
     else if (event.kind === "tool_end") {

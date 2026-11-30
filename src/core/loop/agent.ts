@@ -4,6 +4,7 @@ import type { CompleteRequest, Provider, Turn } from "../../api";
 import { restartable } from "../../api/errors";
 import type { RequestSettings } from "../../api/model";
 import { asRecord, errorMessage, fail, ok, type Result, usageEvent } from "../../config";
+import { drainBlocks } from "../blocks";
 import { materialize, withImages } from "../images";
 import { consume, format } from "../inbox";
 import type { GuardRule } from "../tools/bash/guard";
@@ -79,6 +80,9 @@ export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> 
   let failedCompaction = false;
 
   const notice = (text: string): void => { setup.emit({ kind: "notice", text }); };
+  const blocks = async (): Promise<void> => {
+    for (const block of await drainBlocks(setup.conversation, setup.agent, setup.transcript)) setup.emit({ kind: "block", block });
+  };
 
   async function readInbox(results: ToolResultBlockParam[], all: boolean): Promise<boolean> {
     if (results.length === 0) await closeInterrupted(setup.transcript);
@@ -105,6 +109,7 @@ export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> 
   async function boundary(manual: boolean): Promise<Result<Resolved>> {
     setup.signal.throwIfAborted();
     await closeInterrupted(setup.transcript);
+    await blocks();
     const loaded = await setup.resolve();
     if (!loaded.ok) return loaded;
     const next = loaded.data;
@@ -194,7 +199,7 @@ export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> 
         if (decision.action === "block") result = { ok: false, content: decision.reason };
         else {
           const ctx: ToolContext = { conversation: setup.conversation, agent: setup.agent, role: setup.role, branch: setup.branch, cwd: setup.cwd, data: setup.data,
-            trusted: setup.trusted, pluginSkills: setup.pluginSkills, guard: setup.guard, callId: block.id, signal: setup.signal, model: model.model, provider: model.provider, settings: model.settings, runtime: setup.runtime, links: linksFor(setup.conversation, "core") };
+            trusted: setup.trusted, pluginSkills: setup.pluginSkills, guard: setup.guard, callId: block.id, signal: setup.signal, model: model.model, provider: model.provider, settings: model.settings, runtime: setup.runtime, links: linksFor(setup.conversation, "core", setup.agent) };
           try {
             const content = await tool.run(decision.input, ctx);
             result = { ok: !(typeof content === "string" && content.startsWith("refused:")), content };
@@ -243,6 +248,7 @@ export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> 
         continue;
       }
       if (turn.stop !== "end") return fail(`model stopped (${turn.completion ?? turn.stop}); partial response kept`);
+      await blocks();
       if (await readInbox([], true)) continue;
       return ok(null);
     }

@@ -1,6 +1,7 @@
 import { errorMessage, fail, ok, type Result } from "../../config";
 import { pluginData } from "../bubbles";
 import { readConversation } from "../conversations";
+import { blockPoster, noBlocks } from "../blocks";
 import { put } from "../inbox";
 import { listRuns, live } from "../runner/runs";
 import { trustState } from "../trust";
@@ -18,8 +19,9 @@ async function enabledPlugins(conversation: string): Promise<Result<Enabled>> {
   return ok({ directory: meta.directory, plugins: names.flatMap(name => { const loaded = plugins.get(name); return loaded === undefined ? [] : [loaded]; }) });
 }
 
-export function linksFor(conversation: string, from: string): Links {
+export function linksFor(conversation: string, from: string, agent = "orchestrator"): Links {
   return {
+    block: from === "core" ? noBlocks : blockPoster(conversation, from, agent),
     async call(plugin, service, input) {
       const enabled = await enabledPlugins(conversation);
       if (!enabled.ok) return enabled;

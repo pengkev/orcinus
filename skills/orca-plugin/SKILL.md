@@ -1,11 +1,11 @@
 ---
 name: orca-plugin
-description: How to write, check and hand over an orca plugin (tools, prompt, skills, storage, hooks, bundles, TUI tabs, background watchers, runners)
+description: How to write, check and hand over an orca plugin (tools, prompt, skills, storage, hooks, bundles, TUI tabs, conversation blocks, background watchers, runners)
 ---
 # Writing an orca plugin
 
 A plugin is a folder. orca loads it into agents (tools, prompt lines, hooks, bundles), into the TUI (tabs, counts,
-commands, tool lines, folds) and into the daemon (watchers, a memory section, a runner). It runs with the user's
+commands, tool lines, folds, blocks) and into the daemon (watchers, a memory section, a runner). It runs with the user's
 permissions, and approval is recorded for an exact version. When the user asks you to install or update a plugin, use the CLI.
 
 ## The loop
@@ -191,6 +191,8 @@ on: [listen("tasks/merged", z.object({ number: z.number() }), async (payload, ct
   `alive`/`stop` take that label, and `attach(conversation, label)` returns how to show it (`host.attach(plan)` in a tab
   action shows it: Rex brings its window forward, tmux takes over the terminal until you detach). A runner plugin
   implements all four; the processes plugin runs its commands this way.
+- **Blocks** put a boxed card into the conversation: `await ctx.links.block({ kind, data, title, model })` (see
+  "Blocks in the conversation" under ui.ts).
 
 ### Bundles
 
@@ -203,7 +205,7 @@ orchestrator starts it with `subagent spawn` (`bundle: "scout"`); its agents are
 UI is data: return rows and text; orca draws them.
 
 ```ts
-import type { PluginUi } from "orca/plugin";
+import { span, type PluginUi } from "orca/plugin";
 const ui: PluginUi = {
   tabs: [{ id: "notes", title: "Notes", chord: null,
     rows: async ctx => [{ id: "n1", name: "first note", status: "new", info: "today", tone: "normal" }],
@@ -213,6 +215,7 @@ const ui: PluginUi = {
   commands: [{ name: "note", description: "add a note", run: async (args, host) => { host.note("added"); } }],
   toolLines: { notes: { label: input => `notes(${String(input.action)})`, summary: o => ({ summary: o.text.split("\n")[0] ?? "", failed: !o.ok }) } },
   folds: { notes: { title: n => `${n} notes`, items: (input, o) => o.ok ? [String(input.text)] : [], opens: "notes" } },
+  blocks: { card: { render: (data, width) => [[{ ...span("n1", "good"), bold: true }, span(" first note")]] } },
 };
 export default ui;
 ```
@@ -233,6 +236,26 @@ it starts on (marked `●`, e.g. a suggested answer) and `digits: true` lets 1�
 wins. Counts show in the composer only when above zero; keep them cheap (they run every 2s). A fold turns
 finished calls of a tool into "+ <title(n)>" with one line per item (`title(n)` includes the number:
 `n => \`${n} notes\``); `opens` is the tab an item opens.
+
+### Blocks in the conversation
+
+A block is a boxed card in the chat, between the messages, headed `from plugin <name>` (and ` · <title>`):
+
+- Post one from anywhere you have `links`: a tool (`ctx.links.block(...)`), a hook or service ctx, a background
+  watcher, or a tab action or command (`host.links.block(...)`):
+  `{ kind: "card", data: { ... }, title: "build" | null, model: "text the model reads" | null }`. It returns
+  `Result<string>` (the block id). A tool's or hook's block goes to that agent's conversation; the others go to the
+  orchestrator's chat (the TUI wakes the daemon). It is appended at the next safe point (after the tool batch, before
+  the next request, or between turns), saved in the transcript and shown again when the chat reopens.
+- `data` is JSON, at most 16 KiB; `kind` is lowercase letters, digits and dashes; `title` at most 120 characters;
+  `model` at most 4000. `model: null` is display only: the model never sees it. Otherwise the model reads
+  `[block from plugin <name>: <title>] <model>` in the user turn next to where the block sits. Keep it short.
+- `blocks: { <kind>: { render: (data, width) => BlockLine[] } }` in ui.ts draws it. A `BlockLine` is a list of spans
+  `{ text, tone, bold, link }` (`span(text, tone)` makes one; `tone` as for rows; `link` an http(s) or mailto URL or
+  null). UI is data: escapes and control characters are removed, lines are wrapped to `width` and a block shows at
+  most 20 rows (the rest as "… N more"). Parse `data` with Zod: stored blocks outlive versions of your plugin.
+- A render that throws or returns the wrong shape, or a plugin that is off, shows the box with the `model` text
+  (or "(no renderer)"); it never breaks the chat. An agent's log shows the block as a plain text box.
 
 ## background.ts: the PluginBackground
 
