@@ -1,111 +1,124 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { z } from "zod";
 import { paths, saveConfig } from "../config";
 import { tempHome } from "../test/home";
 import { EXAMPLE } from "../test/plugins";
-import { drainBlocks, renderBlock } from "./blocks";
+import exampleEvents from "../test/plugins/example/events";
+import { renderBlock } from "./blocks";
 import { createConversation } from "./conversations";
 import { runDaemon } from "./daemon/daemon";
-import { drainEvents, emitCore, queueCore } from "./events";
-import { linksFor, registerBuiltins, type BuiltinPlugin } from "./plugins";
-import { CORE_EVENTS } from "./plugins/core-events";
+import { drainEvents, emitCore, queueEvent } from "./events";
+import { availablePlugins, linksFor, registerBuiltins, type BuiltinPlugin } from "./plugins";
 import { loadForCheck } from "./plugins/loader";
-import { blockOn, defineEvent, definePlugin, defineUi, listen, noHooks, span, type Listener, type Plugin, type PluginUi } from "./plugins/types";
-import { openTranscript } from "./transcript";
+import { definePlugin, noHooks, on, type Plugin } from "./plugins/types";
+import { newRun, writeRun } from "./runner/runs";
+import { stopAgent } from "./runner/runtime";
+import { contextMessages, openTranscript } from "./transcript";
 
 const home = tempHome("events");
 
-const heard: { plugin: string; event: string; payload: unknown }[] = [];
+const heard: { plugin: string; event: string; payload: unknown; from: string }[] = [];
 const shell = (name: string, extra: Partial<Plugin>): Plugin => definePlugin({ name, description: name, tools: [], prompt: [], skills: [], storage: [], hooks: noHooks(), guard: [], bundles: [], retention: [], provides: [], uses: [], emits: [], on: [], ui: null, background: null, ...extra });
-const builtin = (plugin: Plugin, ui: BuiltinPlugin["ui"] = null): BuiltinPlugin => ({ name: plugin.name, dir: `/x/${plugin.name}`, index: async () => ({ default: plugin }), ui, background: null });
-const recording = (plugin: string, event: string): Listener => listen(event, z.unknown(), async payload => { heard.push({ plugin, event, payload }); });
-const uiFor = (kind: string): PluginUi => defineUi({ tabs: [], counts: [], commands: [], toolLines: {}, folds: {},
-  blocks: { [kind]: { render: data => [[span(z.object({ text: z.string() }).parse(data).text)]] } } });
-const card = (text: string) => ({ kind: "card", data: { text }, title: null, model: null });
+const builtin = (plugin: Plugin): BuiltinPlugin => ({ name: plugin.name, dir: `/x/${plugin.name}`, index: async () => ({ default: plugin }), ui: null, background: null });
+const hearer = shell("hearer", { on: [
+  on("example/shown", async (pin, ctx) => { heard.push({ plugin: ctx.plugin, event: "example/shown", payload: pin, from: ctx.from }); }),
+  on("core/agent.stopped", async (agent, ctx) => { heard.push({ plugin: ctx.plugin, event: "core/agent.stopped", payload: agent, from: ctx.from }); }),
+  on("core/plugin.enabled", async (p, ctx) => { heard.push({ plugin: ctx.plugin, event: "core/plugin.enabled", payload: p, from: ctx.from }); }),
+  on("core/plugin.disabled", async (p, ctx) => { heard.push({ plugin: ctx.plugin, event: "core/plugin.disabled", payload: p, from: ctx.from }); }),
+] });
+const broken = shell("broken", { on: [on("example/shown", async () => { throw new Error("listener bug"); })] });
+const contract = (name: string) => { const found = exampleEvents.find(c => c.name === name); if (found === undefined) throw new Error(`no ${name}`); return found; };
 
-describe("core events", () => {
-  test("a core event reaches every listener with its payload; an emit shows at most one box per plugin, through the plugin's own renderer", async () => {
-    heard.length = 0;
-    const boxes = shell("boxes", { on: [
-      recording("boxes", "core/agent.reported"),
-      blockOn("core/agent.reported", CORE_EVENTS["agent.reported"], p => card(`${p.agent} reported`)),
-      blockOn("core/agent.reported", CORE_EVENTS["agent.reported"], () => card("a second box")),
-      blockOn("core/agent.started", CORE_EVENTS["agent.started"], () => null),
-    ] });
-    const other = shell("other", { on: [recording("other", "core/agent.reported")] });
-    registerBuiltins([builtin(boxes, async () => ({ default: uiFor("card") })), builtin(other)]);
-    await saveConfig({ plugins: ["boxes", "other"] });
-    try {
+async function withPlugins(names: string[], run: () => Promise<void>): Promise<void> {
+  heard.length = 0;
+  registerBuiltins([EXAMPLE, builtin(hearer), builtin(broken)]);
+  await saveConfig({ plugins: names });
+  try { await run(); } finally { registerBuiltins([]); await saveConfig({ plugins: [] }); }
+}
+
+describe("events", () => {
+  test("a plugin event goes through the conversation's queue: listeners get the checked payload, and its display becomes a box that is saved, restored and drawn by the same contract", async () => {
+    await withPlugins(["example", "hearer", "broken"], async () => {
       const c = await createConversation(home.path(), "e");
-      const payload = { agent: "worker-fix", role: "worker", branch: "fix", state: "reported" } as const;
-      expect((await emitCore(c.id, "agent.reported", payload)).ok).toBe(true);
-      expect((await emitCore(c.id, "agent.started", { ...payload, state: "running" })).ok).toBe(true);
-      expect(await drainEvents(c.id)).toEqual([{ event: "core/agent.reported", listeners: 4 }, { event: "core/agent.started", listeners: 1 }]);
-      expect(await drainEvents(c.id)).toEqual([]);
-      expect(heard).toEqual([{ plugin: "boxes", event: "core/agent.reported", payload }, { plugin: "other", event: "core/agent.reported", payload }]);
+      const pin = { id: "p1", text: "ship on friday", by: "user", total: 1 };
+      expect(await linksFor(c.id, "example").emit("example/shown", pin)).toEqual({ ok: true, data: null });
+      expect(heard).toEqual([]);
       const chat = openTranscript(paths.transcript(c.id, "orchestrator"));
-      const boxed = await drainBlocks(c.id, "orchestrator", chat);
-      expect(boxed.map(b => [b.plugin, b.data])).toEqual([["boxes", { text: "worker-fix reported" }]]);
-      const [first] = boxed;
-      if (first === undefined) throw new Error("no box");
-      expect(renderBlock(first, uiFor("card").blocks.card ?? null, 40).lines.map(l => l.map(s => s.text).join(""))).toEqual(["worker-fix reported"]);
-    } finally { registerBuiltins([]); await saveConfig({ plugins: [] }); }
+      expect(await drainEvents(c.id, chat)).toEqual([{ event: "example/shown", listeners: 1, boxed: true }]);
+      expect(await drainEvents(c.id, chat)).toEqual([]);
+      expect(heard).toEqual([{ plugin: "hearer", event: "example/shown", payload: pin, from: "example" }]);
+      const [box] = openTranscript(paths.transcript(c.id, "orchestrator")).all().flatMap(e => e.type === "block" ? [e] : []);
+      if (box === undefined) throw new Error("no box");
+      expect([box.plugin, box.kind, box.title, box.model, box.data]).toEqual(["example", "example/shown", "shown by the user", "The user showed pin p1: ship on friday", pin]);
+      expect(renderBlock(box, contract("example/shown").display, 40).lines.map(l => l.map(s => s.text).join(""))).toEqual(["◆ p1  ship on friday", "by user · 1 pin in this conversation"]);
+      expect(contextMessages([box])).toEqual([{ role: "user", content: [{ type: "text", text: "[block from plugin example: shown by the user] The user showed pin p1: ship on friday" }] }]);
+    });
   });
 
-  test("a payload that does not match the event's schema is refused and never queued", async () => {
-    const c = await createConversation(home.path(), "bad");
-    const cases: [Parameters<typeof queueCore>[1], unknown][] = [["agent.started", { agent: "a", role: "boss", branch: "b", state: "running" }], ["turn.started", { agent: "a", turns: -1 }], ["compaction", { agent: "a", before: "big", after: 1 }]];
-    for (const [name, payload] of cases) expect((await queueCore(c.id, name, payload)).ok).toBe(false);
-    expect(await drainEvents(c.id)).toEqual([]);
+  test("a sender sends only its own declared events, with a payload its contract accepts and within the size cap; a forged sender is dropped", async () => {
+    await withPlugins(["example", "hearer"], async () => {
+      const c = await createConversation(home.path(), "s");
+      const pin = { id: "p1", text: "x", by: "user", total: 1 };
+      const foreign = await linksFor(c.id, "hearer").emit("example/shown", pin);
+      expect(foreign.ok ? "" : foreign.error).toContain("sends only its own");
+      const cases: [unknown, string][] = [[{ ...pin, total: 0 }, "total"], [{ id: "p1" }, "text"], [{ ...pin, text: "x".repeat(20_000) }, "bytes"]];
+      for (const [payload, why] of cases) {
+        const sent = await queueEvent(c.id, "example", contract("example/shown"), payload);
+        expect(sent.ok ? "" : sent.error).toContain(why);
+      }
+      mkdirSync(paths.events(c.id), { recursive: true });
+      writeFileSync(join(paths.events(c.id), "000000000000001-forged.json"), JSON.stringify({ id: "f", name: "example/shown", from: "hearer", payload: pin }));
+      expect(await drainEvents(c.id, null)).toEqual([]);
+      expect(heard).toEqual([]);
+    });
   });
 
-  test("a plugin event can carry a box too: emitting it posts the listener's block", async () => {
-    const sender = shell("sender", { emits: [defineEvent("built", "a build finished: { ok }", z.object({ ok: z.boolean() }))] });
-    const shower = shell("shower", { on: [blockOn("sender/built", z.object({ ok: z.boolean() }), p => ({ kind: "card", data: { text: p.ok ? "green" : "red" }, title: "build", model: p.ok ? null : "the build is red" }))] });
-    registerBuiltins([builtin(sender), builtin(shower)]);
-    await saveConfig({ plugins: ["sender", "shower"] });
-    try {
-      const c = await createConversation(home.path(), "p");
-      const emitted = await linksFor(c.id, "sender").emit("built", { ok: false });
-      expect(emitted).toEqual({ ok: true, data: 1 });
-      const boxed = await drainBlocks(c.id, "orchestrator", openTranscript(paths.transcript(c.id, "orchestrator")));
-      expect(boxed.map(b => [b.plugin, b.title, b.model])).toEqual([["shower", "build", "the build is red"]]);
-    } finally { registerBuiltins([]); await saveConfig({ plugins: [] }); }
+  test("stopping an agent sends core/agent.stopped, which a listener gets typed and from core, with no box", async () => {
+    await withPlugins(["hearer"], async () => {
+      const c = await createConversation(home.path(), "stop");
+      const child = Bun.spawn(["sleep", "30"], { stdout: "ignore", stderr: "ignore" });
+      await writeRun({ ...newRun({ conversation: c.id, agent: "worker-fix", role: "worker", bundle: "worker", branch: "fix", runner: "plain" }), state: "running", pid: child.pid, handle: String(child.pid) });
+      expect(await stopAgent(c.id, "worker-fix")).toBe("stopped worker-fix");
+      await child.exited;
+      expect(await drainEvents(c.id, openTranscript(paths.transcript(c.id, "orchestrator")))).toEqual([{ event: "core/agent.stopped", listeners: 1, boxed: false }]);
+      expect(heard).toEqual([{ plugin: "hearer", event: "core/agent.stopped", payload: { agent: "worker-fix", role: "worker", branch: "fix", state: "stopped" }, from: "core" }]);
+    });
   });
 
-  test("the daemon delivers queued events, reports plugins switched on and off since it last looked, and the box survives a reopen", async () => {
-    heard.length = 0;
-    const watcher = shell("watcher", { on: [recording("watcher", "core/plugin.enabled"), recording("watcher", "core/plugin.disabled")] });
-    registerBuiltins([EXAMPLE, builtin(watcher)]);
-    await saveConfig({ plugins: ["example", "watcher"] });
-    try {
+  test("the daemon delivers queued events, a listener's own event becomes a box, plugins switched on and off are reported, and the box survives a reopen", async () => {
+    await withPlugins(["example", "hearer"], async () => {
       const c = await createConversation(home.path(), "d");
       const daemon = async (): Promise<void> => { expect(await runDaemon({ conversation: c.id, run: "r", exitWhenIdle: true, model: null, log: () => {} })).toBe(0); };
       await daemon();
-      expect((await emitCore(c.id, "agent.reported", { agent: "worker-fix", role: "worker", branch: "fix", state: "reported" })).ok).toBe(true);
+      expect((await emitCore(c.id, "core/agent.reported", { agent: "worker-fix", role: "worker", branch: "fix", state: "reported" })).ok).toBe(true);
       await daemon();
-      await saveConfig({ plugins: ["watcher"] });
+      await saveConfig({ plugins: ["hearer"] });
       await daemon();
-      await saveConfig({ plugins: ["example", "watcher"] });
+      await saveConfig({ plugins: ["example", "hearer"] });
       await daemon();
       expect(heard.map(h => [h.event, h.payload])).toEqual([["core/plugin.disabled", { plugin: "example" }], ["core/plugin.enabled", { plugin: "example" }]]);
       const entries = openTranscript(paths.transcript(c.id, "orchestrator")).all();
-      expect(entries.flatMap(e => e.type === "block" ? [[e.plugin, e.kind, e.data]] : [])).toEqual([["example", "report", { agent: "worker-fix", branch: "fix" }]]);
-      const seen = z.array(z.string()).parse(JSON.parse(await Bun.file(join(paths.daemon(c.id), "plugins-seen.json")).text()));
-      expect(seen).toEqual(["example", "watcher"]);
-    } finally { registerBuiltins([]); await saveConfig({ plugins: [] }); }
+      expect(entries.flatMap(e => e.type === "block" ? [[e.plugin, e.kind, e.data]] : [])).toEqual([["example", "example/reported", { agent: "worker-fix", branch: "fix" }]]);
+    });
   });
 
-  test("a listener names a known core event, and no plugin may call itself core", async () => {
-    const write = (name: string, on: string): string => {
+  test("events are checked when plugins load: names, core events, declared receivers and the reserved name core", async () => {
+    const write = (name: string, extra: string): string => {
       const dir = join(home.path(), "checks", name);
       mkdirSync(dir, { recursive: true });
-      writeFileSync(join(dir, "index.ts"), `export default { name: "${name}", description: "x", tools: [], prompt: [], skills: [], storage: [], hooks: { beforeTool: [], afterTool: [], beforeRequest: [], onInput: [] }, bundles: [], ui: null, background: null, on: [{ event: "${on}", run: async () => {} }] };\n`);
+      writeFileSync(join(dir, "index.ts"), `export default { name: "${name}", description: "x", tools: [], prompt: [], skills: [], storage: [], hooks: { beforeTool: [], afterTool: [], beforeRequest: [], onInput: [] }, bundles: [], ui: null, background: null, ${extra} };\n`);
       return dir;
     };
-    const cases: [string, string, boolean][] = [["good", "core/agent.reported", true], ["typo", "core/agent.reportd", false], ["core", "x/y", false], ["peer", "tasks/merged", true]];
-    for (const [name, on, loads] of cases) expect([name, (await loadForCheck(write(name, on), name)).ok]).toEqual([name, loads]);
+    const listens = (event: string): string => `on: [{ event: "${event}", run: async () => {} }]`;
+    const cases: [string, string, boolean][] = [
+      ["good", listens("core/agent.reported"), true], ["typo", listens("core/agent.reportd"), false], ["core", listens("x/y"), false], ["peer", listens("tasks/merged"), true],
+      ["sends", `emits: [{ name: "sends/done", about: "a", check: () => ({ ok: true, data: null }), display: null }]`, true],
+      ["poser", `emits: [{ name: "other/done", about: "a", check: () => ({ ok: true, data: null }), display: null }]`, false],
+    ];
+    for (const [name, extra, loads] of cases) expect([name, (await loadForCheck(write(name, extra), name)).ok]).toEqual([name, loads]);
+    registerBuiltins([EXAMPLE, builtin(shell("wrong", { on: [{ event: "example/unpinned", run: async () => {} }] }))]);
+    try { expect((await availablePlugins(null, false)).problems.map(p => p.problem)).toEqual(["listens to example/unpinned, which example does not declare"]); }
+    finally { registerBuiltins([]); }
   });
 });

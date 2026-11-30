@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { item, pluginContext, present, recordingHost, toolContext } from "orca/plugin/testing";
 import { z } from "zod";
-import { defineEvent, defineService, linksFor, listen } from ".";
+import { defineService, linksFor } from ".";
 import { paths, saveConfig } from "../../config";
 import { fakeProvider } from "../../test/fake-provider";
 import { tempHome } from "../../test/home";
@@ -12,7 +12,7 @@ import background from "../../test/plugins/example/background";
 import plugin from "../../test/plugins/example/index";
 import ui from "../../test/plugins/example/ui";
 import { EXAMPLE } from "../../test/plugins";
-import { drainBlocks, renderBlock } from "../blocks";
+import { drainEvents } from "../events";
 import { ensureBubble, setBubblePlugin } from "../bubbles";
 import { createConversation } from "../conversations";
 import { pending } from "../inbox";
@@ -23,9 +23,9 @@ import type { Tool, ToolContext } from "../tools/registry";
 import { assemble } from "./assemble";
 import { backgroundContext } from "./context";
 import { enabledNames } from "./enable";
-import { availablePlugins, loadForCheck, pluginHash, registerBuiltins } from "./loader";
+import { availablePlugins, pluginHash, registerBuiltins } from "./loader";
 import { noLinks } from "./testing";
-import { definePlugin, noHooks, type Plugin } from "./types";
+import { definePlugin, noHooks, on, type Plugin } from "./types";
 
 describe("loading and enabling plugins", () => {
   const home = tempHome("plugins");
@@ -93,21 +93,6 @@ describe("loading and enabling plugins", () => {
       expect((await availablePlugins(null, false)).plugins.has("mine")).toBe(false);
     });
 
-    test("a ui written before blocks existed still loads, with no blocks; a block slot without a render function does not", async () => {
-      const load = async (name: string, blocks: string) => {
-        const dir = join(home.path(), name);
-        mkdirSync(dir, { recursive: true });
-        writeFileSync(join(dir, "index.ts"), `export default { name: "${name}", description: "o", tools: [], prompt: [], skills: [], storage: [], hooks: { beforeTool: [], afterTool: [], beforeRequest: [], onInput: [] }, bundles: [], ui: "./ui.ts", background: null };\n`);
-        writeFileSync(join(dir, "ui.ts"), `export default { tabs: [], counts: [], commands: [], toolLines: {}, folds: {}${blocks} };\n`);
-        const loaded = await loadForCheck(dir, name);
-        if (!loaded.ok) throw new Error(loaded.error);
-        return loaded.data.ui();
-      };
-      const older = await load("older", "");
-      expect(older.ok ? older.data?.blocks : older.error).toEqual({});
-      expect((await load("broken", ", blocks: { card: { render: 1 } }")).ok).toBe(false);
-    });
-
     test("a folder's own plugins load only when it is trusted", async () => {
       registerBuiltins([]);
       const repo = join(home.path(), "repo");
@@ -156,16 +141,16 @@ describe("plugin links", () => {
     provides: [], uses: [], emits: [], on: [], ui: null, background: null });
   const sender = { ...base("sender"),
     provides: [defineService("echo", "returns its text", z.object({ text: z.string() }), async (input, ctx) => ({ ok: true, data: `${ctx.plugin} echoes ${input.text} for ${ctx.from}` }))],
-    emits: [defineEvent("ping", "a ping", z.object({ n: z.number() }))] };
-  const hearer = { ...base("hearer"), uses: ["sender"], on: [listen("sender/ping", z.object({ n: z.number() }), async (payload, ctx) => { heard.push(`${ctx.plugin} heard ${payload.n} from ${ctx.from}`); })] };
-  const broken = { ...base("broken"), on: [listen("sender/ping", z.object({ n: z.number() }), async () => { throw new Error("listener bug"); })] };
+  };
+  const hearer = { ...base("hearer"), uses: ["sender"], on: [on("example/pinned", async (pin, ctx) => { heard.push(`${ctx.plugin} heard ${pin.id} from ${ctx.from}`); })] };
+  const broken = { ...base("broken"), on: [on("example/pinned", async () => { throw new Error("listener bug"); })] };
   const builtin = (plugin: Plugin) => ({ name: plugin.name, dir: join(tmpdir(), plugin.name), index: async () => ({ default: plugin }), ui: null, background: null });
 
   test("plugins reach each other only through the core: services check their input, events reach every enabled listener, and nothing reaches a plugin that is off", async () => {
-    registerBuiltins([builtin(sender), builtin(hearer), builtin(broken), builtin(base("off"))]);
-    await saveConfig({ plugins: ["broken", "hearer", "sender"] });
+    registerBuiltins([builtin(sender), builtin(hearer), builtin(broken), builtin(base("off")), EXAMPLE]);
+    await saveConfig({ plugins: ["broken", "example", "hearer", "sender"] });
     const chat = await createConversation(mkdtempSync(join(tmpdir(), "orca-links-")), "chat");
-    const fromHearer = linksFor(chat.id, "hearer"), fromSender = linksFor(chat.id, "sender");
+    const fromHearer = linksFor(chat.id, "hearer"), fromExample = linksFor(chat.id, "example");
 
     expect(await fromHearer.call("sender", "echo", { text: "hi" })).toEqual({ ok: true, data: "sender echoes hi for hearer" });
     const bad = await fromHearer.call("sender", "echo", { text: 4 });
@@ -175,13 +160,14 @@ describe("plugin links", () => {
     const off = await fromHearer.call("off", "anything", {});
     expect(off.ok ? "" : off.error).toBe("plugin off is not on in this bubble");
 
-    expect(await fromSender.emit("ping", { n: 1 })).toEqual({ ok: true, data: 1 });
-    expect(heard).toEqual(["hearer heard 1 from sender"]);
-    const undeclared = await fromHearer.emit("ping", { n: 2 });
-    expect(undeclared.ok ? "" : undeclared.error).toBe("hearer does not declare the event ping");
-    const wrong = await fromSender.emit("ping", { n: "x" });
-    expect(wrong.ok).toBe(false);
+    expect(await fromExample.emit("example/pinned", { id: "p1", text: "hi", by: "user", total: 1 })).toEqual({ ok: true, data: null });
+    expect(await drainEvents(chat.id, null)).toEqual([{ event: "example/pinned", listeners: 2, boxed: false }]);
+    expect(heard).toEqual(["hearer heard p1 from example"]);
+    const undeclared = await fromHearer.emit("example/pinned", { id: "p2", text: "hi", by: "user", total: 1 });
+    expect(undeclared.ok ? "" : undeclared.error).toContain("hearer cannot send example/pinned");
+    expect(await drainEvents(chat.id, null)).toEqual([]);
     expect(heard.length).toBe(1);
+    registerBuiltins([]);
     await saveConfig({ plugins: [] });
   });
 });
@@ -202,7 +188,7 @@ describe("the example plugin end to end", () => {
     expect(await present(background.memory, "memory").text(bctx)).toBe("- p1: ship on friday");
   });
 
-  test("its tool shows a pin card for the agent that pinned, and the tab's show action one the model also reads", async () => {
+  test("its tool's pin reaches its listener and a box in the chat from a worker's tool, and the tab's show action a box the model also reads", async () => {
     registerBuiltins([EXAMPLE]);
     await saveConfig({ plugins: ["example"] });
     try {
@@ -211,20 +197,16 @@ describe("the example plugin end to end", () => {
       if (!built.ok) throw new Error(built.error);
       const pin = present(built.data.tools.find(t => t.spec.name === "pin"), "pin tool");
       expect(await pin.run({ action: "add", text: "ship on friday" }, toolContext(conversation.id, home, { agent: "worker-w" }))).toBe("pinned p1");
-      const worker = openTranscript(paths.transcript(conversation.id, "worker-w"));
-      const [card] = await drainBlocks(conversation.id, "worker-w", worker);
-      expect(card === undefined ? null : [card.plugin, card.kind, card.title, card.model, card.data]).toEqual(["example", "card", "pinned", null, { id: "p1", text: "ship on friday", by: "worker-w", total: 1 }]);
-
       const recorded = recordingHost(pluginContext(conversation.id, "example", home, { links: linksFor(conversation.id, "example") }), { pick: null, input: null, confirm: true });
       const show = present(item(ui.tabs, 0).actions.find(a => a.key === "c"), "show action");
       await show.run({ id: "p1", name: "ship on friday", status: "worker-w", info: "", tone: "normal" }, recorded.host);
       expect(recorded.notes).toEqual(["p1 shown in the chat"]);
       const chat = openTranscript(paths.transcript(conversation.id, "orchestrator"));
-      const [shown] = await drainBlocks(conversation.id, "orchestrator", chat);
-      if (shown === undefined) throw new Error("no block in the chat");
+      expect(await drainEvents(conversation.id, chat)).toEqual([{ event: "example/pinned", listeners: 1, boxed: true }, { event: "example/shown", listeners: 0, boxed: true }]);
+      expect(await Bun.file(join(paths.data(conversation.id), "example", "heard.jsonl")).text()).toBe(`${JSON.stringify({ id: "p1", by: "worker-w" })}\n`);
+      const boxes = chat.all().flatMap(e => e.type === "block" ? [e] : []);
+      expect(boxes.map(b => [b.kind, b.title, b.model])).toEqual([["example/pinned", "pinned", null], ["example/shown", "shown by the user", "The user showed pin p1: ship on friday"]]);
       expect(contextMessages(chat.all())).toEqual([{ role: "user", content: [{ type: "text", text: "[block from plugin example: shown by the user] The user showed pin p1: ship on friday" }] }]);
-      const rendered = renderBlock(shown, present(ui.blocks.card, "card slot"), 40);
-      expect([rendered.fallback, rendered.lines.map(line => line.map(s => s.text).join(""))]).toEqual([false, ["◆ p1  ship on friday", "by worker-w · 1 pin in this conversation"]]);
     } finally { registerBuiltins([]); await saveConfig({ plugins: [] }); }
   });
 

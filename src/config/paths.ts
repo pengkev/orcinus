@@ -24,7 +24,6 @@ export const paths = {
   transcript: (id: string, agent: string): string => join(conversation(id), "transcript", `${agent}.jsonl`),
   inbox: (id: string, agent: string): string => join(conversation(id), "inbox", agent),
   inboxes: (id: string): string => join(conversation(id), "inbox"),
-  blocks: (id: string, agent: string): string => join(conversation(id), "blocks", agent),
   events: (id: string): string => join(conversation(id), "events"),
   runs: (id: string): string => join(conversation(id), "runs"),
   logs: (id: string): string => join(conversation(id), "logs"),

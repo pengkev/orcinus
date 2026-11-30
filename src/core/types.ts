@@ -41,7 +41,6 @@ export type AgentEvent =
   | { kind: "tool_start"; call: ToolCall }
   | { kind: "tool_end"; call: ToolCall; outcome: ToolOutcome }
   | { kind: "notice"; text: string }
-  | { kind: "block"; block: BlockEntry }
   | { kind: "usage"; model: string; input: number; cached: number; output: number }
   | { kind: "compaction"; before: number; after: number }
   | { kind: "span_start"; span: OpenSpan }

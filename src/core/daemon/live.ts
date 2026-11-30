@@ -2,7 +2,6 @@ import { appendFile, mkdir, open, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { parseJson, paths } from "../../config";
 import { z } from "zod";
-import { BlockEntryRecord } from "../blocks";
 import { MessageRecord } from "../inbox";
 import { RoleRecord } from "../roles";
 import { OpenSpanRecord, SpanRecord } from "../spans";
@@ -17,7 +16,6 @@ const EventRecord: z.ZodType<AgentEvent> = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("tool_start"), call: Call }),
   z.object({ kind: z.literal("tool_end"), call: Call, outcome: z.object({ id: z.string(), ok: z.boolean(), text: z.string() }) }),
   z.object({ kind: z.literal("notice"), text: z.string() }),
-  z.object({ kind: z.literal("block"), block: BlockEntryRecord }),
   z.object({ kind: z.literal("usage"), model: z.string(), input: z.number(), cached: z.number(), output: z.number() }),
   z.object({ kind: z.literal("compaction"), before: z.number(), after: z.number() }),
   z.object({ kind: z.literal("span_start"), span: OpenSpanRecord }),

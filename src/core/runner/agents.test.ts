@@ -271,18 +271,18 @@ describe("core events end to end", () => {
   const text = (t: string) => ({ type: "text", text: t, citations: null });
   const RECORDER = `import { appendFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { CORE_EVENT_NAMES, definePlugin, listen, noHooks, z } from "orca/plugin";
+import { CORE_EVENTS, definePlugin, noHooks, on } from "orca/plugin";
 export default definePlugin({ name: "recorder", description: "records core events", tools: [], prompt: [], skills: [], storage: [], hooks: noHooks(), guard: [], bundles: [], retention: [],
   provides: [], uses: [], emits: [], ui: null, background: null,
-  on: CORE_EVENT_NAMES.map(name => listen("core/" + name, z.unknown(), async (payload, ctx) => {
+  on: CORE_EVENTS.map(contract => on(contract.name, async (payload, ctx) => {
     const dir = await ctx.data("conversation");
     if (!dir.ok) return;
     await mkdir(dir.data, { recursive: true });
-    await appendFile(join(dir.data, "events.jsonl"), JSON.stringify({ name, payload }) + "\\n");
+    await appendFile(join(dir.data, "events.jsonl"), JSON.stringify({ name: contract.name, payload }) + "\\n");
   })) });
 `;
 
-  test("a worker's start, report and end, and both agents' turns reach plugin listeners in the daemon; the example shows the report as a box that survives a reopen", async () => {
+  test("a worker's start, report and end, both agents' turns and a plugin event the worker's tool sends reach listeners in the daemon; their boxes land in the chat", async () => {
     registerBuiltins([]);
     const example = join(paths.plugins, "example"), recorder = join(paths.plugins, "recorder");
     cpSync(resolve(import.meta.dir, "../../test/plugins/example"), example, { recursive: true });
@@ -301,7 +301,7 @@ export default definePlugin({ name: "recorder", description: "records core event
       [text("started a worker")],
       [text("the worker is done")],
     ]));
-    writeFileSync(join(scripts, "worker-fix.json"), JSON.stringify([[tool("w1", "inbox", { to: "orchestrator", text: "done" })], [text("reported")]]));
+    writeFileSync(join(scripts, "worker-fix.json"), JSON.stringify([[tool("w0", "pin", { action: "add", text: "from the worker" })], [tool("w1", "inbox", { to: "orchestrator", text: "done" })], [text("reported")]]));
     process.env.ORCA_SCRIPTED = scripts;
     process.env.ORCA_SELF = JSON.stringify([process.execPath, resolve(import.meta.dir, "../../cli/main.ts")]);
     const c = await createConversation(repo, "events");
@@ -311,27 +311,28 @@ export default definePlugin({ name: "recorder", description: "records core event
     const Line = z.object({ name: z.string(), payload: z.record(z.string(), z.unknown()) });
     const file = join(paths.data(c.id), "recorder", "events.jsonl");
     const events = (): z.infer<typeof Line>[] => { try { return readFileSync(file, "utf8").split("\n").filter(l => l.length > 0).map(l => Line.parse(JSON.parse(l))); } catch { return []; } };
-    const done = (): boolean => events().some(e => e.name === "turn.ended" && e.payload.agent === "orchestrator" && e.payload.turns === 2);
+    const done = (): boolean => events().some(e => e.name === "core/turn.ended" && e.payload.agent === "orchestrator" && e.payload.turns === 2);
     for (let i = 0; i < 300 && !done(); i++) await Bun.sleep(100);
     const log = (agent: string): string => { try { return readFileSync(join(paths.logs(c.id), `${agent}.log`), "utf8"); } catch { return "(no log)"; } };
     const seen = events().map(e => [e.name, e.payload]);
     expect(done(), `events: ${JSON.stringify(seen)}\n${log("orchestrator")}\n${log("worker-fix")}`).toBe(true);
     const worker = { agent: "worker-fix", role: "worker", branch: "fix" };
     for (const wanted of [
-      ["turn.started", { agent: "orchestrator", turns: 1 }],
-      ["agent.started", { ...worker, state: "running" }],
-      ["turn.started", { agent: "worker-fix", turns: 1 }],
-      ["agent.reported", { ...worker, state: "reported" }],
-      ["turn.ended", { agent: "worker-fix", turns: 1, status: "done", error: null }],
-      ["agent.stopped", { ...worker, state: "reported" }],
-      ["turn.ended", { agent: "orchestrator", turns: 1, status: "done", error: null }],
-      ["turn.started", { agent: "orchestrator", turns: 2 }],
+      ["core/turn.started", { agent: "orchestrator", turns: 1 }],
+      ["core/agent.started", { ...worker, state: "running" }],
+      ["core/turn.started", { agent: "worker-fix", turns: 1 }],
+      ["core/agent.reported", { ...worker, state: "reported" }],
+      ["core/turn.ended", { agent: "worker-fix", turns: 1, status: "done", error: null }],
+      ["core/agent.stopped", { ...worker, state: "reported" }],
+      ["core/turn.ended", { agent: "orchestrator", turns: 1, status: "done", error: null }],
+      ["core/turn.started", { agent: "orchestrator", turns: 2 }],
     ]) expect(seen).toContainEqual(wanted);
     const order = (name: string, agent: string): number => events().findIndex(e => e.name === name && e.payload.agent === agent);
-    expect(order("agent.started", "worker-fix")).toBeLessThan(order("agent.reported", "worker-fix"));
-    expect(order("agent.reported", "worker-fix")).toBeLessThan(order("agent.stopped", "worker-fix"));
+    expect(order("core/agent.started", "worker-fix")).toBeLessThan(order("core/agent.reported", "worker-fix"));
+    expect(order("core/agent.reported", "worker-fix")).toBeLessThan(order("core/agent.stopped", "worker-fix"));
     const boxes = (): unknown[] => openTranscript(paths.transcript(c.id, "orchestrator")).all().flatMap(e => e.type === "block" ? [[e.plugin, e.kind, e.data]] : []);
-    for (let i = 0; i < 50 && boxes().length === 0; i++) await Bun.sleep(100);
-    expect(boxes()).toEqual([["example", "report", { agent: "worker-fix", branch: "fix" }]]);
+    for (let i = 0; i < 50 && boxes().length < 2; i++) await Bun.sleep(100);
+    expect(boxes()).toEqual([["example", "example/pinned", { id: "p1", text: "from the worker", by: "worker-fix", total: 1 }], ["example", "example/reported", { agent: "worker-fix", branch: "fix" }]]);
+    expect(readFileSync(join(paths.data(c.id), "example", "heard.jsonl"), "utf8")).toBe(`${JSON.stringify({ id: "p1", by: "worker-fix" })}\n`);
   }, 40_000);
 });

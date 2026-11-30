@@ -1,27 +1,22 @@
 import { z } from "zod";
 import { RoleRecord } from "../roles";
+import { defineEvent, defineEvents, type EventMapOf } from "./contracts";
 
 const AgentState = z.enum(["starting", "running", "reported", "exited", "failed", "stopped"]);
 const AgentPayload = z.object({ agent: z.string(), role: RoleRecord, branch: z.string(), state: AgentState });
 const TurnPayload = z.object({ agent: z.string(), turns: z.number().int().nonnegative() });
+const PluginPayload = z.object({ plugin: z.string() });
 
-export const CORE_EVENTS = {
-  "agent.started": AgentPayload,
-  "agent.reported": AgentPayload,
-  "agent.stopped": AgentPayload,
-  "turn.started": TurnPayload,
-  "turn.ended": TurnPayload.extend({ status: z.enum(["done", "cancelled", "failed"]), error: z.string().nullable() }),
-  "compaction": z.object({ agent: z.string(), before: z.number().int().nonnegative(), after: z.number().int().nonnegative() }),
-  "plugin.enabled": z.object({ plugin: z.string() }),
-  "plugin.disabled": z.object({ plugin: z.string() }),
-} as const;
+export const CORE_EVENTS = defineEvents(
+  defineEvent("core/agent.started", "an agent's process started running: { agent, role, branch, state }", AgentPayload, null),
+  defineEvent("core/agent.reported", "an agent's message to the orchestrator was sent: { agent, role, branch, state }", AgentPayload, null),
+  defineEvent("core/agent.stopped", "an agent ended (reported, exited, failed or stopped): { agent, role, branch, state }", AgentPayload, null),
+  defineEvent("core/turn.started", "an agent's turn started: { agent, turns }", TurnPayload, null),
+  defineEvent("core/turn.ended", "an agent's turn ended: { agent, turns, status, error }", TurnPayload.extend({ status: z.enum(["done", "cancelled", "failed"]), error: z.string().nullable() }), null),
+  defineEvent("core/compaction", "compaction shrank an agent's context: { agent, before, after } (estimated tokens)", z.object({ agent: z.string(), before: z.number().int().nonnegative(), after: z.number().int().nonnegative() }), null),
+  defineEvent("core/plugin.enabled", "a plugin was switched on for this chat: { plugin }", PluginPayload, null),
+  defineEvent("core/plugin.disabled", "a plugin was switched off for this chat: { plugin }", PluginPayload, null),
+);
 
-export type CoreEvents = typeof CORE_EVENTS;
-export type CoreEventName = keyof CoreEvents;
-export type CorePayload<N extends CoreEventName> = z.infer<CoreEvents[N]>;
-
-export const CORE_EVENT_NAMES: readonly CoreEventName[] = ["agent.started", "agent.reported", "agent.stopped", "turn.started", "turn.ended", "compaction", "plugin.enabled", "plugin.disabled"];
-
-export const isCoreEvent = (name: string): name is CoreEventName => CORE_EVENT_NAMES.some(n => n === name);
-
-export const LISTENED_EVENT = new RegExp(`^(?:[a-z][a-z0-9-]{0,39}/[a-z][a-z0-9-]{0,39}|core/(?:${CORE_EVENT_NAMES.map(n => n.replace(".", "\\.")).join("|")}))$`);
+export type CoreEventMap = EventMapOf<typeof CORE_EVENTS>;
+export type CoreEventName = keyof CoreEventMap;

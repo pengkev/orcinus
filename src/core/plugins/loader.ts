@@ -9,9 +9,10 @@ import { z } from "zod";
 import type { Tool } from "../tools/registry";
 import type { GuardInput } from "../tools/bash/guard";
 import { RoleRecord } from "../roles";
-import { LISTENED_EVENT } from "./core-events";
+import { EVENT_NAME, type AnyContract, type EventDisplay } from "./contracts";
+import { CORE_EVENTS } from "./core-events";
 import { registerPluginModules } from "./modules";
-import type { AfterTool, BeforeRequest, BeforeTool, BlockSlot, Listener, ListenerBlock, OnInput, Plugin, PluginBackground, PluginEvent, PluginUi, Retention, Service } from "./types";
+import type { AfterTool, BeforeRequest, BeforeTool, Listener, OnInput, Plugin, PluginBackground, PluginUi, Retention, Service } from "./types";
 
 export function repoPluginsDir(directory: string): string {
   const current = join(directory, ".orca", "plugins"), deprecated = join(directory, ".orca2", "plugins");
@@ -77,17 +78,15 @@ const PluginRecord = z.object({
     settled: fn<Retention["settled"]>(), locate: fn<Retention["locate"]>(), purge: fn<Retention["purge"]>() })).default([]),
   provides: z.array(z.object({ name: z.string().regex(/^[a-z][a-z0-9-]{0,39}$/), about: z.string(), run: fn<Service["run"]>() })).default([]),
   uses: z.array(z.string()).default([]),
-  emits: z.array(z.object({ name: z.string().regex(/^[a-z][a-z0-9-]{0,39}$/), about: z.string(), check: fn<PluginEvent["check"]>() })).default([]),
-  on: z.array(z.object({ event: z.string().regex(LISTENED_EVENT), run: fn<Listener["run"]>(), block: fn<ListenerBlock>().nullable().default(null) })).default([]),
+  emits: z.array(z.object({ name: z.string().regex(EVENT_NAME), about: z.string(), check: fn<AnyContract["check"]>(),
+    display: z.object({ title: fn<EventDisplay<unknown>["title"]>(), model: fn<EventDisplay<unknown>["model"]>(), render: fn<EventDisplay<unknown>["render"]>() }).nullable() })).default([]),
+  on: z.array(z.object({ event: z.string().regex(EVENT_NAME).refine(event => !event.startsWith("core/") || CORE_EVENTS.some(c => c.name === event), "is not a core event"),
+    run: fn<Listener["run"]>() })).default([]),
   ui: z.string().nullable(), background: z.string().nullable(),
 });
-const BlockSlots = z.record(z.string().regex(/^[a-z][a-z0-9-]{0,39}$/), z.object({ render: fn<BlockSlot["render"]>() }));
-const UiShape = z.object({ tabs: z.array(z.unknown()), counts: z.array(z.unknown()), commands: z.array(z.unknown()), toolLines: z.record(z.string(), z.unknown()), folds: z.record(z.string(), z.unknown()), blocks: BlockSlots.optional() });
+const UiShape = z.object({ tabs: z.array(z.unknown()), counts: z.array(z.unknown()), commands: z.array(z.unknown()), toolLines: z.record(z.string(), z.unknown()), folds: z.record(z.string(), z.unknown()) });
 const BackgroundShape = z.object({ watchers: z.array(z.unknown()), memory: z.unknown(), runner: z.unknown(), stop: z.unknown(), remove: z.unknown() });
-const UiModule = z.custom<Omit<PluginUi, "blocks">>(value => UiShape.safeParse(value).success).transform((ui): PluginUi => {
-  const blocks = BlockSlots.safeParse(field(ui, "blocks"));
-  return { ...ui, blocks: blocks.success ? blocks.data : {} };
-});
+const UiModule = z.custom<PluginUi>(value => UiShape.safeParse(value).success);
 const BackgroundModule = z.custom<PluginBackground>(value => BackgroundShape.safeParse(value).success);
 
 const listOf = (value: unknown): unknown[] | null => Array.isArray(value) ? value : null;
@@ -118,6 +117,10 @@ function pluginProblem(p: Record<string, unknown>, folder: string): string | nul
     if (CORE_TOOL_NAMES.some(core => core === name) && field(entry, "replaces") !== true) return `tool ${name} has a core tool's name; set replaces: true to replace it`;
     if (names.has(name)) return `tool ${name} is defined twice`;
     names.add(name);
+  }
+  for (const contract of listOf(p.emits) ?? []) {
+    const name = field(contract, "name");
+    if (typeof name !== "string" || !name.startsWith(`${p.name}/`)) return `event ${String(name)} must be named ${p.name}/<event>`;
   }
   for (const bundle of listOf(p.bundles) ?? []) {
     const name = field(bundle, "name"), role = field(bundle, "role");
@@ -204,6 +207,10 @@ export async function availablePlugins(directory: string | null, trusted: boolea
       if (loaded.ok) plugins.set(name, loaded.data);
       else problems.push({ name, dir, problem: loaded.error });
     }
+  }
+  for (const { plugin, dir } of plugins.values()) for (const listener of plugin.on) {
+    const owner = plugins.get(listener.event.split("/")[0] ?? "");
+    if (owner !== undefined && !owner.plugin.emits.some(c => c.name === listener.event)) problems.push({ name: plugin.name, dir, problem: `listens to ${listener.event}, which ${owner.plugin.name} does not declare` });
   }
   return { plugins, problems };
 }

@@ -15,7 +15,7 @@ import { readInputHistory, recordInput, remember } from "../core/input-history";
 import { pending } from "../core/inbox";
 import { enabledNames } from "../core/plugins/enable";
 import { availablePlugins } from "../core/plugins/loader";
-import type { Attach, BlockPost, Fold, PickOptions, Row, Section, Tab, UiHost } from "../core/plugins/types";
+import type { Attach, Emit, Fold, PickOptions, Row, Section, Tab, UiHost } from "../core/plugins/types";
 import { bubblesFor, createBubble, ensureBubble, joinBubble, leaveBubbles, readBubble, setBubblePlugin } from "../core/bubbles";
 import { runners, stopAgent, stopAgents } from "../core/runner/runtime";
 import { listRuns, live } from "../core/runner/runs";
@@ -204,7 +204,7 @@ export class App {
     const loaded = await loadUis(conversation.id);
     this.uis = loaded.uis;
     this.folds = loaded.folds;
-    this.blockView = { slots: new Map(loaded.uis.map(bound => [bound.name, bound.ui.blocks])), cache: new Map() };
+    this.blockView = { displays: loaded.displays, cache: new Map() };
     this.activePlugins = loaded.active;
     if (loaded.problems.length > 0) this.flash(loaded.problems.join("; "));
     this.deps.terminal.setTitle?.(`orca · ${conversation.name}`);
@@ -324,11 +324,12 @@ export class App {
 
   private host(bound: BoundUi): UiHost {
     const id = this.conversation.id;
-    const links = { ...bound.ctx.links, block: async (post: BlockPost): Promise<Result<string>> => {
-      const posted = await bound.ctx.links.block(post);
-      if (posted.ok) await this.startDaemon(id);
-      return posted;
-    } };
+    const emit: Emit = async (event, payload) => {
+      const sent = await bound.ctx.links.emit(event, payload);
+      if (sent.ok) await this.startDaemon(id);
+      return sent;
+    };
+    const links = { ...bound.ctx.links, emit };
     return { ...bound.ctx, links, note: text => { this.flash(text); },
       confirm: question => this.ask({ kind: "confirm", question }),
       input: (prompt, initial) => this.ask({ kind: "input", prompt, initial }),

@@ -5,6 +5,7 @@ import type { AgentInfo, Tool, ToolResult } from "../tools/registry";
 import type { Message, Role } from "../types";
 import type { z } from "zod";
 import type { Result } from "../../config";
+import type { AnyContract, Emit, Listener } from "./contracts";
 
 export type StorageScope = "conversation" | "bubble" | "global";
 
@@ -19,22 +20,15 @@ export type PluginContext = {
   links: Links;
 };
 
-export type BlockPost = { kind: string; data: unknown; title: string | null; model: string | null };
-export type PostBlock = (block: BlockPost) => Promise<Result<string>>;
-
 export type Links = {
   call: (plugin: string, service: string, input: unknown) => Promise<Result<unknown>>;
-  emit: (event: string, payload: unknown) => Promise<Result<number>>;
+  emit: Emit;
   runner: () => Promise<Runner>;
   runnerNamed: (name: string) => Promise<Runner | null>;
-  block: PostBlock;
 };
 
 export type LinkContext = BackgroundContext & { from: string };
 export type Service = { name: string; about: string; run: (input: unknown, ctx: LinkContext) => Promise<Result<unknown>> };
-export type PluginEvent = { name: string; about: string; check: (payload: unknown) => Result<unknown> };
-export type ListenerBlock = (payload: unknown) => BlockPost | null;
-export type Listener = { event: string; run: (payload: unknown, ctx: LinkContext) => Promise<void>; block: ListenerBlock | null };
 
 const parsed = <T>(schema: z.ZodType<T>, value: unknown, what: string): Result<T> => {
   const result = schema.safeParse(value);
@@ -43,18 +37,6 @@ const parsed = <T>(schema: z.ZodType<T>, value: unknown, what: string): Result<T
 
 export function defineService<I>(name: string, about: string, input: z.ZodType<I>, run: (input: I, ctx: LinkContext) => Promise<Result<unknown>>): Service {
   return { name, about, run: async (raw, ctx) => { const value = parsed(input, raw, `${name} input`); return value.ok ? run(value.data, ctx) : value; } };
-}
-
-export function defineEvent<P>(name: string, about: string, payload: z.ZodType<P>): PluginEvent {
-  return { name, about, check: raw => parsed(payload, raw, `${name} payload`) };
-}
-
-export function listen<P>(event: string, payload: z.ZodType<P>, run: (payload: P, ctx: LinkContext) => Promise<void>): Listener {
-  return { event, run: async (raw, ctx) => { const value = parsed(payload, raw, `${event} payload`); if (value.ok) await run(value.data, ctx); }, block: null };
-}
-
-export function blockOn<P>(event: string, payload: z.ZodType<P>, block: (payload: P) => BlockPost | null): Listener {
-  return { event, run: async () => {}, block: raw => { const value = parsed(payload, raw, `${event} payload`); return value.ok ? block(value.data) : null; } };
 }
 
 export type ToolCallInfo = { name: string; input: Record<string, unknown> };
@@ -98,7 +80,7 @@ export type Plugin = {
   retention: Retention[];
   provides: Service[];
   uses: string[];
-  emits: PluginEvent[];
+  emits: readonly AnyContract[];
   on: Listener[];
   ui: string | null;
   background: string | null;
@@ -140,18 +122,10 @@ export type Command = { name: string; description: string; run: (args: string, h
 export type ToolLine = { label: (input: Record<string, unknown>) => string; summary: (outcome: { ok: boolean; text: string }) => { summary: string; failed: boolean } };
 export type Fold = { title: (n: number) => string; items: (input: Record<string, unknown>, outcome: { ok: boolean; text: string }) => string[]; opens: string | null };
 
-export type BlockSpan = { text: string; tone: Tone; bold: boolean; link: string | null };
-export type BlockLine = BlockSpan[];
-export type BlockSlot = { render: (data: unknown, width: number) => BlockLine[] };
+export type PluginUi = { tabs: Tab[]; counts: Count[]; commands: Command[]; toolLines: Record<string, ToolLine>; folds: Record<string, Fold> };
 
-export const span = (text: string, tone: Tone = "normal"): BlockSpan => ({ text, tone, bold: false, link: null });
-
-export type PluginUi = { tabs: Tab[]; counts: Count[]; commands: Command[]; toolLines: Record<string, ToolLine>; folds: Record<string, Fold>; blocks: Record<string, BlockSlot> };
-
-export function defineUi(ui: PluginUi): PluginUi;
-export function defineUi(ui: Omit<PluginUi, "blocks">): PluginUi;
-export function defineUi(ui: PluginUi | Omit<PluginUi, "blocks">): PluginUi {
-  return "blocks" in ui ? ui : { ...ui, blocks: {} };
+export function defineUi(ui: PluginUi): PluginUi {
+  return ui;
 }
 
 export type BackgroundContext = Omit<PluginContext, "agent" | "role" | "cwd" | "branch"> & {
@@ -182,3 +156,5 @@ export function defineBackground(background: PluginBackground): PluginBackground
 
 export type { GuardInput, ShellCommand } from "../tools/bash/guard";
 export type { GuardRule, MemorySection, Result };
+export type { AnyContract, BlockLine, BlockSpan, EventDisplay, Emit, EventContract, EventMapOf, EventName, Listener, PayloadOf } from "./contracts";
+export { defineEvent, defineEvents, on, span } from "./contracts";

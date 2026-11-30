@@ -9,7 +9,6 @@ import { ok, paths } from "../../config";
 import { fakeProvider, text, toolUse } from "../../test/fake-provider";
 import { tempHome } from "../../test/home";
 import { searchArchive } from "../archive";
-import { blockPoster } from "../blocks";
 import { createConversation } from "../conversations";
 import { pending, put } from "../inbox";
 import { noLinks } from "../plugins/testing";
@@ -20,7 +19,7 @@ import { flushSpans, phaseTracker, readSpans, spanRecorder } from "../spans";
 import { bash } from "../tools/bash";
 import type { GuardRule } from "../tools/bash/guard";
 import type { Runtime, Tool } from "../tools/registry";
-import { openTranscript } from "../transcript";
+import { openTranscript, type Transcript } from "../transcript";
 import { paired, pairResults } from "../transcript/pairs";
 import type { AgentEvent, Span, SpanKind } from "../types";
 import { type AgentSetup, createAgent } from "./agent";
@@ -79,21 +78,20 @@ describe("an agent turn", () => {
       expect(JSON.stringify(sent[use + 1]?.content)).toContain("tool_result");
     });
 
-    test("blocks a tool posts land after its result; the next request carries the model text and never a display-only block", async () => {
-      let conversation = "";
+    test("a box the daemon appends during a tool batch reaches the next request after the results as model text; a display-only box never does", async () => {
+      let transcript: Transcript | null = null;
+      const box = (title: string | null, data: unknown, model: string | null) => ({ type: "block" as const, id: crypto.randomUUID(), plugin: "cards", kind: "cards/status", title, data, model });
       const s = await setup([[toolUse("t1", "echo", { text: "a" })], [text("seen")]], [echoTool(async () => {
-        const post = blockPoster(conversation, "cards", "orchestrator");
-        await post({ kind: "card", data: { secret: "only on screen" }, title: null, model: null });
-        await post({ kind: "card", data: { n: 1 }, title: "status", model: "build is green" });
+        await transcript?.append(box(null, { secret: "only on screen" }, null));
+        await transcript?.append(box("status", { n: 1 }, "build is green"));
       })]);
-      conversation = s.conversation;
-      await put(conversation, "orchestrator", "user", "go", { images: [], delivery: "steer" });
+      transcript = s.transcript;
+      await put(s.conversation, "orchestrator", "user", "go", { images: [], delivery: "steer" });
       expect((await s.agent.run()).text).toBe("seen");
-      expect(s.transcript.all().map(e => e.type === "message" ? e.message.role : e.type)).toEqual(["user", "assistant", "user", "block", "block", "assistant"]);
-      expect(s.events.flatMap(e => e.kind === "block" ? [e.block.title] : [])).toEqual([null, "status"]);
-      const sent = JSON.stringify(s.provider.calls[1]?.messages.at(-1)?.content);
-      expect(sent).toContain("tool_result");
-      expect(sent).toContain("[block from plugin cards: status] build is green");
+      expect(s.transcript.all().map(e => e.type === "message" ? e.message.role : e.type)).toEqual(["user", "assistant", "block", "block", "user", "assistant"]);
+      const sent = z.array(z.looseObject({ type: z.string() })).parse(s.provider.calls[1]?.messages.at(-1)?.content);
+      expect(sent.map(b => b.type)).toEqual(["tool_result", "text"]);
+      expect(JSON.stringify(sent[1])).toContain("[block from plugin cards: status] build is green");
       expect(JSON.stringify(s.provider.calls[1]?.messages)).not.toContain("only on screen");
     });
 

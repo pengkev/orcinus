@@ -1,80 +1,23 @@
-import { mkdir, readdir, rm } from "node:fs/promises";
-import { join } from "node:path";
 import { z } from "zod";
-import { errorMessage, fail, ok, parseJson, paths, type Result } from "../config";
-import { writeAtomic } from "./conversations";
-import type { BlockLine, BlockSlot, BlockSpan, PostBlock, Tone } from "./plugins/types";
-import type { Transcript } from "./transcript";
+import type { BlockLine, BlockSpan, EventDisplay } from "./plugins/contracts";
+import type { Tone } from "./plugins/types";
 import type { BlockEntry } from "./types";
 
 export const BLOCK_ROWS = 20;
-export const BLOCK_DATA_BYTES = 16_384;
+export const EVENT_PAYLOAD_BYTES = 16_384;
 export const BLOCK_MODEL_CHARS = 4_000;
 export const BLOCK_TITLE_CHARS = 120;
 
-const KIND = /^[a-z][a-z0-9-]{0,39}$/;
-
-const PostRecord = z.object({
-  kind: z.string().regex(KIND, "must be lowercase letters, digits and dashes"),
-  data: z.json(),
-  title: z.string().max(BLOCK_TITLE_CHARS).nullable(),
-  model: z.string().max(BLOCK_MODEL_CHARS).nullable(),
-});
-const QueuedRecord = PostRecord.extend({ id: z.string(), plugin: z.string() });
 export const BlockEntryRecord = z.object({ uuid: z.string(), parent: z.string().nullable(), ts: z.string(), type: z.literal("block"), id: z.string(), plugin: z.string(),
   kind: z.string(), title: z.string().nullable(), data: z.json(), model: z.string().nullable() });
 
-let sequence = 0;
+export type BlockFields = Pick<BlockEntry, "title" | "model">;
 
-export async function postBlock(conversation: string, agent: string, plugin: string, post: unknown): Promise<Result<string>> {
-  const parsed = PostRecord.safeParse(post);
-  if (!parsed.success) return fail(`block from ${plugin}: ${parsed.error.issues.map(i => `${i.path.join(".")} ${i.message}`).join("; ")}`);
-  const bytes = Buffer.byteLength(JSON.stringify(parsed.data.data));
-  if (bytes > BLOCK_DATA_BYTES) return fail(`block from ${plugin}: data is ${bytes} bytes; at most ${BLOCK_DATA_BYTES}`);
-  const id = crypto.randomUUID();
-  const dir = paths.blocks(conversation, agent);
-  try {
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    const name = `${Date.now().toString().padStart(15, "0")}-${process.pid}-${(sequence++).toString().padStart(6, "0")}.json`;
-    await writeAtomic(join(dir, name), JSON.stringify({ ...parsed.data, id, plugin }));
-  } catch (error) { return fail(`block from ${plugin}: ${errorMessage(error)}`); }
-  return ok(id);
-}
+const clipText = (text: string | null, max: number): string | null => text === null ? null : text.length > max ? `${text.slice(0, max - 1)}…` : text;
 
-export function blockPoster(conversation: string, plugin: string, agent: string): PostBlock {
-  return post => postBlock(conversation, agent, plugin, post);
-}
-
-export const noBlocks: PostBlock = async () => fail("core tools post no blocks");
-
-const draining = new Map<string, Promise<BlockEntry[]>>();
-
-export async function drainBlocks(conversation: string, agent: string, transcript: Transcript): Promise<BlockEntry[]> {
-  const dir = paths.blocks(conversation, agent);
-  const before = draining.get(dir) ?? Promise.resolve([]);
-  const next = before.catch((): BlockEntry[] => []).then(() => drainOnce(dir, transcript));
-  draining.set(dir, next);
-  try { return await next; } finally { if (draining.get(dir) === next) draining.delete(dir); }
-}
-
-async function drainOnce(dir: string, transcript: Transcript): Promise<BlockEntry[]> {
-  const names = (await readdir(dir).catch((): string[] => [])).filter(name => name.endsWith(".json")).sort();
-  if (names.length === 0) return [];
-  const seen = new Set(transcript.all().flatMap(entry => entry.type === "block" ? [entry.id] : []));
-  const out: BlockEntry[] = [];
-  for (const name of names) {
-    const file = join(dir, name);
-    const raw = parseJson(await Bun.file(file).text().catch(() => ""));
-    const queued = raw.ok ? QueuedRecord.safeParse(raw.data) : null;
-    if (queued !== null && queued.success && !seen.has(queued.data.id)) {
-      const { id, plugin, kind, title, data, model } = queued.data;
-      const entry = await transcript.append({ type: "block", id, plugin, kind, title, data, model });
-      if (entry.type === "block") out.push(entry);
-      seen.add(id);
-    }
-    await rm(file, { force: true });
-  }
-  return out;
+export function blockFields(display: EventDisplay<unknown>, payload: unknown): BlockFields {
+  const pick = (get: (payload: unknown) => string | null): string | null => { try { return get(payload); } catch { return null; } };
+  return { title: clipText(pick(display.title), BLOCK_TITLE_CHARS), model: clipText(pick(display.model), BLOCK_MODEL_CHARS) };
 }
 
 export function blockModelText(block: BlockEntry): string | null {
@@ -140,12 +83,12 @@ export type RenderedBlock = { lines: BlockLine[]; fallback: boolean };
 
 const plainLines = (text: string, tone: Tone): BlockLine[] => text.split(/\r\n?|\n/).map(line => [{ text: cleanText(line), tone, bold: false, link: null }]);
 
-export function renderBlock(block: BlockEntry, slot: BlockSlot | null, width: number, maxRows = BLOCK_ROWS): RenderedBlock {
+export function renderBlock(block: BlockEntry, display: EventDisplay<unknown> | null, width: number, maxRows = BLOCK_ROWS): RenderedBlock {
   const w = Math.max(1, width);
   const fallback = (): RenderedBlock => ({ lines: layoutLines(block.model === null ? [[{ text: "(no renderer)", tone: "dim", bold: false, link: null }]] : plainLines(block.model, "normal"), w, maxRows), fallback: true });
-  if (slot === null) return fallback();
+  if (display === null) return fallback();
   let raw: unknown;
-  try { raw = slot.render(block.data, w); } catch { return fallback(); }
+  try { raw = display.render(block.data, w); } catch { return fallback(); }
   const parsed = LinesRecord.safeParse(raw);
   if (!parsed.success) return fallback();
   return { lines: layoutLines(parsed.data.map(line => line.map(cleanSpan)), w, maxRows), fallback: false };
@@ -153,22 +96,4 @@ export function renderBlock(block: BlockEntry, slot: BlockSlot | null, width: nu
 
 export function blockHeader(block: BlockEntry): string {
   return `from plugin ${cleanText(block.plugin)}${block.title === null ? "" : ` · ${cleanText(block.title)}`}`;
-}
-
-const lineText = (line: BlockLine): string => line.map(s => s.text).join("");
-
-function clip(text: string, width: number): string {
-  if (Bun.stringWidth(text) <= width) return text;
-  let out = "";
-  for (const { segment } of segmenter.segment(text)) { if (Bun.stringWidth(out + segment) > width - 1) break; out += segment; }
-  return `${out}…`;
-}
-
-export function plainBox(block: BlockEntry, slot: BlockSlot | null, cols: number): string[] {
-  const inner = Math.max(4, cols - 4);
-  const header = blockHeader(block);
-  const head = ` ${clip(header, inner - 1)} `;
-  const top = `┌─${head}${"─".repeat(Math.max(0, inner + 1 - Bun.stringWidth(head)))}┐`;
-  const body = renderBlock(block, slot, inner).lines.map(line => { const text = lineText(line); return `│ ${text}${" ".repeat(Math.max(0, inner - Bun.stringWidth(text)))} │`; });
-  return [top, ...body, `└${"─".repeat(inner + 2)}┘`];
 }

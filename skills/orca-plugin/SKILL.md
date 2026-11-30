@@ -1,11 +1,11 @@
 ---
 name: orca-plugin
-description: How to write, check and hand over an orca plugin (tools, prompt, skills, storage, hooks, bundles, TUI tabs, conversation blocks, background watchers, runners)
+description: How to write, check and hand over an orca plugin (tools, prompt, skills, storage, hooks, bundles, TUI tabs, events and chat boxes, background watchers, runners)
 ---
 # Writing an orca plugin
 
 A plugin is a folder. orca loads it into agents (tools, prompt lines, hooks, bundles), into the TUI (tabs, counts,
-commands, tool lines, folds, blocks) and into the daemon (watchers, a memory section, a runner). It runs with the user's
+commands, tool lines, folds) and into the daemon (watchers, a memory section, a runner). It runs with the user's
 permissions, and approval is recorded for an exact version. When the user asks you to install or update a plugin, use the CLI.
 
 ## The loop
@@ -31,6 +31,7 @@ Use `orca plugin config <name>` to read the effective settings. Use `--set <key>
 ```
 <name>/
   index.ts        every process: export default the Plugin
+  events.ts       the events it sends (optional): export default defineEvents(...)
   ui.ts           TUI only (optional): export default the PluginUi
   background.ts   daemon only (optional): export default the PluginBackground
   skills/<skill>/SKILL.md   skills agents using the plugin can load
@@ -173,49 +174,75 @@ Plugins never import each other; they reach each other through the core, which l
 
 ```ts
 import { z } from "zod";
-import { defineEvent, defineService, listen } from "orca/plugin";
+import { defineService } from "orca/plugin";
 provides: [defineService("add", "add a note; returns { id }", z.object({ text: z.string() }), async (input, ctx) => ok({ id: "n1" }))],
 uses: ["tasks"],                                   // shown on Ctrl+P; a call to a plugin that is off returns an error
-emits: [defineEvent("added", "a note was added: { id }", z.object({ id: z.string() }))],
-on: [listen("tasks/merged", z.object({ number: z.number() }), async (payload, ctx) => { /* react */ })],
 ```
 
 - **Services** ask and wait: `await ctx.links.call("notes", "add", { text })` returns `Result<unknown>`; parse it with
   your own Zod schema. The core checks the input against the provider's schema first and runs the provider in its own
   context (its storage, `ctx.from` is the caller).
-- **Events** announce: `await ctx.links.emit("added", { id })` reaches every enabled plugin listening to
-  `<your plugin>/added`, in the process that sends it. Only declared events can be sent, the payload is checked, and a
-  listener that throws does not stop the others. It returns how many listeners ran.
-- **Core events** need no polling: listen to `core/<event>` and the conversation's daemon calls you (with
-  `ctx.from === "core"`, a background context) shortly after the fact, from a queue the owning process writes. The
-  payloads are Zod schemas in `CORE_EVENTS` (exported from `orca/plugin`):
-
-  | event | payload | sent by |
-  | --- | --- | --- |
-  | `core/agent.started` | `{ agent, role, branch, state }` | the agent's process, once it runs |
-  | `core/agent.reported` | same, `state: "reported"` | the agent, when its inbox message to the orchestrator is sent |
-  | `core/agent.stopped` | same, the final state (`reported`, `exited`, `failed`, `stopped`) | the agent at its end, or the daemon's watchdog when it died |
-  | `core/turn.started` | `{ agent, turns }` | the daemon (orchestrator, turn number) and each agent run (`turns: 1`) |
-  | `core/turn.ended` | `{ agent, turns, status, error }` | the same; `status` is done, cancelled or failed |
-  | `core/compaction` | `{ agent, before, after }` (estimated tokens) | the agent loop, when compaction shrank its context |
-  | `core/plugin.enabled`, `core/plugin.disabled` | `{ plugin }` | the daemon, when the chat's plugin set changed since it last looked |
-
-  `listen("core/agent.reported", CORE_EVENTS["agent.reported"], async (p, ctx) => ...)`. A listener for an unknown
-  core event fails to load; no plugin may be named `core`. Delivery is at most once, and nothing is replayed for
-  events before your plugin was on. An agent killed by `stop` without exiting sends no `agent.stopped`.
-- **A box per event**: `blockOn(event, schema, payload => BlockPost | null)` turns an event (a core event or another
-  plugin's) into a block in the orchestrator's chat, drawn by your ui.ts `blocks[kind]` (see "Blocks in the
-  conversation"); return null to show nothing. One emit makes at most one box per plugin (the first `blockOn` that
-  returns one); the block's caps and fallback apply. Example:
-  `blockOn("core/agent.reported", CORE_EVENTS["agent.reported"], r => ({ kind: "report", data: { agent: r.agent }, title: null, model: null }))`.
-  A listener object written by hand has `block: null` (or the mapping); `listen` and `blockOn` fill it in.
+- **Events** announce; see Events below.
 - **The runner** is the one shared contract: `await ctx.links.runner()` is the runner `/mux` chose (plain, tmux, rex or
   a plugin's), `ctx.links.runnerNamed(name)` a specific one. `start` runs any long-lived command under a label,
   `alive`/`stop` take that label, and `attach(conversation, label)` returns how to show it (`host.attach(plan)` in a tab
   action shows it: Rex brings its window forward, tmux takes over the terminal until you detach). A runner plugin
   implements all four; the processes plugin runs its commands this way.
-- **Blocks** put a boxed card into the conversation: `await ctx.links.block({ kind, data, title, model })` (see
-  "Blocks in the conversation" under ui.ts).
+
+### Events
+
+An event is one contract for the sender, every receiver and the chat. `events.ts` holds only contracts:
+
+```ts
+import { defineEvent, defineEvents, span, z } from "orca/plugin";
+export default defineEvents(
+  defineEvent("notes/added", "a note was added: { id, text }", z.object({ id: z.string(), text: z.string() }), {
+    title: note => "note added",                       // the box header after "from plugin notes · "; null for none
+    model: note => `note ${note.id}: ${note.text}`,    // what the model reads; null = only the user sees the box
+    render: (note, width) => [[{ ...span(note.id, "good"), bold: true }, span(` ${note.text}`)]],
+  }),
+  defineEvent("notes/synced", "notes were synced: { count }", z.object({ count: z.number() }), null), // no box
+);
+```
+
+```ts
+import events from "./events";
+import { on } from "orca/plugin";
+emits: events,
+on: [on("tasks/merged", async (task, ctx) => { task.number /* typed from tasks' contract */ })],
+// anywhere with links (tool ctx, hook ctx, watcher ctx, service/listener ctx, host):
+await ctx.links.emit("notes/added", { id: "n1", text: "hi" });      // Result<null>
+```
+
+- **Names** are `<plugin>/<event>`; a plugin declares and sends only its own (`core/…` is the core's, and no plugin
+  may be named `core`). `emits` must be `events.ts`'s export.
+- **Types**: the payload type comes from the schema, and the same type reaches `emit`, every `on` handler and the
+  display. `orca plugin check` builds `orca/events` (`import type { EventMap } from "orca/events"`) from the core
+  events and every installed plugin's `events.ts`, so an unknown event name or a wrong payload is a type error in the
+  sender and in every receiver. A receiver never brings a schema; at run time each payload is checked against the
+  sender's contract when it is sent and again when it is delivered.
+- **One transport**: `emit` checks the payload (JSON, at most 16 KiB) and queues it for the conversation; the
+  conversation's daemon delivers it, in order and at most once, to every enabled plugin's `on` listeners
+  (`ctx.from` is the sender), whichever process sent it (an agent's tool, the TUI, a watcher). A listener that
+  throws does not stop the others. Events are not replayed for plugins that were off.
+- **A box in the chat** is an event whose contract has a display: on delivery the orchestrator's chat gets a box
+  headed `from plugin <name>` (` · <title>`), saved in the transcript and shown again when the chat reopens; `model`
+  text (at most 4000 characters) reaches the model in the user turn next to it. `render` returns `BlockLine`s, lists of
+  spans `{ text, tone, bold, link }` (`span(text, tone)`; `link` an http(s) or mailto URL): escapes and control
+  characters are removed, lines wrap to `width`, and a box shows at most 20 rows ("… N more"). A render that throws
+  (say, a stored payload an older schema no longer accepts) or a plugin that is off shows the `model` text or
+  "(no renderer)". To show a box for something you receive, send your own event with a display from the listener.
+- **Core events** (`CORE_EVENTS`, no box):
+
+  | event | payload | sent by |
+  | --- | --- | --- |
+  | `core/agent.started` | `{ agent, role, branch, state }` | the agent's process, once it runs |
+  | `core/agent.reported` | same, `state: "reported"` | the agent, when its message to the orchestrator is sent |
+  | `core/agent.stopped` | same, the final state | the agent at its end, `stop` (`stopped`), or the daemon's watchdog when it died (`exited`) |
+  | `core/turn.started` | `{ agent, turns }` | the daemon (orchestrator, turn number) and each agent run (`turns: 1`) |
+  | `core/turn.ended` | `{ agent, turns, status, error }` | the same; `status` is done, cancelled or failed |
+  | `core/compaction` | `{ agent, before, after }` (estimated tokens) | the agent loop, when compaction shrank its context |
+  | `core/plugin.enabled`, `core/plugin.disabled` | `{ plugin }` | the daemon, when the chat's plugins changed since it last looked |
 
 ### Bundles
 
@@ -228,7 +255,7 @@ orchestrator starts it with `subagent spawn` (`bundle: "scout"`); its agents are
 UI is data: return rows and text; orca draws them.
 
 ```ts
-import { span, type PluginUi } from "orca/plugin";
+import type { PluginUi } from "orca/plugin";
 const ui: PluginUi = {
   tabs: [{ id: "notes", title: "Notes", chord: null,
     rows: async ctx => [{ id: "n1", name: "first note", status: "new", info: "today", tone: "normal" }],
@@ -238,7 +265,6 @@ const ui: PluginUi = {
   commands: [{ name: "note", description: "add a note", run: async (args, host) => { host.note("added"); } }],
   toolLines: { notes: { label: input => `notes(${String(input.action)})`, summary: o => ({ summary: o.text.split("\n")[0] ?? "", failed: !o.ok }) } },
   folds: { notes: { title: n => `${n} notes`, items: (input, o) => o.ok ? [String(input.text)] : [], opens: "notes" } },
-  blocks: { card: { render: (data, width) => [[{ ...span("n1", "good"), bold: true }, span(" first note")]] } },
 };
 export default ui;
 ```
@@ -259,27 +285,6 @@ it starts on (marked `●`, e.g. a suggested answer) and `digits: true` lets 1�
 wins. Counts show in the composer only when above zero; keep them cheap (they run every 2s). A fold turns
 finished calls of a tool into "+ <title(n)>" with one line per item (`title(n)` includes the number:
 `n => \`${n} notes\``); `opens` is the tab an item opens.
-
-### Blocks in the conversation
-
-A block is a boxed card in the chat, between the messages, headed `from plugin <name>` (and ` · <title>`):
-
-- Post one from anywhere you have `links`: a tool (`ctx.links.block(...)`), a hook or service ctx, a background
-  watcher, or a tab action or command (`host.links.block(...)`):
-  `{ kind: "card", data: { ... }, title: "build" | null, model: "text the model reads" | null }`. It returns
-  `Result<string>` (the block id). A tool's or hook's block goes to that agent's conversation; the others go to the
-  orchestrator's chat (the TUI wakes the daemon). It is appended at the next safe point (after the tool batch, before
-  the next request, or between turns), saved in the transcript and shown again when the chat reopens.
-- `data` is JSON, at most 16 KiB; `kind` is lowercase letters, digits and dashes; `title` at most 120 characters;
-  `model` at most 4000. `model: null` is display only: the model never sees it. Otherwise the model reads
-  `[block from plugin <name>: <title>] <model>` in the user turn next to where the block sits. Keep it short.
-- `blocks: { <kind>: { render: (data, width) => BlockLine[] } }` in ui.ts draws it (`defineUi` fills in
-  `blocks: {}` when a ui has none). A `BlockLine` is a list of spans
-  `{ text, tone, bold, link }` (`span(text, tone)` makes one; `tone` as for rows; `link` an http(s) or mailto URL or
-  null). UI is data: escapes and control characters are removed, lines are wrapped to `width` and a block shows at
-  most 20 rows (the rest as "… N more"). Parse `data` with Zod: stored blocks outlive versions of your plugin.
-- A render that throws or returns the wrong shape, or a plugin that is off, shows the box with the `model` text
-  (or "(no renderer)"); it never breaks the chat. An agent's log shows the block as a plain text box.
 
 ## background.ts: the PluginBackground
 

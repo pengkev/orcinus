@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { main } from "../cli/main";
 import { loadConfig, paths, saveConfig } from "../config";
-import { drainBlocks } from "../core/blocks";
+import { drainEvents } from "../core/events";
 import { ensureBubble, readBubble } from "../core/bubbles";
 import { COMMANDS, type Run } from "../core/commands";
 import { askUser, pendingConfirms } from "../core/confirm";
@@ -120,7 +120,7 @@ describe("the app", () => {
       await t.press({ name: "char", text: "c" });
       expect(await t.shows("p1 shown in the chat")).toContain("p1 shown in the chat");
       expect(started.length).toBeGreaterThan(before);
-      await drainBlocks(a.conversationId(), "orchestrator", openTranscript(paths.transcript(a.conversationId(), "orchestrator")));
+      await drainEvents(a.conversationId(), openTranscript(paths.transcript(a.conversationId(), "orchestrator")));
       await t.press({ name: "escape" });
       await a.poll();
       const screen = t.screen();

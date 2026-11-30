@@ -23,6 +23,28 @@ function option(args: string[], flag: string): string | null {
   return at === -1 ? null : args[at + 1] ?? null;
 }
 
+async function eventContracts(dir: string): Promise<string[]> {
+  const folders = [dir, ...(await readdir(paths.plugins).catch((): string[] => [])).map(name => join(paths.plugins, name)), ...builtinPlugins().map(p => p.dir)];
+  const seen = new Set<string>(), out: string[] = [];
+  for (const folder of folders) {
+    const file = join(folder, "events.ts");
+    if (!existsSync(file)) continue;
+    const real = await realpath(file).catch(() => file);
+    if (seen.has(real)) continue;
+    seen.add(real);
+    out.push(real);
+  }
+  return out;
+}
+
+export function eventMapSource(contracts: string[]): string {
+  const imports = contracts.map((file, i) => `import type events${i} from ${JSON.stringify(file)};`);
+  const maps = ["EventMapOf<typeof CORE_EVENTS>", ...contracts.map((_, i) => `EventMapOf<typeof events${i}>`)];
+  return [`import type { EventMapOf } from ${JSON.stringify(join(APP_ROOT, "src/core/plugins/contracts.ts"))};`,
+    `import type { CORE_EVENTS } from ${JSON.stringify(join(APP_ROOT, "src/core/plugins/core-events.ts"))};`, ...imports,
+    `export type EventMap = ${maps.join(" & ")};`, ""].join("\n");
+}
+
 function locate(target: string): string | null {
   if (target.includes("/") || target.startsWith(".")) return existsSync(join(resolve(target), "index.ts")) ? resolve(target) : null;
   const user = join(paths.plugins, target);
@@ -74,6 +96,7 @@ export async function checkPlugin(args: string[], out: Out): Promise<number> {
   const dir = locate(target);
   if (dir === null) { out(`no plugin folder for ${JSON.stringify(target)} (a path, a user plugin or a built-in name)\n`); return 2; }
   const name = basename(dir);
+  const contracts = await eventContracts(dir);
   const home = await mkdtemp(join(tmpdir(), "orca-plugin-check-"));
   const previous = process.env.ORCA_HOME;
   process.env.ORCA_HOME = home;
@@ -89,13 +112,15 @@ export async function checkPlugin(args: string[], out: Out): Promise<number> {
       if (described.ok) for (const line of described.data) out(`     ${line}\n`);
       else fail(`ui/background: ${described.error}`);
       for (const skill of loaded.plugin.skills) if (!existsSync(join(dir, skill, "SKILL.md"))) fail(`skill folder ${skill} has no SKILL.md`);
+      if (loaded.plugin.emits.length > 0 && !existsSync(join(dir, "events.ts"))) fail("events: put the contracts in events.ts (export default defineEvents(...)) and set emits to them, so receivers get their types");
     }
     const tsc = ["tsc", "tsc6"].map(name => join(APP_ROOT, "node_modules", "typescript", "bin", name)).find(path => existsSync(path)) ?? "";
     if (tsc.length > 0) {
-      const config = join(home, "tsconfig.json");
+      const config = join(home, "tsconfig.json"), events = join(home, "events.ts");
+      await writeFile(events, eventMapSource(contracts));
       await writeFile(config, JSON.stringify({ compilerOptions: { lib: ["ESNext"], target: "ESNext", module: "Preserve", moduleResolution: "bundler", strict: true, noEmit: true, skipLibCheck: true,
         noUncheckedIndexedAccess: true, allowImportingTsExtensions: true, verbatimModuleSyntax: true, types: ["bun"], typeRoots: [join(APP_ROOT, "node_modules", "@types")],
-        paths: pluginPaths }, include: [join(dir, "**/*.ts"), join(APP_ROOT, "src/md.d.ts")] }));
+        paths: { ...pluginPaths, "orca/events": [events] } }, include: [join(dir, "**/*.ts"), join(APP_ROOT, "src/md.d.ts")] }));
       const result = await run([process.execPath.endsWith("bun") ? process.execPath : Bun.which("bun") ?? process.execPath, tsc, "-p", config], dir, { ...process.env, ORCA_HOME: home });
       if (result.code === 0) out("ok   types\n"); else fail(`types:\n${result.out}`);
     } else out("skip types (no TypeScript next to this orca)\n");

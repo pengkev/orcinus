@@ -33,7 +33,7 @@ export function pluginDetails(plugins: Map<string, LoadedPlugin>, problems: Plug
     ...(p.provides.length + p.uses.length + p.emits.length + p.on.length === 0 ? [] : [{ title: "Links", lines: [
       ...p.provides.map(s => `provides ${s.name}: ${s.about}`),
       ...(p.uses.length === 0 ? [] : [`uses ${p.uses.map(u => `${u}${enabled.includes(u) ? "" : " (off)"}`).join(", ")}`]),
-      ...p.emits.map(e => `sends ${p.name}/${e.name}: ${e.about}`),
+      ...p.emits.map(e => `sends ${e.name}: ${e.about}`),
       ...p.on.map(l => `listens to ${l.event}`),
     ] }]),
     ...(p.retention.length === 0 ? [] : [{ title: "Retention", lines: p.retention.map(r => `${r.tab}: archived ${r.archiveAfterDays === null ? "by hand" : `${r.archiveAfterDays} day${r.archiveAfterDays === 1 ? "" : "s"} after it settles`}, removed by orca clean ${r.purgeAfterDays} days later`) }]),

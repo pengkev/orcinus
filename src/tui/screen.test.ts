@@ -2,8 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { TextAttributes } from "@opentui/core";
 import { createTestRenderer } from "@opentui/core/testing";
 import type { MessageParam } from "@anthropic-ai/sdk/resources/messages";
-import { z } from "zod";
-import { span, type BlockSlot } from "../core/plugins/types";
+import type { EventDisplay } from "../core/plugins/types";
+import exampleEvents from "../test/plugins/example/events";
 import type { AgentEvent, BlockEntry, Entry, Message, OpenSpan } from "../core/types";
 import { Alerts, gistOf } from "./alerts";
 import { contextLine } from "./app";
@@ -186,20 +186,22 @@ describe("drawing the chat", () => {
 
 describe("a plugin block in the chat", () => {
   const entry = (n: number, message: MessageParam, inbox: Message[] = []): Entry => ({ type: "message", uuid: `m${n}`, parent: null, ts: "", inbox, message });
-  const block: BlockEntry = { type: "block", uuid: "b1", parent: null, ts: "", id: "card-1", plugin: "example", kind: "card", title: "pinned", data: { id: "p1", text: "ship on friday", by: "user", total: 1 }, model: null };
+  const block: BlockEntry = { type: "block", uuid: "b1", parent: null, ts: "", id: "card-1", plugin: "example", kind: "example/pinned", title: "pinned", data: { id: "p1", text: "ship on friday", by: "user", total: 1 }, model: null };
   const entries: Entry[] = [
     entry(1, { role: "user", content: "[user] pin it" }, [{ id: "i1", from: "user", text: "pin it", ts: "", images: [], delivery: "steer" }]),
     entry(2, { role: "assistant", content: "Pinned." }),
     block,
     entry(3, { role: "assistant", content: "Anything else?" }),
   ];
-  const card: BlockSlot = { render: data => { const d = z.object({ id: z.string(), text: z.string() }).parse(data); return [[{ ...span(`◆ ${d.id}`, "good"), bold: true }, span(`  ${d.text}`)], [span("by user", "dim")]]; } };
+  const pinned = exampleEvents.find(c => c.name === "example/pinned")?.display ?? null;
+  if (pinned === null) throw new Error("example/pinned has no display");
+  const card: EventDisplay<unknown> = pinned;
 
   test("it is drawn boxed with a from-plugin header between the messages around it, its frame kept out of a copied selection", async () => {
     const setup = await createTestRenderer({ width: 50, height: 16 });
     const actions: screens.ScreenAction[] = [];
     const display = new Display(setup.renderer, action => { actions.push(action); }, () => {});
-    const view = { slots: new Map([["example", { card }]]), cache: new Map<string, string[]>() };
+    const view = { displays: new Map([["example/pinned", card]]), cache: new Map<string, string[]>() };
     const list = items(pieces(entries), { cols: 50, open: new Set(), folds: new Map(CORE_FOLDS) }, view);
     expect(list.map(i => i.kind)).toEqual(["user", "rows", "block", "rows"]);
     display.show({ kind: "chat", header: null, items: list, tail: [], welcome: [], footer: ["› "], cursor: null });
@@ -211,7 +213,7 @@ describe("a plugin block in the chat", () => {
       "",
       "┌─ from plugin example · pinned ────────────────┐",
       "│ ◆ p1  ship on friday                          │",
-      "│ by user                                       │",
+      "│ by user · 1 pin in this conversation          │",
       "└───────────────────────────────────────────────┘",
       "",
       "Anything else?",
@@ -227,8 +229,8 @@ describe("a plugin block in the chat", () => {
 
   test("the layout is reused while the block and width stay the same; without its plugin the box still shows, with (no renderer)", () => {
     let renders = 0;
-    const counted: BlockSlot = { render: (data, width) => { renders++; return card.render(data, width); } };
-    const view = { slots: new Map([["example", { card: counted }]]), cache: new Map<string, string[]>() };
+    const counted: EventDisplay<unknown> = { ...card, render: (data, width) => { renders++; return card.render(data, width); } };
+    const view = { displays: new Map([["example/pinned", counted]]), cache: new Map<string, string[]>() };
     const state = { cols: 50, open: new Set<string>(), folds: new Map(CORE_FOLDS) };
     items(pieces(entries), state, view);
     items(pieces(entries), state, view);

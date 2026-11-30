@@ -1,7 +1,6 @@
 import type { MessageParam } from "@anthropic-ai/sdk/resources/messages";
 import { blockHeader, renderBlock } from "../core/blocks";
-import type { BlockLine, Fold, Tone } from "../core/plugins/types";
-import { slotFor, type BlockSlots } from "../core/plugins/uis";
+import type { BlockLine, EventDisplay, Fold, Tone } from "../core/plugins/types";
 import { RESULT_MARK, TOOL_MARK, toolView, type ToolView } from "../core/toolview";
 import { clock, phaseText } from "../core/spans";
 import type { AgentEvent, BlockEntry, Entry, OpenSpan, ToolCall, ToolOutcome } from "../core/types";
@@ -89,7 +88,7 @@ export function userItem(text: string, key: string, state: { cols: number; open:
   return { kind: "user", key, gap: true, rows: more > 0 && !open ? rows.slice(0, USER_ROWS) : rows, fill: userFill(), open, more };
 }
 
-export type BlockView = { slots: BlockSlots; cache: Map<string, string[]> };
+export type BlockView = { displays: Map<string, EventDisplay<unknown>>; cache: Map<string, string[]> };
 
 const TONES: Record<Tone, string> = { normal: "", good: pastel.green, warn: pastel.yellow, bad: pastel.red, dim: "2" };
 
@@ -105,14 +104,14 @@ export const BLOCK_INSET = 4;
 
 export function blockItem(block: BlockEntry, key: string, cols: number, view: BlockView): Item {
   const width = Math.max(6, Math.max(10, cols - 2) - BLOCK_INSET);
-  const slot = slotFor(view.slots, block.plugin, block.kind);
+  const slot = view.displays.get(block.kind) ?? null;
   const cacheKey = `${block.uuid}:${width}:${slot === null ? "-" : "+"}`;
   const rows = view.cache.get(cacheKey) ?? renderBlock(block, slot, width).lines.map(blockRow);
   view.cache.set(cacheKey, rows);
   return { kind: "block", key, gap: true, title: blockHeader(block), rows };
 }
 
-export const noBlockView = (): BlockView => ({ slots: new Map(), cache: new Map() });
+export const noBlockView = (): BlockView => ({ displays: new Map(), cache: new Map() });
 
 export function items(list: Piece[], state: ViewState, blocks: BlockView = noBlockView()): Item[] {
   const out: Item[] = [];
