@@ -607,6 +607,12 @@ export class App {
     if (name === "plugins") { await this.openPage(this.tabs().findIndex(t => t.id === "plugins")); return; }
     const core = coreCommand(name);
     if (core !== null && core.run !== null) { await this.runCore(core, core.run, rest.filter(a => a.length > 0)); return; }
+    const scoped = this.uis.find(bound => bound.name === name);
+    const namespaced = scoped?.ui.commands.find(command => command.name === rest[0]);
+    if (scoped !== undefined && namespaced !== undefined) {
+      try { await namespaced.run(rest.slice(1).join(" "), this.host(scoped)); await this.deliverQueued(); } catch (error) { this.flash(`/${name} ${namespaced.name}: ${errorMessage(error)}`, true); }
+      return;
+    }
     const own = this.uis.flatMap(bound => bound.ui.commands.map(command => ({ bound, command }))).find(c => c.command.name === name);
     if (own === undefined) { this.flash(`unknown command /${name}`); return; }
     try { await own.command.run(args, this.host(own.bound)); await this.deliverQueued(); } catch (error) { this.flash(`/${name}: ${errorMessage(error)}`, true); }

@@ -23,8 +23,11 @@ Rules:
   `orca2/plugin/testing` stay registered there as deprecated aliases for plugins written for orca2). What a plugin
   needs from the core is exported there.
 - Keep tool descriptions and role prompts stable (the prompt cache depends on them); plugin prompt lines too.
-- A new slot or hook goes into `src/core/plugins/types.ts`, the `orca-plugin` skill and the example plugin
-  (`src/test/plugins/example`, a test fixture) together.
+- A new manifest section or core event goes into `src/core/host/manifest.ts` / `src/core/host/api.ts`, the
+  `orca-plugin` skill and the example plugin (`src/test/plugins/example-host`, plugin.json + main.ts, a test fixture)
+  together. The older shape (`src/core/plugins/types.ts`, fixture `src/test/plugins/example`) is kept loading through
+  the host's legacy adapter (`src/core/host/legacy.ts`, which derives a manifest from it); change it only to keep
+  existing plugins working.
 - `install.sh` clones the app into `~/.orca/.runtime/app` and runs `bun run install:local`, which builds
   `dist/orca` and installs `~/.local/bin/orca` atomically with a receipt (`src/core/install/installation.ts`).
   `src/cli/scripts/` holds the run-and-exit scripts: `build.ts`, `install.ts`, `pull.ts`, `clean.ts` and
@@ -56,8 +59,16 @@ What the core is:
 - One agent loop (`src/core/loop/agent.ts`) for the orchestrator, workers and plugin bundles: inbox → model → tools
   (through plugin hooks) → inbox, until the model stops and nothing new arrived. Enter queues input as steer (read
   after the current tool batch), Tab while busy as follow-up.
-- The orchestrator daemon (`src/core/daemon/`): one process per conversation runs every orchestrator turn, the
-  plugins' background watchers and an exit watchdog; TUIs and `orca msg` only read files and write the inbox.
+- The orchestrator daemon (`src/core/daemon/`): one process per conversation runs every orchestrator turn and an
+  exit watchdog, and supervises the plugin host; TUIs and `orca msg` only read files and write the inbox.
+- The plugin host (`src/core/host/`): one `orca host --conversation <id>` process per conversation is the only
+  importer of plugin code. It reads `plugin.json` manifests (or derives one from an `index.ts` plugin), activates
+  plugins lazily and serves tools, hooks (`core/tool.before` fails closed when it is down), tabs, status counts,
+  commands, events and boxes (stored as fixed parts), watchers/timers, memory, retention and runners over a JSON-lines
+  Unix socket (`conversations/<id>/host/sock`, or `$TMPDIR/orca-<hash>.sock` when that path is too long). Agents,
+  the daemon, the TUI and the CLI get the registry and call it through `src/core/host/client.ts`/`remote.ts`;
+  `orca reload` restarts only the host. Test runs (a `*.test.ts` entry or registered builtins) serve the same host
+  in-process; `ORCA_HOST=process|inprocess` forces one.
 - The plain runner (`src/core/runner/`): agents are detached child processes with a log and a run record
   (`runs/<agent>.json`); workers in a Git checkout get a worktree under `~/.orca/worktrees/`. Runner plugins (tmux,
   rex) start agents through the core's `launchCommand`; `/mux` saves the choice as `runner` in config.toml.
@@ -76,7 +87,7 @@ Layout: `src/config` (paths, config.toml, state.sqlite, usage.jsonl), `src/api` 
 session, headless, trust, knowledge), `src/tui` (OpenTUI view, app shell, work page), `src/cli`, `src/test` (shared
 fixtures), `skills/` (shipped with orca). Home: `config.toml`, `mcp.json`, `usage.jsonl`, `archive.sqlite`,
 `plugins/`, `skills/`, `global/<plugin>/`, `bubbles/<id>/`, `conversations/<id>/{meta.json, transcript/, inbox/,
-runs/, logs/, daemon/, data/, images/}`, `worktrees/<conversation>/<branch>`, `.runtime/`.
+runs/, logs/, daemon/, host/, data/, images/}`, `worktrees/<conversation>/<branch>`, `.runtime/`.
 
 Tests: `bunfig.toml` preloads a temporary `ORCA_HOME` for every test file. `ORCA_SCRIPTED=<folder>` swaps the model
 for scripted replies (`<folder>/<agent>.json`) so tests can cross processes (`src/core/e2e.test.ts`), and

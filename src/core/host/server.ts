@@ -22,7 +22,7 @@ import { trustState } from "../trust";
 import type { Message } from "../types";
 import { manifestPlugin, type HostEnv } from "./activate";
 import { legacyPlugin } from "./legacy";
-import { HOOK_EVENTS, readManifest } from "./manifest";
+import { HOOK_EVENTS, ManifestRecord, readManifest } from "./manifest";
 import type { BoxData, HostPlugin, Registry } from "./plugin";
 import { registryPlugin } from "./plugin";
 import { CallerRecord, ClientMessage, ToolResultRecord, lines, type CallerInfo, type HostMessage, type StoredView, type UiAsk } from "./protocol";
@@ -122,7 +122,10 @@ export class PluginHost {
     problems.push(...legacy.problems);
     for (const loaded of legacy.plugins.values()) {
       if (this.plugins.has(loaded.plugin.name)) continue;
-      found.push(await legacyPlugin(loaded, loaded.source === "builtin" ? "builtin" : await pluginHash(loaded.dir)));
+      const plugin = await legacyPlugin(loaded, loaded.source === "builtin" ? "builtin" : await pluginHash(loaded.dir));
+      const derived = ManifestRecord.safeParse(plugin.manifest);
+      if (derived.success) found.push(plugin);
+      else problems.push({ name: plugin.name, dir: plugin.dir, problem: `its derived plugin.json is invalid: ${derived.error.issues.map(i => `${i.path.join(".")}: ${i.message}`).join("; ")}` });
     }
     const config = await loadConfig();
     for (const { root, source } of await pluginRoots(this.directory, this.trusted)) {
@@ -231,14 +234,15 @@ export class PluginHost {
   async tool(name: string, tool: string, input: Record<string, unknown>, caller: CallerInfo, signal: AbortSignal): Promise<unknown> {
     const plugin = await this.plugin(name);
     const label = plugin.label(tool, input);
-    if (label !== null) await this.view({ id: caller.callId, agent: caller.agent, tool, label, summary: null, failed: false, fold: [] });
+    const whole = plugin.shape === "manifest";
+    if (label !== null) await this.view({ id: caller.callId, agent: caller.agent, tool, label, whole, summary: null, failed: false, fold: [] });
     const ctx: ToolContext = {
       conversation: this.conversation, agent: caller.agent, role: caller.role, branch: caller.branch, cwd: caller.cwd, data: caller.data, trusted: caller.trusted,
       pluginSkills: caller.pluginSkills, guard: [], callId: caller.callId, signal, model: caller.model, provider: lazyProvider(this.conversation, caller.model), settings: null,
       runtime: runtimeFor(this.conversation, caller.agent, fileConfirm(this.conversation, caller.agent, signal)), links: this.links(name),
     };
     const run = await plugin.tool(tool, input, ctx);
-    if (run.view !== null) await this.view({ id: caller.callId, agent: caller.agent, tool, ...run.view, label: run.view.label ?? label });
+    if (run.view !== null) await this.view({ id: caller.callId, agent: caller.agent, tool, ...run.view, label: run.view.label ?? label, whole });
     return { content: run.content, ok: run.ok };
   }
 

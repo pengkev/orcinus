@@ -15,7 +15,8 @@ import type { ToolContext } from "../tools/registry";
 import { openTranscript } from "../transcript";
 import { renderParts } from "../blocks";
 import { hostPid, reloadHost, stopHost } from "./client";
-import { hostRegistry, memoryText, runPluginCommand, statusCounts, tabRows } from "./remote";
+import { hostRegistry, memoryText, runPluginCommand, statusCounts, tabAction, tabRows } from "./remote";
+import { definePlugin, defineUi, noHooks } from "../plugins/types";
 import { StoredViewRecord, type UiAsk } from "./protocol";
 import { viewsFile } from "./where";
 
@@ -82,7 +83,7 @@ describe("the plugin host", () => {
     expect(await run(orchestrator, "note", { action: "add", text: "ship on friday" }, ctx)).toBe("noted n1");
     expect(await run(orchestrator, "note", { action: "add", text: 7 }, context(c.id, "orchestrator", "orchestrator", home.path()))).toStartWith("refused: text");
     const views = readFileSync(viewsFile(c.id), "utf8").trim().split("\n").map(line => StoredViewRecord.parse(JSON.parse(line)));
-    expect(views.filter(v => v.id === ctx.callId).at(-1)).toEqual({ id: ctx.callId, agent: "orchestrator", tool: "note", label: "note(add: ship on friday)", summary: "noted n1", failed: false, fold: ["ship on friday"] });
+    expect(views.filter(v => v.id === ctx.callId).at(-1)).toEqual({ id: ctx.callId, agent: "orchestrator", tool: "note", label: "note(add: ship on friday)", whole: true, summary: "noted n1", failed: false, fold: ["ship on friday"] });
     expect(await beforeTool(orchestrator.hooks, "note", { action: "add", text: "x".repeat(300) }, async () => false)).toEqual({ action: "block", reason: "blocked by plugin example-host: a note is at most 200 characters" });
     expect(await beforeTool(orchestrator.hooks, "bash", { command: "ls" }, async () => false)).toEqual({ action: "run", input: { command: "ls" } });
 
@@ -107,6 +108,27 @@ describe("the plugin host", () => {
     const last = beat(c.id);
     await Bun.sleep(500);
     expect(beat(c.id)).toBe(last);
+  });
+
+  test("an old-shape ui.ts with multi-letter action keys, a long tab id and a pick dialog serves its tab, action and count through the host", async () => {
+    const shelf = definePlugin({ name: "shelf", description: "shelf", tools: [], prompt: [], skills: [], storage: [], hooks: noHooks(), guard: [], bundles: [], retention: [], provides: [], uses: [], emits: [], on: [], ui: "./ui.ts", background: null });
+    const ui = defineUi({
+      tabs: [{ id: "Shelf Items", title: "Shelf", chord: "s", rows: async () => [{ id: "a", name: "apple", status: "fresh", info: "", tone: "good" }], details: async row => [{ title: row.name, lines: ["on the shelf"] }],
+        actions: [{ key: "enter", label: "pick", run: async (row, host) => { const picked = await host.pick(`where does ${row?.id ?? "?"} go?`, ["left", "right"], { current: null, digits: true }); host.note(`picked ${String(picked)}`); } }] }],
+      counts: [{ id: "shelf", count: async () => 3, label: n => `${String(n)} on the shelf` }], commands: [], toolLines: {}, folds: {},
+    });
+    registerBuiltins([{ name: "shelf", dir: "/x/shelf", index: async () => ({ default: shelf }), ui: async () => ({ default: ui }), background: null }]);
+    await saveConfig({ plugins: ["shelf"] });
+    const c = await createConversation(home.path(), "shelf");
+    started.push(c.id);
+    const registry = settled(await hostRegistry(c.id));
+    expect(registry.plugins.filter(p => p.name === "shelf").map(p => [p.name, p.manifest.contributes.tabs.map(t => t.actions.map(a => a.key))])).toEqual([["shelf", [["enter"]]]]);
+    expect(await tabRows(c.id, "shelf", "Shelf Items")).toEqual([{ id: "a", name: "apple", status: "fresh", info: "", tone: "good" }]);
+    const asked: UiAsk[] = [];
+    await tabAction(c.id, "shelf", "Shelf Items", "enter", { id: "a", name: "apple", status: "fresh", info: "", tone: "good" }, async ask => { asked.push(ask); return ask.kind === "pick" ? 1 : null; });
+    expect(asked).toEqual([{ kind: "pick", title: "where does a go?", options: ["left", "right"], opts: { current: null, digits: true } }, { kind: "note", text: "picked 1" }]);
+    expect(await statusCounts(c.id)).toEqual([{ plugin: "shelf", id: "shelf", n: 3, text: "3 on the shelf" }]);
+    registerBuiltins([]);
   });
 
   test("activation is lazy: a ported plugin is not activated until its tool is called, and a hook filter keeps other tools away from it", async () => {

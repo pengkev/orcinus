@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { main } from "../cli/main";
@@ -19,6 +19,7 @@ import { setTrust } from "../core/trust";
 import { tempHome } from "../test/home";
 import { EXAMPLE, runnerPlugin } from "../test/plugins";
 import { App } from "./app";
+import { toolLabel } from "../core/toolview";
 import { type Key, type screens, selectionMarks, type Terminal } from "./components";
 import { pickHint, pickKey, pickRows, pickStart, type PickState } from "./pick";
 import { renderWork } from "./work";
@@ -141,6 +142,30 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       expect(t.text()).toContain("[Pins]");
       expect(t.text()).toContain("buy milk");
       a.stop();
+    });
+
+    test("a plugin.json plugin: /<plugin> <command> asks its own dialog, its status count and tab show the result, and its tool line comes from its label template", async () => {
+      registerBuiltins([]);
+      const dest = join(paths.plugins, "example-host");
+      mkdirSync(paths.plugins, { recursive: true });
+      cpSync(join(import.meta.dir, "../test/plugins/example-host"), dest, { recursive: true });
+      await saveConfig({ plugins: ["example-host"], approved: [`example-host@${await pluginHash(dest)}`] });
+      const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-manifest-")));
+      await t.type("/example-host add");
+      await t.press({ name: "enter" });
+      expect(await t.shows("note")).toContain("note");
+      await t.type("buy milk");
+      await t.press({ name: "enter" });
+      expect(await t.shows("noted n1")).toContain("noted n1");
+      await t.app.refresh();
+      expect(t.text()).toContain("1 note");
+      await t.press({ name: "a", ctrl: true });
+      await t.press({ name: "tab" });
+      expect(await t.shows("[Notes]")).toContain("buy milk");
+      expect(toolLabel("note", { action: "add", text: "buy milk" })).toBe("note(add: buy milk)");
+      expect(toolLabel("note", { action: "list" })).toBe("note(list)");
+      t.app.stop();
+      await saveConfig({ plugins: [], approved: [] });
     });
 
     test("a plugin tab action shows a block in the chat: it wakes the daemon, which appends it, and the chat draws it boxed", async () => {

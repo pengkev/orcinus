@@ -43,7 +43,7 @@ export const ToolResultRecord = z.union([z.string(), z.custom<Exclude<ToolResult
 export const ToolAnswerRecord = z.object({ content: ToolResultRecord, ok: z.boolean().nullable() });
 export type ToolAnswer = z.infer<typeof ToolAnswerRecord>;
 
-export const StoredViewRecord = z.object({ id: z.string(), agent: z.string(), tool: z.string(), label: z.string().nullable(), summary: z.string().nullable(), failed: z.boolean(), fold: z.array(z.string()) });
+export const StoredViewRecord = z.object({ id: z.string(), agent: z.string(), tool: z.string(), label: z.string().nullable(), whole: z.boolean().default(false), summary: z.string().nullable(), failed: z.boolean(), fold: z.array(z.string()) });
 export type StoredView = z.infer<typeof StoredViewRecord>;
 
 export function lines(onLine: (line: string) => void): (chunk: string) => void {

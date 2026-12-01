@@ -29,13 +29,6 @@ const ARGS: Record<string, (input: Input) => string> = {
   memory: (i) => oneLine(`${str(i.action)} ${Array.isArray(i.queries) ? i.queries.map(str).join(" | ") : Array.isArray(i.ids) ? i.ids.map(str).join(", ") : or(str(i.node), str(i.branch))}`),
 };
 
-const pluginLabels = new Map<string, (input: Input) => string>();
-const pluginSummaries = new Map<string, (outcome: { ok: boolean; text: string }) => { summary: string; failed: boolean }>();
-export function registerToolLine(name: string, label: (input: Input) => string, summary: (outcome: { ok: boolean; text: string }) => { summary: string; failed: boolean }): void {
-  pluginLabels.set(name, label);
-  pluginSummaries.set(name, summary);
-}
-
 export type ViewLookup = (id: string) => StoredView | undefined;
 let storedViews: ViewLookup = () => undefined;
 let labelTemplates = new Map<string, string[]>();
@@ -53,11 +46,15 @@ const templated = (name: string, input: Input): string | null => {
 };
 
 export const toolArgs = (name: string, input: unknown, id: string | null = null): string => {
-  const stored = storedView(id)?.label ?? templated(name, asInput(input));
-  return oneLine(plain(stored ?? (pluginLabels.get(name) ?? ARGS[name] ?? firstString)(asInput(input))));
+  const stored = storedView(id);
+  const label = stored !== undefined && !stored.whole ? stored.label : null;
+  return oneLine(plain(label ?? (ARGS[name] ?? firstString)(asInput(input))));
 };
 
 export function toolLabel(name: string, input: unknown, id: string | null = null): string {
+  const stored = storedView(id);
+  const whole = stored?.whole === true && stored.label !== null ? stored.label : stored === undefined || stored.label === null ? templated(name, asInput(input)) : null;
+  if (whole !== null) return oneLine(plain(whole));
   return oneLine(plain(`${display(name)}(${toolArgs(name, input, id)})`));
 }
 
@@ -107,8 +104,6 @@ const refused = (name: string, text: string) => REFUSING.has(name) && /^refused\
 export function toolSummary(name: string, outcome: Pick<ToolOutcome, "ok" | "text">, id: string | null = null): { summary: string; failed: boolean } {
   const stored = storedView(id);
   if (stored !== undefined && stored.summary !== null) return { summary: stored.summary, failed: stored.failed || !outcome.ok };
-  const own = pluginSummaries.get(name);
-  if (own !== undefined) return own(outcome);
   const ok = outcome.ok;
   const text = textLines(outcome.text);
   if (!ok || refused(name, text)) return { summary: or(oneLine(firstLine(text)), "error"), failed: true };
