@@ -171,7 +171,7 @@ async function pluginScope(args: string[], readOnly: boolean): Promise<Result<Sc
 }
 
 const namesInText = new Intl.ListFormat("en", { type: "conjunction" });
-const RESTART = "New agents load this now; a running chat keeps the plugin code, watchers and tabs it loaded until you run orca daemon stop --conversation <id> and reopen orca.\n";
+const RESTART = "New agents load this now; run orca reload [--conversation id] (or /reload) to load it into a running chat: its plugin code, watchers and tabs.\n";
 
 async function switches(names: string[], scope: Scope, state: "on" | "off" | null, out: Out): Promise<number> {
   const list = namesInText.format(names);

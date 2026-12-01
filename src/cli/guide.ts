@@ -17,7 +17,7 @@ export const USAGE = `orca [start] [folder]            open the TUI for a folder
   orca bubble <name|id> --dir <folder>  set a bubble's home folder (chats there see it first)
   ${BUBBLE_MERGE_USAGE}  merge memory, notebook, behavior, chats, plugins; keep <from> as a backup
   orca bubble remove <name|id>         remove a bubble no chat uses (e.g. a merge backup)
-  orca daemon stop [--conversation id]  shut down the chat's orchestrator daemon (a running chat reloads plugins after it and a reopen)
+  orca daemon stop [--conversation id]  shut down the chat's orchestrator daemon (to load changed plugins use orca reload instead)
   ${CHAT_COMMANDS}
   orca mcp [test|login|logout] [name]
   ${PLUGIN_USAGE}
@@ -32,15 +32,18 @@ export const USAGE = `orca [start] [folder]            open the TUI for a folder
 const GUIDANCE = `How to use it as an agent:
 
 - You run inside a conversation: $ORCA_CONVERSATION is its id, $ORCA_DATA its plugin data. Commands that take
-  --conversation default to it, so model, effort, fast, compact, rename, stop and daemon stop act on your own chat (the one the
+  --conversation default to it, so model, effort, fast, compact, rename, reload, stop and daemon stop act on your own chat (the one the
   user is looking at). Pass --conversation id for another one.
 - Scopes: plugin commands from an agent default to its conversation's bubble. Use --bubble <id> for another bubble and
   --global only when the user asks for a global change.
 - --yes approves a plugin's exact content without asking. Use it only for an install or update the user requested;
   group the plugins of one request in one enable. Verify every change with orca plugin list --json (or show --json).
 - After changing an installed plugin, run orca plugin update <name> [--from <folder>] --yes, never enable (enable also
-  turns it on). New agents load the new version at once; a running chat keeps what it loaded until it is restarted:
-  orca daemon stop --conversation id, then the user reopens orca.
+  turns it on). New agents load the new version at once; a running chat keeps what it loaded until orca reload.
+- Reloading plugins: after orca plugin update (or enable/disable), or when the user asks to refresh or reload plugins,
+  run orca reload. It is allowed on your own conversation: the daemon finishes the current turn (yours), restarts with
+  the installed plugins and the TUI follows by itself; the transcript, queued inbox, memory and running agents stay.
+  It answers "reloading after this turn" or "reloaded: N plugins (changed: ...)".
 - Read-only, safe any time: help, skill, version, list, bubbles, bubble merge --dry-run, spans, plugin list/show/check/help,
   plugin config without --set/--unset, mcp, mcp test, clean --preview, and model, effort, fast, accounts, mux or
   notifications without an argument (they list the choices, the current one marked *).
@@ -48,7 +51,7 @@ const GUIDANCE = `How to use it as an agent:
   clear-chat, msg, rename, bubble, bubble merge, trust/untrust, plugin enable/disable/inherit/update/new, plugin config
   --set/--unset, mcp login/logout. A running TUI shows a changed model, effort or account within a few seconds.
 - Never without an explicit request, and never on your own conversation: delete, bubble remove, daemon stop, kill, clean (without --preview),
-  pull, login. They end agents, remove data, replace the binary or open a browser sign-in.
+  pull, login (orca reload is the exception above: use it, not daemon stop, to load plugins). They end agents, remove data, replace the binary or open a browser sign-in.
 - Do not start the TUI (orca or orca start): it needs the user's terminal. orca -p runs a headless task and may
   spend model usage; use it only when asked.
 - Writing a plugin: load the orca-plugin skill.`;

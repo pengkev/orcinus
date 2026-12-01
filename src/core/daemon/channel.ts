@@ -7,11 +7,12 @@ import { lockOwner, pidAlive } from "../lock";
 import { OpenSpanRecord } from "../spans";
 import type { OpenSpan } from "../types";
 
-export type DaemonStatus = { pid: number; run: string; build: string; state: "idle" | "turn" | "stopped"; since: string; turns: number; error: string | null; contextTokens: number | null; phase: OpenSpan | null };
-export type Command = { id: string; kind: "cancel" | "compact" | "stop"; at: string };
+export type DaemonStatus = { pid: number; run: string; build: string; state: "idle" | "turn" | "stopped"; since: string; turns: number; error: string | null; contextTokens: number | null; phase: OpenSpan | null; plugins: Record<string, string> };
+export type Command = { id: string; kind: "cancel" | "compact" | "stop" | "reload"; at: string };
 const StatusRecord = z.object({ pid: z.number(), run: z.string(), build: z.string().default("unknown"), state: z.enum(["idle", "turn", "stopped"]), since: z.string(), turns: z.number(),
-  error: z.string().nullable(), contextTokens: z.number().nullable(), phase: OpenSpanRecord.nullable().default(null) });
-const CommandRecord = z.object({ id: z.string(), kind: z.enum(["cancel", "compact", "stop"]), at: z.string() });
+  error: z.string().nullable(), contextTokens: z.number().nullable(), phase: OpenSpanRecord.nullable().default(null),
+  plugins: z.record(z.string(), z.string()).default({}) });
+const CommandRecord = z.object({ id: z.string(), kind: z.enum(["cancel", "compact", "stop", "reload"]), at: z.string() });
 
 async function readRecord<T>(path: string, schema: z.ZodType<T>): Promise<T | null> {
   let text: string;
@@ -61,4 +62,29 @@ export async function takeCommands(conversation: string): Promise<Command[]> {
     await rm(file, { force: true });
   }
   return out;
+}
+
+const ReloadRecord = z.object({ plugins: z.record(z.string(), z.string()) });
+const reloadFile = (conversation: string): string => join(dir(conversation), "reload.json");
+
+export async function markReload(conversation: string, plugins: Record<string, string>): Promise<void> {
+  await writeAtomic(reloadFile(conversation), JSON.stringify({ plugins }));
+}
+
+export async function takeReload(conversation: string): Promise<Record<string, string> | null> {
+  const record = await readRecord(reloadFile(conversation), ReloadRecord);
+  await rm(reloadFile(conversation), { force: true });
+  return record === null ? null : record.plugins;
+}
+
+export function reloadSummary(before: Record<string, string>, after: Record<string, string>): string {
+  const changed = Object.keys(after).sort().flatMap(name => {
+    const was = before[name];
+    if (was === undefined) return [`${name} (new)`];
+    return was === after[name] ? [] : [name];
+  });
+  const gone = Object.keys(before).filter(name => after[name] === undefined).sort().map(name => `${name} (off)`);
+  const count = Object.keys(after).length;
+  const listed = [...changed, ...gone];
+  return `reloaded: ${count} plugin${count === 1 ? "" : "s"} (changed: ${listed.length === 0 ? "none" : listed.join(", ")})`;
 }

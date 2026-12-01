@@ -149,7 +149,16 @@ async function importModule(file: string): Promise<Result<unknown>> {
   } catch (error) { return fail(errorMessage(error)); }
 }
 
+const loadedDirs = new Set<string>();
+
+export async function forgetPluginModules(): Promise<void> {
+  const roots: string[] = [];
+  for (const dir of loadedDirs) roots.push(`${dir}/`, `${await realpath(dir).catch(() => dir)}/`);
+  for (const key of Object.keys(require.cache)) if (roots.some(root => key.startsWith(root))) Reflect.deleteProperty(require.cache, key);
+}
+
 async function loadFolder(dir: string, name: string, source: PluginSource): Promise<Result<LoadedPlugin>> {
+  loadedDirs.add(dir);
   const module = await importModule(join(dir, "index.ts"));
   if (!module.ok) return module;
   const plugin = validatePlugin(moduleDefault(module.data), name);

@@ -14,7 +14,7 @@ import { COMMANDS, command as coreCommand, readViewClear, rejectsArguments, type
 import { readInputHistory, recordInput, remember } from "../core/input-history";
 import { pending } from "../core/inbox";
 import { enabledNames } from "../core/plugins/enable";
-import { availablePlugins } from "../core/plugins/loader";
+import { availablePlugins, forgetPluginModules } from "../core/plugins/loader";
 import type { Attach, Emit, Fold, PickOptions, Row, Section, Tab, UiHost } from "../core/plugins/types";
 import { bubblesFor, createBubble, ensureBubble, joinBubble, leaveBubbles, readBubble, setBubblePlugin } from "../core/bubbles";
 import { runners, stopAgent, stopAgents } from "../core/runner/runtime";
@@ -111,6 +111,7 @@ export class App {
   private quitting = false;
   private noBubble = false;
   private activePlugins: string[] = [];
+  private pluginSet: string | null = null;
   private pluginsPage: { plugins: Awaited<ReturnType<typeof availablePlugins>>; enabled: string[] } | null = null;
   private openTabs: { id: string; name: string; busy: boolean }[] = [];
   private bubbles: Awaited<ReturnType<typeof bubbleEntries>> = { entries: [], loose: [] };
@@ -197,6 +198,7 @@ export class App {
     else known.name = conversation.name;
     this.current = { conversation, transcript: openTranscript(paths.transcript(conversation.id, "orchestrator")) };
     this.head = "unset";
+    this.pluginSet = null;
     this.events = [];
     this.liveTurn = -1;
     this.page = null;
@@ -226,6 +228,7 @@ export class App {
       this.alerts.notices(this.chat(), pluginNotices(all, this.activePlugins));
     }
     this.status = await readStatus(id);
+    await this.followPlugins(id);
     const turnError = this.status?.error ?? null;
     if (turnError !== null && turnError !== this.shownError) this.flash(`last turn failed: ${turnError}`, true);
     this.shownError = turnError;
@@ -248,6 +251,23 @@ export class App {
       await this.slow(pid);
     }
     this.draw();
+  }
+
+  private async followPlugins(id: string): Promise<void> {
+    const status = this.status;
+    if (status === null || status.state === "stopped") return;
+    const set = JSON.stringify(Object.entries(status.plugins).sort(([a], [b]) => a.localeCompare(b)));
+    const seen = this.pluginSet;
+    this.pluginSet = set;
+    if (seen === null || seen === set) return;
+    await forgetPluginModules();
+    const loaded = await loadUis(id);
+    if (this.conversation.id !== id) return;
+    this.uis = loaded.uis;
+    this.folds = loaded.folds;
+    this.activePlugins = loaded.active;
+    this.head = "unset";
+    this.flash(loaded.problems.length > 0 ? `plugins reloaded; ${loaded.problems.join("; ")}` : "plugins reloaded");
   }
 
   private async slow(pid: number | null): Promise<void> {
