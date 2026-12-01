@@ -22,6 +22,7 @@ export type HostPlugin = {
   shape: "manifest" | "legacy";
   manifest: Manifest;
   problems: () => string[];
+  active: () => boolean;
   label: (tool: string, input: Record<string, unknown>) => string | null;
   tool: (tool: string, input: Record<string, unknown>, ctx: ToolContext) => Promise<ToolRun>;
   before: (call: ToolCallInfo, ctx: PluginContext) => Promise<BeforeToolResult>;
@@ -47,7 +48,7 @@ export type HostPlugin = {
 
 export const RegistryPluginRecord = z.object({
   name: z.string(), dir: z.string(), source: z.enum(["builtin", "user", "repo"]), hash: z.string(), shape: z.enum(["manifest", "legacy"]),
-  manifest: ManifestRecord, problems: z.array(z.string()),
+  manifest: ManifestRecord, problems: z.array(z.string()), active: z.boolean(),
 });
 export type RegistryPlugin = z.infer<typeof RegistryPluginRecord>;
 export const RegistryRecord = z.object({
@@ -57,5 +58,5 @@ export const RegistryRecord = z.object({
 export type Registry = z.infer<typeof RegistryRecord>;
 
 export const registryPlugin = (plugin: HostPlugin): RegistryPlugin => ({
-  name: plugin.name, dir: plugin.dir, source: plugin.source, hash: plugin.hash, shape: plugin.shape, manifest: plugin.manifest, problems: plugin.problems(),
+  name: plugin.name, dir: plugin.dir, source: plugin.source, hash: plugin.hash, shape: plugin.shape, manifest: plugin.manifest, problems: plugin.problems(), active: plugin.active(),
 });

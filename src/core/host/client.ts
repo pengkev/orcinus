@@ -156,7 +156,7 @@ async function stopInProcess(conversation: string): Promise<void> {
   await started.data.release();
 }
 
-function spawnHost(conversation: string): Result<null> {
+function spawnHost(conversation: string): Result<{ exited: () => boolean }> {
   try {
     mkdirSync(paths.logs(conversation), { recursive: true, mode: 0o700 });
     const fd = openSync(join(paths.logs(conversation), "host.log"), "a");
@@ -165,7 +165,7 @@ function spawnHost(conversation: string): Result<null> {
     const proc = Bun.spawn([...selfCommand(), "host", "--conversation", conversation], { cwd: paths.root, env, stdin: "ignore", stdout: fd, stderr: fd, detached: true });
     proc.unref();
     closeSync(fd);
-    return ok(null);
+    return ok({ exited: () => proc.exitCode !== null || proc.signalCode !== null });
   } catch (error) { return fail(errorMessage(error)); }
 }
 
@@ -187,6 +187,7 @@ export async function ensureHost(conversation: string): Promise<Result<string>> 
       const probe = await open(path, `probe\0${conversation}`);
       if (probe.ok) { probe.data.close(); return ok(path); }
     }
+    if (spawned.data.exited() && !await hostAlive(conversation)) break;
     await Bun.sleep(50);
   }
   return fail(`plugin host unavailable: it did not start; see ${join(paths.logs(conversation), "host.log")}`);

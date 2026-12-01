@@ -1,6 +1,11 @@
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { Provider } from "../../api";
-import { paths, type Result } from "../../config";
+import { ok, paths, type Result } from "../../config";
+import { readConversation } from "../conversations";
+import { manifestPlugin } from "../host/activate";
+import { readManifest } from "../host/manifest";
+import type { HostPlugin } from "../host/plugin";
+import { backgroundContext } from "./context";
 import { pluginData } from "../bubbles";
 import type { Runtime, ToolContext } from "../tools/registry";
 import { linksFor } from "./context";
@@ -72,4 +77,16 @@ export function present<T>(value: T | null | undefined, what: string): T {
 export function unwrap<T>(result: Result<T>): T {
   if (!result.ok) throw new Error(result.error);
   return result.data;
+}
+
+export async function loadManifestPlugin(dir: string, conversation: string): Promise<Result<HostPlugin>> {
+  const name = basename(dir);
+  const manifest = await readManifest(dir, name);
+  if (!manifest.ok) return manifest;
+  const directory = (await readConversation(conversation))?.directory ?? dir;
+  return ok(await manifestPlugin(dir, manifest.data, "user", "test", {
+    conversation, directory, log: text => { process.stderr.write(text); },
+    send: async () => ok([]),
+    background: plugin => backgroundContext(conversation, plugin, directory, noLinks),
+  }));
 }

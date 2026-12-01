@@ -1,0 +1,45 @@
+{
+  "name": "example-host",
+  "version": "1.0.0",
+  "description": "Notes: short notes agents keep for the conversation (a worked example of every plugin.json section).",
+  "main": "main.ts",
+  "contributes": {
+    "tools": [{
+      "name": "note",
+      "roles": ["orchestrator", "worker"],
+      "description": "Keep a short note for this conversation, list the notes, or drop one by id.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "action": { "type": "string", "enum": ["add", "list", "drop"] },
+          "text": { "type": "string" },
+          "id": { "type": "string" }
+        },
+        "required": ["action"]
+      },
+      "parallel": { "action": ["list"] },
+      "view": { "label": ["note({action}: {text})", "note({action} {id})", "note({action})"], "fold": { "one": "{n} note", "many": "{n} notes", "opens": "notes" } }
+    }],
+    "prompt": [{ "role": "orchestrator", "text": "Keep decisions the user will want to find again with the note tool." }],
+    "skills": ["skills/notes"],
+    "storage": [{ "scope": "conversation", "about": "example-host/notes.json: the notes; example-host/beat: the timer's last tick" }],
+    "hooks": [{ "event": "core/tool.before", "tools": ["note"], "roles": null }],
+    "events": {
+      "example-host/noted": {
+        "about": "a note was added: { id, text, by, total }",
+        "payload": { "type": "object", "properties": { "id": { "type": "string" }, "text": { "type": "string" }, "by": { "type": "string" }, "total": { "type": "integer", "minimum": 1 } }, "required": ["id", "text", "by", "total"] },
+        "box": true
+      }
+    },
+    "hears": ["core/agent.reported"],
+    "commands": [
+      { "name": "drop", "description": "drop a note by id", "args": [{ "name": "id", "type": "string" }], "confirm": "drop note {id}?" },
+      { "name": "add", "description": "add a note: /example-host add <text>", "args": [{ "name": "text", "type": "rest" }] }
+    ],
+    "tabs": [{ "id": "notes", "title": "Notes", "chord": null, "actions": [{ "key": "d", "label": "drop", "command": "drop", "args": ["{row}"] }] }],
+    "status": [{ "id": "notes", "one": "{n} note", "many": "{n} notes" }],
+    "memory": { "title": "Notes" },
+    "retention": [{ "tab": "notes", "archiveAfterDays": null, "purgeAfterDays": 30 }]
+  },
+  "activation": ["onStart"]
+}

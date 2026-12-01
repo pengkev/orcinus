@@ -226,6 +226,7 @@ export async function manifestPlugin(dir: string, manifest: Manifest, source: Pl
   return {
     name, dir, source, hash, shape: "manifest", manifest,
     problems: () => problems,
+    active: () => activation !== null,
     label: (tool, input) => firstTemplate(c.tools.find(t => t.name === tool)?.view?.label ?? [], input),
     async tool(tool, input, ctx) {
       const entry = c.tools.find(t => t.name === tool);

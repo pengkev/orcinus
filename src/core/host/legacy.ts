@@ -43,6 +43,7 @@ export async function legacyPlugin(loaded: LoadedPlugin, hash: string): Promise<
   return {
     name: p.name, dir: loaded.dir, source: loaded.source, hash, shape: "legacy", manifest,
     problems: () => problems,
+    active: () => true,
     label: (name, input) => {
       const line = ui?.toolLines[name];
       if (line === undefined) return null;
