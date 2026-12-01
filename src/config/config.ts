@@ -10,10 +10,12 @@ export type Runner = "plain" | string;
 
 export type Config = {
   model: string;
+  workerModel: string;
   modelTransport: "chat" | "subscription";
   apiBaseUrl: string;
   apiKeyEnv: string;
   modelContextTokens: number;
+  workerContextTokens: number;
   modelOutputTokens: number;
   account: string;
   openaiAccount: string;
@@ -32,10 +34,12 @@ export type Config = {
 
 export const defaults: Config = {
   model: "gpt-4.1",
+  workerModel: "",
   modelTransport: "chat",
   apiBaseUrl: "",
   apiKeyEnv: "",
   modelContextTokens: 0,
+  workerContextTokens: 0,
   modelOutputTokens: 8192,
   account: "",
   openaiAccount: "",
@@ -65,10 +69,12 @@ export function parseConfig(raw: Record<string, unknown>): Config {
   const modelTransport = raw.modelTransport === "subscription" ? "subscription" : "chat";
   return {
     model: text(raw.model, modelTransport === "subscription" ? "claude-sonnet-5-5" : defaults.model),
+    workerModel: text(raw.workerModel, defaults.workerModel).trim(),
     modelTransport,
     apiBaseUrl: text(raw.apiBaseUrl, defaults.apiBaseUrl),
     apiKeyEnv: text(raw.apiKeyEnv, defaults.apiKeyEnv),
     modelContextTokens: integer(raw.modelContextTokens, 0, Number.MAX_SAFE_INTEGER, defaults.modelContextTokens),
+    workerContextTokens: integer(raw.workerContextTokens, 0, Number.MAX_SAFE_INTEGER, defaults.workerContextTokens),
     modelOutputTokens: integer(raw.modelOutputTokens, 1, Number.MAX_SAFE_INTEGER, defaults.modelOutputTokens),
     account: text(raw.account, defaults.account),
     openaiAccount: text(raw.openaiAccount, defaults.openaiAccount),

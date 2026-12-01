@@ -14,7 +14,7 @@ import { backgroundContext } from "./plugins/context";
 import type { Runtime } from "./tools/registry";
 import { openTranscript, type Transcript } from "./transcript";
 import { trustState } from "./trust";
-import type { AgentEvent } from "./types";
+import type { AgentEvent, Role } from "./types";
 import { scriptedProvider } from "./scripted";
 import { ensureBuiltinSkills } from "./builtin-skills";
 import { spanRecorder, type Spans } from "./spans";
@@ -38,17 +38,20 @@ export type SessionInput = {
 
 export type Session = { assembled: Assembled; transcript: Transcript; run: () => Promise<RunResult>; rolling: RollingCompactor | null };
 
-export async function resolveModel(conversation: string, override: string | null): Promise<Result<Resolved>> {
+export async function resolveModel(conversation: string, override: string | null, role: Role = "orchestrator"): Promise<Result<Resolved>> {
   const config = await loadConfig();
   const meta = await readConversation(conversation);
-  const model = override ?? meta?.model ?? config.model;
+  const workerModel = role === "worker" && config.workerModel !== "" ? config.workerModel : null;
+  const model = override ?? workerModel ?? meta?.model ?? config.model;
   const scripted = process.env.ORCA_SCRIPTED;
   if (scripted !== undefined && scripted.length > 0) return ok({ model, provider: scriptedProvider(scripted), settings: null, contextLimit: null });
   const provider = await modelProvider(model, config);
   if (!provider.ok) return provider;
-  const contextLimit = config.modelContextTokens > 0 ? config.modelContextTokens : null;
+  const configuredLimit = workerModel === null ? config.modelContextTokens : config.workerContextTokens;
+  const contextLimit = configuredLimit > 0 ? configuredLimit : null;
   if (config.modelTransport === "chat") return ok({ model, provider: provider.data, settings: null, contextLimit });
-  const effort = meta?.effort ?? null, fast = meta?.fast ?? false;
+  const effort = workerModel === null ? meta?.effort ?? null : null;
+  const fast = workerModel === null && meta?.fast === true;
   const unsure = contextWindow({}, model).estimated || (effort !== null && !knownEfforts(model).includes(effort)) || fast;
   await learnCatalog(model, provider.data, unsure);
   return ok({ model, provider: provider.data, settings: requestSettings(model, effort, fast), contextLimit: contextLimit ?? modelContextLimit(model) ?? null });
@@ -117,7 +120,7 @@ async function assembleSession(input: SessionInput, spans: Spans): Promise<Resul
     }
     rolling = new RollingCompactor(input.conversation, transcript, { small: config.smallSummaries, triggerTokens: null, tailTokens: null, sections });
   }
-  const resolve = input.resolve ?? (() => resolveModel(input.conversation, input.model));
+  const resolve = input.resolve ?? (() => resolveModel(input.conversation, input.model, assembled.bundle.role));
   const resolved = await resolve();
   if (!resolved.ok) return resolved;
   const first = resolved.data;

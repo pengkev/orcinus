@@ -13,7 +13,7 @@ import { removeConversation } from "./lifecycle";
 import { definePlugin, noHooks, registerBuiltins } from "./plugins";
 import { archiveDue, purgeExpired } from "./retention";
 import { isRepository, pruneWorktrees } from "./runner/worktree";
-import { requestSettings } from "./session";
+import { requestSettings, resolveModel } from "./session";
 import { effortChoices, fastChoices, recentModels, setEffort, setFast, setModel } from "./settings";
 import { archiveItems, restoreItems, shelfEntry } from "./shelf";
 import { setTrust, trustState } from "./trust";
@@ -32,6 +32,21 @@ describe("conversation records", () => {
 describe("a chat's model, effort and fast mode", () => {
   const home = tempHome("settings");
 
+  test("workers use their configured model and context independently of the conversation model", async () => {
+    const chat = await createConversation(home.path(), null);
+    await setModel(chat, "planner");
+    await saveConfig({ modelTransport: "chat", apiBaseUrl: "http://localhost:1234/v1",
+      workerModel: "worker", modelContextTokens: 1_000_000, workerContextTokens: 262_144 });
+    const planner = await resolveModel(chat.id, null);
+    const worker = await resolveModel(chat.id, null, "worker");
+    const override = await resolveModel(chat.id, "explicit", "worker");
+    expect(planner).toMatchObject({ ok: true, data: { model: "planner", contextLimit: 1_000_000 } });
+    expect(worker).toMatchObject({ ok: true, data: { model: "worker", contextLimit: 262_144 } });
+    expect(override).toMatchObject({ ok: true, data: { model: "explicit" } });
+    await saveConfig({ workerModel: "" });
+    expect(await resolveModel(chat.id, null, "worker")).toMatchObject({ ok: true, data: { model: "planner", contextLimit: 1_000_000 } });
+  });
+
   test("choices mark the chat's current value, default when nothing is saved", () => {
     expect(effortChoices("claude-opus-5-5", null).filter(c => c.current).map(c => c.value)).toEqual(["default"]);
     expect(effortChoices("claude-opus-5-5", "high").filter(c => c.current).map(c => c.value)).toEqual(["high"]);
@@ -40,6 +55,7 @@ describe("a chat's model, effort and fast mode", () => {
   });
 
   test("switching model keeps the effort and fast mode it supports and drops the rest", async () => {
+    await saveConfig({ modelTransport: "subscription" });
     const chat = await createConversation(home.path(), null);
     const effort = await setEffort({ ...chat, model: "claude-opus-5-5" }, "xhigh");
     if (!effort.ok) throw new Error(effort.error);

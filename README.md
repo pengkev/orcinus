@@ -40,6 +40,8 @@ Use a model and server that support streaming Chat Completions and function call
 
 The hosted URLs above select their corresponding environment variable automatically. Set `apiKeyEnv` to the **name** of a different environment variable for custom authenticated endpoints. For shell-based configuration, `OPENAI_BASE_URL` is used when `apiBaseUrl` is empty and can be paired with `OPENAI_API_KEY`. Put the key value in your shell environment and keep only the variable name in `config.toml`. Start a fresh Orca process and conversation daemon after changing environment variables.
 
+Set `workerModel` to give worker agents a separate model on the same endpoint. Set `workerContextTokens` for its context window. Without a worker model, workers inherit the conversation model.
+
 ### Subscription accounts
 
 Set `modelTransport = "subscription"` in the same file and choose a model available to your subscription. Claude model IDs use the Claude Code subscription path. OpenAI model IDs use the Codex subscription path. Sign in with `orca login anthropic` or `orca login openai`. Subscription-native effort, fast mode, and web search are available through these paths.
