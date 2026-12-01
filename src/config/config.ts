@@ -10,6 +10,11 @@ export type Runner = "plain" | string;
 
 export type Config = {
   model: string;
+  modelTransport: "chat" | "subscription";
+  apiBaseUrl: string;
+  apiKeyEnv: string;
+  modelContextTokens: number;
+  modelOutputTokens: number;
   account: string;
   openaiAccount: string;
   anthropicPromptCache: boolean;
@@ -26,7 +31,12 @@ export type Config = {
 };
 
 export const defaults: Config = {
-  model: "claude-sonnet-5-5",
+  model: "gpt-4.1",
+  modelTransport: "chat",
+  apiBaseUrl: "",
+  apiKeyEnv: "",
+  modelContextTokens: 0,
+  modelOutputTokens: 8192,
   account: "",
   openaiAccount: "",
   anthropicPromptCache: true,
@@ -52,8 +62,14 @@ const text = (value: unknown, fallback: string): string => typeof value === "str
 const flag = (value: unknown, fallback: boolean): boolean => typeof value === "boolean" ? value : fallback;
 
 export function parseConfig(raw: Record<string, unknown>): Config {
+  const modelTransport = raw.modelTransport === "subscription" ? "subscription" : "chat";
   return {
-    model: text(raw.model, defaults.model),
+    model: text(raw.model, modelTransport === "subscription" ? "claude-sonnet-5-5" : defaults.model),
+    modelTransport,
+    apiBaseUrl: text(raw.apiBaseUrl, defaults.apiBaseUrl),
+    apiKeyEnv: text(raw.apiKeyEnv, defaults.apiKeyEnv),
+    modelContextTokens: integer(raw.modelContextTokens, 0, Number.MAX_SAFE_INTEGER, defaults.modelContextTokens),
+    modelOutputTokens: integer(raw.modelOutputTokens, 1, Number.MAX_SAFE_INTEGER, defaults.modelOutputTokens),
     account: text(raw.account, defaults.account),
     openaiAccount: text(raw.openaiAccount, defaults.openaiAccount),
     anthropicPromptCache: flag(raw.anthropicPromptCache, defaults.anthropicPromptCache),

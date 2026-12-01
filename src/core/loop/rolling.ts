@@ -113,7 +113,9 @@ export class RollingCompactor {
       timer.unref();
     };
     arm();
-    const small = this.options.small ? smallModel(providerFor(b.window.model)) : null;
+    const small = this.options.small
+      ? b.provider.summaryModel === undefined ? smallModel(providerFor(b.window.model)) : b.provider.summaryModel
+      : null;
     job.promise = summarizeOlder(messages.slice(carried ? 1 : 0, cut), abort.signal,
       { model: b.window.model, small, provider: b.provider, contextLimit: b.window.contextLimit },
       { conversation: this.conversation, previous, onRequest: arm, onRepair: reason => { b.notice(`summary rejected (${reason}); retrying once…`); } })

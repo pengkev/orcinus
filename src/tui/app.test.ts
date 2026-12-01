@@ -101,7 +101,7 @@ describe("the app", () => {
     });
 
     test("/effort and /fast open v1's menus: the current choice marked and selected, Enter saves it for the chat and the header shows it", async () => {
-      await saveConfig({ model: "claude-opus-5-5" });
+      await saveConfig({ model: "claude-opus-5-5", modelTransport: "subscription" });
       const t = await app(home.path());
       await t.type("/effort");
       await t.press({ name: "enter" });
@@ -128,7 +128,7 @@ describe("the app", () => {
       await t.type("/effort turbo");
       await t.press({ name: "enter" });
       expect(await t.shows("unsupported")).toContain("effort turbo is unsupported for claude-opus-5-5");
-      await saveConfig({ model: "claude-sonnet-5-5" });
+      await saveConfig({ model: "claude-sonnet-5-5", modelTransport: "chat" });
     });
 
     test("/login offers the providers and waits for the browser sign-in, Esc cancels it; with no accounts /accounts says so", async () => {
@@ -252,7 +252,7 @@ describe("the app", () => {
     });
 
     test("a model, effort or fast change made through the CLI shows in a running TUI's header on its next poll", async () => {
-      await saveConfig({ model: "claude-opus-5-5" });
+      await saveConfig({ model: "claude-opus-5-5", modelTransport: "subscription" });
       const t = await app(home.path());
       const id = t.app.conversationId();
       const header = (): string => { const s = t.screen(); return s !== null && s.kind === "chat" ? s.header?.account ?? "" : ""; };
@@ -266,7 +266,7 @@ describe("the app", () => {
       await t.app.poll();
       expect(header()).toContain("claude-opus-5-5 · high · fast");
       expect(t.app["conversation"].effort).toBe("high");
-      await saveConfig({ model: "claude-sonnet-5-5" });
+      await saveConfig({ model: "claude-sonnet-5-5", modelTransport: "chat" });
       t.app.stop();
     });
 

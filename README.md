@@ -17,12 +17,32 @@ Orca is a multi-agent harness focused on managing scope. You talk to an orchestr
 curl -fsSL https://raw.githubusercontent.com/wabarurse/orca/main/install.sh | sh
 ```
 
-## Log in
+## Connect a model
 
-```sh
-orca login anthropic
-orca login openai
+Orca uses the OpenAI-compatible Chat Completions API by default. Set `OPENAI_API_KEY` in your environment and run `orca` to use OpenAI with the default model, `gpt-4.1`.
+
+For another deployment, edit `~/.orca/config.toml` (or `$ORCA_HOME/config.toml`). Set `apiBaseUrl` and `model` to the base URL and model ID your deployment provides.
+
+| Deployment | `apiBaseUrl` | Key environment variable |
+| --- | --- | --- |
+| OpenAI | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
+| OpenRouter | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
+| Anthropic's compatibility API | `https://api.anthropic.com/v1` | `ANTHROPIC_API_KEY` |
+| Local server, for example Ollama | `http://localhost:11434/v1` | Optional |
+
+```toml
+apiBaseUrl = "http://localhost:11434/v1"
+model = "your-local-model-id"
+modelContextTokens = 32768
 ```
+
+Use a model and server that support streaming Chat Completions and function calling for agent tools. Set `modelContextTokens` to the context size configured on your server. The API route caps each response at 8,192 tokens by default. Set `modelOutputTokens` to adjust that cap to your deployment. Use `/model <id>` to change a conversation's model or `/model` to browse models when the server exposes a model list.
+
+The hosted URLs above select their corresponding environment variable automatically. Set `apiKeyEnv` to the **name** of a different environment variable for custom authenticated endpoints. For shell-based configuration, `OPENAI_BASE_URL` is used when `apiBaseUrl` is empty and can be paired with `OPENAI_API_KEY`. Put the key value in your shell environment and keep only the variable name in `config.toml`. Start a fresh Orca process and conversation daemon after changing environment variables.
+
+### Subscription accounts
+
+Set `modelTransport = "subscription"` in the same file and choose a model available to your subscription. Claude model IDs use the Claude Code subscription path. OpenAI model IDs use the Codex subscription path. Sign in with `orca login anthropic` or `orca login openai`. Subscription-native effort, fast mode, and web search are available through these paths.
 
 ## Then
 

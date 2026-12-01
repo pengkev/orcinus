@@ -17,7 +17,9 @@ Rules:
   `ok`/`fail`) instead of throwing. The gate is `tsc --noEmit && eslint . --max-warnings 0 && bun test`; never
   weaken `tsconfig.json`, `eslint.config.ts` or the `package.json` scripts to pass it.
 - `typescript` is aliased to TypeScript 6 (`@typescript/typescript6`) so `tsc` and typescript-eslint share it.
-- Layers point down: config < api < core < tui · cli. No plugin lives in this repository: plugins are the user's,
+- Layers point down: config < api < core < tui · cli. Model routing lives in `src/api/account.ts`. Chat Completions
+  is the default transport via `src/api/chat.ts`; subscription adapters are available via `modelTransport = "subscription"`.
+  No plugin lives in this repository: plugins are the user's,
   in `~/.orca/plugins/` (or a trusted folder's `.orca/plugins/`), and import orca only through `orca/plugin`
   (`src/core/plugins/api.ts`, provided at load by `src/core/plugins/modules.ts`; `orca2/plugin` and
   `orca2/plugin/testing` stay registered there as deprecated aliases for plugins written for orca2). What a plugin
@@ -35,7 +37,7 @@ From a checkout:
 ```bash
 bun install
 bun run install:local                  # build dist/orca and install ~/.local/bin/orca
-bun src/cli/main.ts login anthropic    # or openai; --import copies an existing Claude Code / Codex login
+bun src/cli/main.ts login anthropic    # optional subscription sign-in; --import copies an existing login
 bun src/cli/main.ts                    # TUI for the current folder's conversation (bun run dev)
 bun src/cli/main.ts -p "task" --json   # headless: every event as JSON lines
 bun run check && bun run lint && bun test

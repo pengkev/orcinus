@@ -2,7 +2,7 @@ import { basename } from "node:path";
 import { readFile } from "node:fs/promises";
 import { saveViewer, viewerHere } from "../core/viewer";
 import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../config";
-import { contextWindow } from "../api/model";
+import { contextWindow, providerFor } from "../api/model";
 import { answerConfirm, pendingConfirms, type Confirm } from "../core/confirm";
 import { createConversation, listConversations, readConversation, type Conversation } from "../core/conversations";
 import { daemonPid, readStatus, type DaemonStatus } from "../core/daemon/channel";
@@ -103,6 +103,7 @@ export class App {
   private model = "";
   private learning = new Set<string>();
   private settings = "";
+  private contextLimit: number | undefined;
   private timer: ReturnType<typeof setInterval> | null = null;
   private frame: ReturnType<typeof setInterval> | null = null;
   private lastSlow = 0;
@@ -290,11 +291,14 @@ export class App {
     }
     this.alerts.configure(config.notifications, config.notificationChannel);
     this.model = meta?.model ?? config.model;
-    this.learn(this.model);
-    this.settings = settingsLabel(meta);
+    if (config.modelTransport === "subscription") this.learn(this.model);
+    this.settings = config.modelTransport === "subscription" ? settingsLabel(meta) : "";
+    this.contextLimit = config.modelContextTokens > 0 ? config.modelContextTokens : undefined;
     this.bubbleName = bubbleName;
     this.noBubble = meta?.noBubble === true;
-    this.account = this.model.startsWith("claude") ? `anthropic:${config.account.length > 0 ? config.account : "default"}` : `openai:${config.openaiAccount.length > 0 ? config.openaiAccount : "default"}`;
+    const name = providerFor(this.model);
+    const profile = name === "anthropic" ? config.account : config.openaiAccount;
+    this.account = config.modelTransport === "chat" ? "chat API" : `${name}:${profile !== "" ? profile : "default"}`;
   }
 
   private async answerConfirms(): Promise<void> {
@@ -889,7 +893,7 @@ export class App {
     footer.push(...box.rows);
     const fin = this.cached.length === 0 && this.queued.length === 0 && !this.busy ? null : { time: this.deps.now(), active: this.busy };
     const header: screens.ScreenHeader = { tabs: this.openTabs.map(tab => ({ label: tab.name, active: tab.id === this.conversation.id, busy: tab.id === this.conversation.id ? this.busy : tab.busy })), bubble: this.noBubble ? "no bubble" : this.bubbleName === null ? null : `bubble ${this.bubbleName}`,
-      account: this.account.length > 0 ? `${this.account} · ${this.model}${this.settings}${contextLine(this.status?.contextTokens ?? null, this.model)}` : null, details: [this.conversation.directory], fin };
+      account: this.account.length > 0 ? `${this.account} · ${this.model}${this.settings}${contextLine(this.status?.contextTokens ?? null, this.model, this.contextLimit)}` : null, details: [this.conversation.directory], fin };
     const sent = this.busy ? [] : this.queued.map(m => userItem(m.text, `sent-${m.id}`, { cols, open: this.open }));
     t.show({ kind: "chat", header, items: [...this.cached, ...sent], tail: tail(this.events, this.lastText, cols, this.deps.now(), this.busy, this.waiting),
       welcome: whaleRows(cols, t.rows - HEADER_ROWS - footer.length), footer, cursor });
@@ -914,8 +918,8 @@ export function pluginNotices(entries: Entry[], plugins: string[]): Notice[] {
   return entries.flatMap(entry => entry.type === "message" ? entry.inbox.filter(m => from.has(m.from)).map(m => ({ id: m.id, from: m.from, text: m.text })) : []);
 }
 
-export function contextLine(used: number | null, model: string): string {
-  const window = contextWindow({}, model);
+export function contextLine(used: number | null, model: string, limit?: number): string {
+  const window = contextWindow(limit === undefined ? {} : { contextLimit: limit }, model);
   return ` · ctx ${used === null ? "-" : tokens(used)}/${window.estimated ? "~" : ""}${tokens(window.limit)}`;
 }
 

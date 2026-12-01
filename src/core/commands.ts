@@ -90,9 +90,10 @@ async function loginCommand(args: string[], ctx: CommandContext): Promise<Result
   const signed = await signIn(request.data, { write: ctx.write, openBrowser: ctx.openBrowser, ...(ctx.signal === null ? {} : { signal: ctx.signal }) });
   if (!signed.ok) return signed;
   const conversation = await ctx.conversation();
-  if (!conversation.ok) {
+  const config = await loadConfig();
+  if (!conversation.ok || config.modelTransport === "chat") {
     await saveConfig(provider === "anthropic" ? { account: profile === "default" ? "" : profile } : { openaiAccount: profile === "default" ? "" : profile });
-    return ok(`${id} signed in`);
+    return ok(config.modelTransport === "chat" ? `${id} signed in; set modelTransport = "subscription" in config.toml to use it` : `${id} signed in`);
   }
   const account: Account | undefined = (await accounts()).find(a => a.provider === provider && a.profile === profile);
   if (account === undefined || !account.ok) return fail(`signed in to ${id}, but it does not show as signed in yet`);
@@ -124,16 +125,18 @@ export const COMMANDS: CoreCommand[] = [
   { name: "model", args: "[model]", description: "switch the chat's model", scoped: true, run: setModelCommand,
     ask: pick(withConversation(async conversation => {
       const offered = await modelChoices(await modelOf(conversation));
-      return offered.ok ? ok({ title: "switch model   (/accounts for another provider)", choices: offered.data }) : offered;
+      return offered.ok ? ok({ title: "switch model   (/model <id> sets directly)", choices: offered.data }) : offered;
     })) },
   { name: "effort", args: "[level|default]", description: "set the reasoning effort for the chat's model", scoped: true, run: effortCommand,
     ask: pick(withConversation(async conversation => {
+      if ((await loadConfig()).modelTransport === "chat") return fail("effort overrides require modelTransport = \"subscription\"");
       const model = await modelOf(conversation);
       await learnModel(model);
       return ok({ title: `effort for ${model}   (/effort <level|default> sets directly)`, choices: effortChoices(model, conversation.effort) });
     })) },
   { name: "fast", args: "[on|off]", description: "turn fast mode on or off for the chat's model", scoped: true, run: fastCommand,
     ask: pick(withConversation(async conversation => {
+      if ((await loadConfig()).modelTransport === "chat") return fail("fast mode requires modelTransport = \"subscription\"");
       const model = await modelOf(conversation);
       await learnModel(model);
       return ok({ title: `fast mode for ${model}   (/fast on|off sets directly)`, choices: fastChoices(conversation.fast).map(c => ({ ...c, value: c.value ? "on" : "off" })) });

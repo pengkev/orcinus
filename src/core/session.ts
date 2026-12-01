@@ -1,7 +1,7 @@
 import { rename } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { provider as loadProvider } from "../api";
-import { catalogLimitEntries, catalogReported, contextWindow, knownEfforts, modelContextLimit, prefetchContextLimits, providerFor, validateSettings, type RequestSettings } from "../api/model";
+import { modelProvider } from "../api";
+import { catalogLimitEntries, catalogReported, contextWindow, knownEfforts, modelContextLimit, prefetchContextLimits, validateSettings, type RequestSettings } from "../api/model";
 import type { Provider } from "../api";
 import { fail, loadConfig, ok, paths, type Result } from "../config";
 import { ensureDataDirs } from "./bubbles";
@@ -44,13 +44,14 @@ export async function resolveModel(conversation: string, override: string | null
   const model = override ?? meta?.model ?? config.model;
   const scripted = process.env.ORCA_SCRIPTED;
   if (scripted !== undefined && scripted.length > 0) return ok({ model, provider: scriptedProvider(scripted), settings: null, contextLimit: null });
-  const name = providerFor(model);
-  const provider = await loadProvider(name, { profile: name === "anthropic" ? config.account : config.openaiAccount });
+  const provider = await modelProvider(model, config);
   if (!provider.ok) return provider;
+  const contextLimit = config.modelContextTokens > 0 ? config.modelContextTokens : null;
+  if (config.modelTransport === "chat") return ok({ model, provider: provider.data, settings: null, contextLimit });
   const effort = meta?.effort ?? null, fast = meta?.fast ?? false;
   const unsure = contextWindow({}, model).estimated || (effort !== null && !knownEfforts(model).includes(effort)) || fast;
   await learnCatalog(model, provider.data, unsure);
-  return ok({ model, provider: provider.data, settings: requestSettings(model, effort, fast), contextLimit: modelContextLimit(model) ?? null });
+  return ok({ model, provider: provider.data, settings: requestSettings(model, effort, fast), contextLimit: contextLimit ?? modelContextLimit(model) ?? null });
 }
 
 export const CATALOG_WAIT_MS = 5000;
