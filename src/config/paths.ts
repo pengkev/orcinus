@@ -28,6 +28,7 @@ export const paths = {
   runs: (id: string): string => join(conversation(id), "runs"),
   logs: (id: string): string => join(conversation(id), "logs"),
   daemon: (id: string): string => join(conversation(id), "daemon"),
+  host: (id: string): string => join(conversation(id), "host"),
   spans: (id: string): string => join(conversation(id), "spans.jsonl"),
   images: (id: string): string => join(conversation(id), "images"),
   data: (id: string): string => join(conversation(id), "data"),

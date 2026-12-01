@@ -5,10 +5,10 @@ import { put, withdraw } from "../inbox";
 import { launch, selectedRunner } from "../runner/runtime";
 import { newRun, readRun, writeRun } from "../runner/runs";
 import type { Delivery, Message } from "../types";
-import { daemonPid, readStatus, reloadSummary, request } from "./channel";
+import { daemonPid, markReload, readStatus, reloadSummary, request } from "./channel";
+import { reloadHost } from "../host/client";
 
 export const STOP_WAIT_MS = 10_000;
-export const RELOAD_WAIT_MS = 20_000;
 
 export async function ensureDaemon(conversation: string, model: string | null): Promise<Result<number>> {
   const running = await daemonPid(conversation);
@@ -57,22 +57,18 @@ export async function busy(conversation: string): Promise<boolean> {
   return status !== null && status.state === "turn" && pidAlive(status.pid);
 }
 
-export async function reloadDaemon(conversation: string, start: (conversation: string) => Promise<Result<number>>, waitMs = RELOAD_WAIT_MS): Promise<Result<string>> {
+export async function reloadDaemon(conversation: string, start: (conversation: string) => Promise<Result<number>>): Promise<Result<string>> {
+  const reloaded = await reloadHost(conversation);
+  if (!reloaded.ok) return fail(`plugin host: ${reloaded.error}`);
+  const summary = reloadSummary(reloaded.data.before, reloaded.data.after);
+  await markReload(conversation, reloaded.data.before);
   const pid = await daemonPid(conversation);
-  const old = await readStatus(conversation);
-  if (pid === null || old === null || old.state === "stopped") {
+  const status = await readStatus(conversation);
+  if (pid === null || status === null || status.state === "stopped") {
     const started = await start(conversation);
     if (!started.ok) return fail(`daemon: ${started.error}`);
-    return ok("no daemon was running; started one with the installed plugins");
+    return ok(summary);
   }
   await request(conversation, "reload");
-  if (old.state === "turn") return ok("reloading after this turn");
-  const deadline = Date.now() + waitMs;
-  while (Date.now() < deadline) {
-    const now = await readStatus(conversation);
-    if (now !== null && now.run !== old.run && now.state !== "stopped" && now.pid !== pid) return ok(reloadSummary(old.plugins, now.plugins));
-    if (now !== null && now.run === old.run && now.state === "turn") return ok("reloading after this turn");
-    await Bun.sleep(100);
-  }
-  return fail("the daemon did not come back after the reload; see the orchestrator log");
+  return ok(summary);
 }

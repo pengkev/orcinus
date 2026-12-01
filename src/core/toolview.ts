@@ -1,6 +1,8 @@
 import { plain, textLines } from "../api";
 import type { ToolCall, ToolOutcome } from "./types";
 import { asRecord } from "../config";
+import { firstTemplate } from "./host/manifest";
+import type { StoredView } from "./host/protocol";
 
 export type ToolView = { tool: string; summary: string; failed: boolean };
 
@@ -34,12 +36,29 @@ export function registerToolLine(name: string, label: (input: Input) => string, 
   pluginSummaries.set(name, summary);
 }
 
+export type ViewLookup = (id: string) => StoredView | undefined;
+let storedViews: ViewLookup = () => undefined;
+let labelTemplates = new Map<string, string[]>();
+export function setToolViews(lookup: ViewLookup, templates: Map<string, string[]>): void {
+  storedViews = lookup;
+  labelTemplates = templates;
+}
+export const storedView = (id: string | null): StoredView | undefined => id === null ? undefined : storedViews(id);
+
 const asInput = (input: unknown): Input => asRecord(input) ?? {};
 
-export const toolArgs = (name: string, input: unknown): string => oneLine(plain((pluginLabels.get(name) ?? ARGS[name] ?? firstString)(asInput(input))));
+const templated = (name: string, input: Input): string | null => {
+  const templates = labelTemplates.get(name);
+  return templates === undefined ? null : firstTemplate(templates, input);
+};
 
-export function toolLabel(name: string, input: unknown): string {
-  return oneLine(plain(`${display(name)}(${toolArgs(name, input)})`));
+export const toolArgs = (name: string, input: unknown, id: string | null = null): string => {
+  const stored = storedView(id)?.label ?? templated(name, asInput(input));
+  return oneLine(plain(stored ?? (pluginLabels.get(name) ?? ARGS[name] ?? firstString)(asInput(input))));
+};
+
+export function toolLabel(name: string, input: unknown, id: string | null = null): string {
+  return oneLine(plain(`${display(name)}(${toolArgs(name, input, id)})`));
 }
 
 const EXIT = /\n?\[exit (\d+)\]$/;
@@ -85,7 +104,9 @@ const SUMMARIES: Record<string, (text: string) => { summary: string; failed: boo
 const REFUSING = new Set(["subagent", "inbox", "memory", "behavior"]);
 const refused = (name: string, text: string) => REFUSING.has(name) && /^refused\b/.test(text.trim());
 
-export function toolSummary(name: string, outcome: Pick<ToolOutcome, "ok" | "text">): { summary: string; failed: boolean } {
+export function toolSummary(name: string, outcome: Pick<ToolOutcome, "ok" | "text">, id: string | null = null): { summary: string; failed: boolean } {
+  const stored = storedView(id);
+  if (stored !== undefined && stored.summary !== null) return { summary: stored.summary, failed: stored.failed || !outcome.ok };
   const own = pluginSummaries.get(name);
   if (own !== undefined) return own(outcome);
   const ok = outcome.ok;
@@ -96,10 +117,10 @@ export function toolSummary(name: string, outcome: Pick<ToolOutcome, "ok" | "tex
 
 export const INTERRUPTED = "interrupted";
 
-export const interruptedView = (name: string, input: unknown): ToolView => ({ tool: toolLabel(name, input), summary: INTERRUPTED, failed: true });
+export const interruptedView = (name: string, input: unknown, id: string | null = null): ToolView => ({ tool: toolLabel(name, input, id), summary: INTERRUPTED, failed: true });
 
-export function toolView(name: string, input: unknown, outcome: Pick<ToolOutcome, "ok" | "text">): ToolView {
-  return { tool: toolLabel(name, input), ...toolSummary(name, outcome) };
+export function toolView(name: string, input: unknown, outcome: Pick<ToolOutcome, "ok" | "text">, id: string | null = null): ToolView {
+  return { tool: toolLabel(name, input, id), ...toolSummary(name, outcome, id) };
 }
 
 export const TOOL_MARK = "⏺";
@@ -116,5 +137,5 @@ export function capped(s: string, max = 200): string {
   return `${out}…`;
 }
 
-export const callText = (call: Pick<ToolCall, "name" | "input">): string => `${TOOL_MARK} ${capped(toolLabel(call.name, call.input))}`;
+export const callText = (call: Pick<ToolCall, "name" | "input" | "id">): string => `${TOOL_MARK} ${capped(toolLabel(call.name, call.input, call.id))}`;
 export const resultText = (name: string, outcome: Pick<ToolOutcome, "ok" | "text">): string => `${RESULT_MARK}${capped(toolSummary(name, outcome).summary)}`;

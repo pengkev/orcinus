@@ -1,7 +1,7 @@
 import type { MessageParam } from "@anthropic-ai/sdk/resources/messages";
-import { blockHeader, renderBlock } from "../core/blocks";
+import { blockHeader, renderBlock, renderParts } from "../core/blocks";
 import type { BlockLine, EventDisplay, Fold, Tone } from "../core/plugins/types";
-import { RESULT_MARK, TOOL_MARK, toolView, type ToolView } from "../core/toolview";
+import { RESULT_MARK, storedView, TOOL_MARK, toolView, type ToolView } from "../core/toolview";
 import { clock, phaseText } from "../core/spans";
 import type { AgentEvent, BlockEntry, Entry, OpenSpan, ToolCall, ToolOutcome } from "../core/types";
 import { z } from "zod";
@@ -55,7 +55,7 @@ export function pieces(entries: Entry[]): Piece[] {
   return out;
 }
 
-const viewOf = (c: Call): ToolView => c.outcome === null ? { ...toolView(c.call.name, c.call.input, { ok: false, text: "" }), summary: "running", failed: false } : toolView(c.call.name, c.call.input, c.outcome);
+const viewOf = (c: Call): ToolView => c.outcome === null ? { ...toolView(c.call.name, c.call.input, { ok: false, text: "" }, c.call.id), summary: "running", failed: false } : toolView(c.call.name, c.call.input, c.outcome, c.call.id);
 
 export function callRows(v: ToolView, cols: number): string[] {
   return [fit(`${v.failed ? red(TOOL_MARK) : TOOL_MARK} ${bold(sanitize(v.tool))}`, cols), dim(fit(`${RESULT_MARK}${sanitize(v.summary)}`, cols))];
@@ -106,7 +106,7 @@ export function blockItem(block: BlockEntry, key: string, cols: number, view: Bl
   const width = Math.max(6, Math.max(10, cols - 2) - BLOCK_INSET);
   const slot = view.displays.get(block.kind) ?? null;
   const cacheKey = `${block.uuid}:${width}:${slot === null ? "-" : "+"}`;
-  const rows = view.cache.get(cacheKey) ?? renderBlock(block, slot, width).lines.map(blockRow);
+  const rows = view.cache.get(cacheKey) ?? (block.parts !== null && block.parts.length > 0 ? renderParts(block, width) : renderBlock(block, slot, width)).lines.map(blockRow);
   view.cache.set(cacheKey, rows);
   return { kind: "block", key, gap: true, title: blockHeader(block), rows };
 }
@@ -127,7 +127,8 @@ export function items(list: Piece[], state: ViewState, blocks: BlockView = noBlo
     for (const c of run) {
       const fold = state.folds.get(c.call.name);
       if (fold === undefined || c.outcome === null) continue;
-      const found = fold.items(inputRecord(c.call.input), { ok: c.outcome.ok, text: c.outcome.text });
+      const stored = storedView(c.call.id);
+      const found = stored !== undefined && stored.fold.length > 0 ? stored.fold : fold.items(inputRecord(c.call.input), { ok: c.outcome.ok, text: c.outcome.text });
       if (found.length === 0) continue;
       const group = groups.get(c.call.name) ?? { fold, rows: [] };
       group.rows.push(...found);
@@ -169,7 +170,7 @@ export function tail(events: AgentEvent[], lastDurableText: string, cols: number
   const calls = [...running.values()].map(call => {
     const span = open.get(call.id);
     const elapsed = span === undefined ? "" : ` (${clock(now - Date.parse(span.startedAt))})`;
-    return shimmer(fit(`${TOOL_MARK} ${toolView(call.name, call.input, { ok: true, text: "" }).tool}${elapsed}`, width), now);
+    return shimmer(fit(`${TOOL_MARK} ${toolView(call.name, call.input, { ok: true, text: "" }, call.id).tool}${elapsed}`, width), now);
   });
   if (!busy) return waiting !== null && waiting.kind !== "wait-inbox" ? [...shown, dim(fit(phaseText(waiting, now), width))] : shown;
   const phase = [...open.values()].filter(span => span.kind !== "tool").at(-1) ?? null;

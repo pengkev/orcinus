@@ -10,7 +10,7 @@ import { referenceSections } from "./knowledge";
 import { createAgent, type Resolved, type RunResult } from "./loop/agent";
 import { RollingCompactor } from "./loop/rolling";
 import { assemble, type Assembled } from "./plugins/assemble";
-import { backgroundContext } from "./plugins/context";
+import { memoryText } from "./host/remote";
 import type { Runtime } from "./tools/registry";
 import { openTranscript, type Transcript } from "./transcript";
 import { trustState } from "./trust";
@@ -105,22 +105,17 @@ async function assembleSession(input: SessionInput, spans: Spans): Promise<Resul
   const config = await loadConfig();
   let rolling: RollingCompactor | null = input.keep?.rolling ?? null;
   if (assembled.bundle.role === "orchestrator" && rolling === null) {
-    const sections = [];
-    for (const loaded of assembled.plugins) {
-      const background = await loaded.background();
-      if (!background.ok) { input.emit({ kind: "notice", text: `plugin ${loaded.plugin.name}: ${background.error}` }); continue; }
-      const memory = background.data?.memory ?? null;
-      if (memory === null) continue;
-      const ctx = backgroundContext(input.conversation, loaded.plugin.name, meta.directory);
-      sections.push({ title: memory.title, text: () => memory.text(ctx) });
-    }
+    const sections = assembled.plugins.flatMap(plugin => {
+      const memory = plugin.manifest.contributes.memory;
+      return memory === null ? [] : [{ title: memory.title, text: () => memoryText(input.conversation, plugin.name) }];
+    });
     rolling = new RollingCompactor(input.conversation, transcript, { small: config.smallSummaries, triggerTokens: null, tailTokens: null, sections });
   }
   const resolve = input.resolve ?? (() => resolveModel(input.conversation, input.model));
   const resolved = await resolve();
   if (!resolved.ok) return resolved;
   const first = resolved.data;
-  const plugins = assembled.plugins.map(p => p.plugin.name);
+  const plugins = assembled.plugins.map(p => p.name);
   const last = transcript.all().findLast(entry => entry.type === "meta");
   if (last?.type !== "meta" || last.model !== first.model || last.plugins.join(",") !== plugins.join(","))
     await transcript.append({ type: "meta", role: assembled.bundle.role, agent: input.agent, model: first.model, plugins });

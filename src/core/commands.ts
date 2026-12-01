@@ -6,7 +6,7 @@ import { writeAtomic, type Conversation } from "./conversations";
 import { readStatus } from "./daemon/channel";
 import { cancel, compactNow, reloadDaemon } from "./daemon/client";
 import { renameConversation } from "./lifecycle";
-import { enabledUis } from "./plugins/uis";
+import { enabledOf, hostRegistry } from "./host/remote";
 import { chooseRunner, runnerNames } from "./runner/runtime";
 import { accountChoices, effortChoices, fastChoices, learnModel, modelChoices, setEffort, setFast, setModel, useAccount, type Choice } from "./settings";
 import { openTranscript } from "./transcript";
@@ -195,7 +195,7 @@ export const COMMANDS: CoreCommand[] = [
       await cancel(conversation.id);
       return ok("cancelling…");
     })(ctx) },
-  { name: "reload", args: "", description: "reload the chat's plugins: its daemon finishes the current turn, then restarts with the installed plugin code, watchers and tabs; inbox, memory and agents stay", scoped: true, ask: null,
+  { name: "reload", args: "", description: "reload the chat's plugins: its plugin host restarts at once with the installed plugin code, watchers and tabs; turns, inbox, memory and agents keep running", scoped: true, ask: null,
     run: async (_args, ctx) => withConversation(async (conversation, c) => reloadDaemon(conversation.id, c.ensureDaemon))(ctx) },
   { name: "kill", args: "", description: "stop the chat's turn and every agent it runs (the TUI's second Ctrl+C: it does it for every open chat, then quits)", scoped: true, ask: null,
     run: async (_args, ctx) => withConversation(async (conversation, c) => {
@@ -230,13 +230,7 @@ export function commandUsage(c: CoreCommand): string {
 export type PluginCommand = { plugin: string; name: string; description: string };
 
 export async function pluginCommands(conversation: string): Promise<PluginCommand[]> {
-  const { uis } = await enabledUis(conversation);
-  const seen = new Set(COMMANDS.map(c => c.name));
-  const out: PluginCommand[] = [];
-  for (const { name, ui } of uis) for (const c of ui.commands) {
-    if (seen.has(c.name)) continue;
-    seen.add(c.name);
-    out.push({ plugin: name, name: c.name, description: c.description });
-  }
-  return out;
+  const registry = await hostRegistry(conversation);
+  if (!registry.ok) return [];
+  return enabledOf(registry.data).flatMap(plugin => plugin.manifest.contributes.commands.map(c => ({ plugin: plugin.name, name: c.name, description: c.description })));
 }

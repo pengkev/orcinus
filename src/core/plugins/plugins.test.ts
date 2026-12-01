@@ -21,6 +21,7 @@ import { bash } from "../tools/bash";
 import { contextMessages, openTranscript } from "../transcript";
 import type { Tool, ToolContext } from "../tools/registry";
 import { assemble } from "./assemble";
+import { beforeTool } from "../loop/hooks";
 import { backgroundContext } from "./context";
 import { enabledNames } from "./enable";
 import { availablePlugins, pluginHash, registerBuiltins } from "./loader";
@@ -59,7 +60,7 @@ describe("loading and enabling plugins", () => {
       await saveConfig({ plugins: ["rep"] });
       const c = await createConversation(home.path(), "b");
       const worker = await assembled({ conversation: c.id, agent: "worker-x", bundle: "worker", branch: null, cwd: home.path(), directory: home.path(), trusted: false });
-      expect(worker.tools.find(t => t.spec.name === "bash")?.spec).toBe(replacing.tools[0]?.tool.spec);
+      expect(worker.tools.find(t => t.spec.name === "bash")?.spec).toEqual(replacing.tools[0]?.tool.spec);
       expect(worker.tools.map(t => t.spec.name)).not.toContain("extra");
       expect(worker.system).toContain("[rep] use the new bash");
       expect(worker.system).toContain("Plugins on in this bubble (1; the user turns them on or off with Ctrl+P):\n\n- rep: rep");
@@ -102,17 +103,18 @@ describe("loading and enabling plugins", () => {
       expect((await availablePlugins(repo, true)).plugins.get("local")?.source).toBe("repo");
     });
 
-    test("a plugin's guard rule is assembled and enforced by bash beside the core table", async () => {
+    test("a plugin's guard rule runs in the plugin host as that plugin's tool.before on bash, after its own hooks, beside the core table that bash keeps", async () => {
       const guarded = shell("guarded", { guard: [{ id: "no-make", group: "efficiency", test: call => call.command?.program === "make", reason: "this repo builds with bun", suggest: () => "bun run build" }] });
       registerBuiltins([{ name: "guarded", dir: "/x/guarded", index: async () => ({ default: guarded }), ui: null, background: null }]);
       await saveConfig({ plugins: ["guarded"] });
       const c = await createConversation(home.path(), "g");
       const worker = await assembled({ conversation: c.id, agent: "worker-g", bundle: "worker", cwd: home.path(), directory: home.path(), trusted: false, branch: null });
-      expect(worker.guard.map(rule => rule.id)).toEqual(["no-make"]);
+      expect(worker.plugins.map(p => p.manifest.contributes.guard.map(rule => rule.id))).toEqual([["no-make"]]);
+      expect(await beforeTool(worker.hooks, "bash", { command: "make all" }, async () => false)).toEqual({ action: "block", reason: "blocked by plugin guarded: refused (no-make): this repo builds with bun. Use: bun run build" });
+      expect(await beforeTool(worker.hooks, "read", { path: "Makefile" }, async () => false)).toEqual({ action: "run", input: { path: "Makefile" } });
       const ctx: ToolContext = { conversation: c.id, agent: "worker-g", role: "worker", branch: null, cwd: home.path(), data: home.path(), trusted: false, pluginSkills: [], guard: worker.guard,
         callId: "call", signal: new AbortController().signal, model: "fake-model", provider: fakeProvider([]), settings: null,
         runtime: { spawn: async () => { throw new Error("no spawn"); }, agents: async () => [], stop: async () => "", show: async () => "", confirm: async () => false }, links: noLinks };
-      await expect(bash.run({ command: "make all" }, ctx)).rejects.toMatchObject({ rule: "no-make", message: "refused (no-make): this repo builds with bun. Use: bun run build" });
       await expect(bash.run({ command: "sudo ls" }, ctx)).rejects.toMatchObject({ rule: "sudo" });
       expect(await bash.run({ command: "echo built" }, ctx)).toBe("built");
     });

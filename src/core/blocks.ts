@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { BlockLine, BlockSpan, EventDisplay } from "./plugins/contracts";
 import type { Tone } from "./plugins/types";
 import type { BlockEntry } from "./types";
+import { partLines, PartsRecord } from "./host/parts";
 
 export const BLOCK_ROWS = 20;
 export const EVENT_PAYLOAD_BYTES = 16_384;
@@ -9,7 +10,7 @@ export const BLOCK_MODEL_CHARS = 4_000;
 export const BLOCK_TITLE_CHARS = 120;
 
 export const BlockEntryRecord = z.object({ uuid: z.string(), parent: z.string().nullable(), ts: z.string(), type: z.literal("block"), id: z.string(), plugin: z.string(),
-  kind: z.string(), title: z.string().nullable(), data: z.json(), model: z.string().nullable() });
+  kind: z.string(), title: z.string().nullable(), data: z.json(), model: z.string().nullable(), parts: PartsRecord.nullable().default(null) });
 
 export type BlockFields = Pick<BlockEntry, "title" | "model">;
 
@@ -92,6 +93,11 @@ export function renderBlock(block: BlockEntry, display: EventDisplay<unknown> | 
   const parsed = LinesRecord.safeParse(raw);
   if (!parsed.success) return fallback();
   return { lines: layoutLines(parsed.data.map(line => line.map(cleanSpan)), w, maxRows), fallback: false };
+}
+
+export function renderParts(block: BlockEntry, width: number, maxRows = BLOCK_ROWS): RenderedBlock {
+  if (block.parts === null || block.parts.length === 0) return renderBlock(block, null, width, maxRows);
+  return { lines: layoutLines(partLines(block.parts, Math.max(1, width)).map(line => line.map(cleanSpan)), Math.max(1, width), maxRows), fallback: false };
 }
 
 export function blockHeader(block: BlockEntry): string {

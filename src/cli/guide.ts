@@ -59,7 +59,7 @@ const GUIDANCE = `How to use it as an agent:
 function tuiLines(plugins: PluginCommand[] | null): string {
   const only = COMMANDS.filter(c => c.run === null).map(c => `  /${c.name}: ${c.description}`);
   const added = plugins === null ? ["  (plugins' slash commands are listed when orca skill runs inside a conversation)"]
-    : plugins.map(c => `  /${c.name}: ${c.description} (plugin ${c.plugin}; TUI-only)`);
+    : plugins.map(c => `  /${c.plugin} ${c.name} or /${c.name}: ${c.description} (CLI: orca ${c.plugin} ${c.name} [args] [--conversation id])`);
   return [...only, ...added].join("\n");
 }
 

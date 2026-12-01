@@ -10,6 +10,7 @@ import { pluginHash } from "../plugins/loader";
 import { newRun, readRun, writeRun } from "../runner/runs";
 import { openTranscript } from "../transcript";
 import { daemonPid, readStatus } from "./channel";
+import { hostPid, stopHost } from "../host/client";
 import { ensureDaemon, reloadDaemon, say, stopDaemon } from "./client";
 
 describe("orca reload", () => {
@@ -18,7 +19,7 @@ describe("orca reload", () => {
   const children: { kill: () => void }[] = [];
   const main = resolve(import.meta.dir, "../../cli/main.ts");
   afterAll(async () => {
-    for (const conversation of conversations) await stopDaemon(conversation);
+    for (const conversation of conversations) { await stopDaemon(conversation); await stopHost(conversation); }
     for (const child of children) child.kill();
     delete process.env.ORCA_SCRIPTED;
     delete process.env.ORCA_SELF;
@@ -64,7 +65,7 @@ export default defineBackground({ watchers: [{ name: "beat", everyMs: 100, run: 
   const toolResults = (conversation: string): string[] => entries(conversation).flatMap(e => e.type === "message" && Array.isArray(e.message.content)
     ? e.message.content.flatMap(b => b.type === "tool_result" ? [typeof b.content === "string" ? b.content : JSON.stringify(b.content)] : []) : []);
 
-  test("an idle daemon reloads at once: the changed plugin is live, a worker keeps running, input sent during the reload is answered", async () => {
+  test("reload restarts the plugin host at once: the changed plugin is live, the daemon and a worker keep running, input sent during the reload is answered", async () => {
     process.env.ORCA_SCRIPTED = scripts();
     process.env.ORCA_SELF = JSON.stringify([process.execPath, main]);
     script([[text("first")], [text("after reload")]]);
@@ -75,43 +76,47 @@ export default defineBackground({ watchers: [{ name: "beat", everyMs: 100, run: 
     expect((await ensureDaemon(c.id, null)).ok).toBe(true);
     await until(() => replies(c.id).includes("first") && beacon() === "v1", "the first turn and the v1 watcher");
     await until(async () => (await readStatus(c.id))?.state === "idle", "the daemon to be idle");
-    const old = await readStatus(c.id);
+    const daemon = await daemonPid(c.id);
+    const host = await hostPid(c.id);
+    expect(host).not.toBeNull();
     const worker = Bun.spawn(["sleep", "60"], { stdout: "ignore", stderr: "ignore" });
     children.push(worker);
     await writeRun({ ...newRun({ conversation: c.id, agent: "worker-keep", role: "worker", bundle: "worker", branch: "keep", runner: "plain" }), state: "running", pid: worker.pid, handle: String(worker.pid) });
 
     await installBeacon("v2");
     const reloading = reloadDaemon(c.id, id => ensureDaemon(id, null));
-    await until(async () => { const now = await readStatus(c.id); return now !== null && (now.state === "stopped" || now.run !== old?.run); }, "the old daemon to stop");
     await say(c.id, "sent during the reload", [], "steer");
     expect(await reloading).toEqual({ ok: true, data: "reloaded: 1 plugin (changed: beacon)" });
 
-    const now = await readStatus(c.id);
-    expect(now?.pid).not.toBe(old?.pid);
-    expect(now?.plugins.beacon).toBe(await pluginHash(beaconDir()));
+    expect(await daemonPid(c.id)).toBe(daemon);
+    const next = await hostPid(c.id);
+    expect(next).not.toBeNull();
+    expect(next).not.toBe(host);
+    await until(async () => (await readStatus(c.id))?.plugins.beacon === await pluginHash(beaconDir()), "the daemon to see the new plugin hash");
     await until(() => beacon() === "v2", "the v2 watcher");
     await until(() => replies(c.id).includes("after reload"), "the reply to the input sent during the reload");
     expect(inbox(c.id)).toEqual(["hello", "sent during the reload"]);
+    await until(() => notes(c.id).length > 0, "the reload note");
     expect(notes(c.id)).toEqual(["reloaded: 1 plugin (changed: beacon)"]);
     expect(pidAlive(worker.pid)).toBe(true);
     expect((await readRun(c.id, "worker-keep"))?.state).toBe("running");
   }, 60_000);
 
-  test("the orchestrator runs orca reload on its own busy conversation: it hears 'reloading after this turn', finishes the turn, then a fresh daemon takes over", async () => {
+  test("the orchestrator runs orca reload on its own busy conversation: the plugin host restarts during the turn, which finishes on the same daemon", async () => {
     const command = `'${process.execPath}' '${main}' reload`;
-    script([[tool("b1", "bash", { command })], [text("reload queued")]]);
+    script([[tool("b1", "bash", { command })], [text("reload done")]]);
     mkdirSync(join(home.path(), "busy"), { recursive: true });
     const c = await createConversation(join(home.path(), "busy"), "busy");
     conversations.push(c.id);
     await say(c.id, "reload your plugins", [], "steer");
     expect((await ensureDaemon(c.id, null)).ok).toBe(true);
     const first = await daemonPid(c.id);
-    await until(() => replies(c.id).includes("reload queued"), "the turn to finish");
-    expect(toolResults(c.id).join("\n")).toContain("reloading after this turn");
-    await until(() => notes(c.id).length > 0, "the fresh daemon");
+    await until(() => replies(c.id).includes("reload done"), "the turn to finish");
+    expect(toolResults(c.id).join("\n")).toContain("reloaded: 1 plugin (changed: none)");
+    await until(() => notes(c.id).length > 0, "the reload note");
     expect(notes(c.id)).toEqual(["reloaded: 1 plugin (changed: none)"]);
-    await until(async () => { const pid = await daemonPid(c.id); return pid !== null && pid !== first; }, "a new daemon pid");
-    expect((await readStatus(c.id))?.state).toBe("idle");
+    expect(await daemonPid(c.id)).toBe(first);
+    await until(async () => (await readStatus(c.id))?.state === "idle", "the daemon to be idle");
   }, 60_000);
 
   test("the reload command is in the shared table, so /reload and orca reload run the same code", () => {

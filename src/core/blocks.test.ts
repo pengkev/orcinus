@@ -6,7 +6,7 @@ import { span, type BlockLine, type EventDisplay } from "./plugins/contracts";
 import { contextMessages } from "./transcript";
 import type { BlockEntry, Entry } from "./types";
 
-const block = (over: Partial<BlockEntry>): BlockEntry => ({ type: "block", uuid: "u", parent: null, ts: "", id: "b", plugin: "cards", kind: "cards/status", title: null, data: null, model: null, ...over });
+const block = (over: Partial<BlockEntry>): BlockEntry => ({ type: "block", uuid: "u", parent: null, ts: "", id: "b", plugin: "cards", kind: "cards/status", title: null, data: null, model: null, parts: null, ...over });
 const message = (role: "user" | "assistant", content: MessageParam["content"]): Entry => ({ type: "message", uuid: crypto.randomUUID(), parent: null, ts: "", inbox: [], message: { role, content } });
 const textOf = (lines: BlockLine[]): string[] => lines.map(line => line.map(s => s.text).join(""));
 const display = (render: EventDisplay<unknown>["render"], over: Partial<EventDisplay<unknown>> = {}): EventDisplay<unknown> => ({ title: () => null, model: () => null, render, ...over });

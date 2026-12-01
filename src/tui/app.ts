@@ -1,5 +1,5 @@
 import { basename } from "node:path";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { saveViewer, viewerHere } from "../core/viewer";
 import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../config";
 import { contextWindow } from "../api/model";
@@ -13,21 +13,21 @@ import { saveImage } from "../core/images";
 import { COMMANDS, command as coreCommand, readViewClear, rejectsArguments, type CommandContext, type CoreCommand, type Run } from "../core/commands";
 import { readInputHistory, recordInput, remember } from "../core/input-history";
 import { pending } from "../core/inbox";
-import { enabledNames } from "../core/plugins/enable";
-import { availablePlugins, forgetPluginModules } from "../core/plugins/loader";
+import type { PluginProblem } from "../core/plugins/loader";
+import type { RegistryPlugin } from "../core/host/plugin";
+import { hostRegistry, statusCounts } from "../core/host/remote";
 import type { Attach, Emit, Fold, PickOptions, Row, Section, Tab, UiHost } from "../core/plugins/types";
 import { bubblesFor, createBubble, ensureBubble, joinBubble, leaveBubbles, readBubble, setBubblePlugin } from "../core/bubbles";
 import { runners, stopAgent, stopAgents } from "../core/runner/runtime";
 import { listRuns, live } from "../core/runner/runs";
 import { openTranscript, type Transcript } from "../core/transcript";
-import { trustState } from "../core/trust";
 import type { AgentEvent, Entry, Message, OpenSpan } from "../core/types";
 import { dim, editor, fit, keyLog, noColour, OPENABLE, pastel, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
 import { bubbleChoices, bubbleDetails, bubbleEntries, bubbleRows, bubbleTarget, type BubbleChoice } from "./bubbles";
 import { archivedSection, isHeading, shelved } from "./archive";
 import { isProblem, pluginDetails, pluginRows } from "./plugins-page";
 import { archiveItems, restoreItems, shelfEntry, shelfKey } from "../core/shelf";
-import { loadUis, type BoundUi } from "./plugins";
+import { loadUis, type BoundUi, type ToolViews } from "./plugins";
 import { composerRows, items, noBlockView, pieces, tail, userItem, type BlockView, type ComposerBox } from "./view";
 import { browsing, newer, older, onRecalled, sinceClear, type Browse, type Step } from "./history";
 import { renderWork, type WorkTab } from "./work";
@@ -112,7 +112,8 @@ export class App {
   private noBubble = false;
   private activePlugins: string[] = [];
   private pluginSet: string | null = null;
-  private pluginsPage: { plugins: Awaited<ReturnType<typeof availablePlugins>>; enabled: string[] } | null = null;
+  private pluginsPage: { plugins: RegistryPlugin[]; problems: PluginProblem[]; enabled: string[] } | null = null;
+  private views: ToolViews | null = null;
   private openTabs: { id: string; name: string; busy: boolean }[] = [];
   private bubbles: Awaited<ReturnType<typeof bubbleEntries>> = { entries: [], loose: [] };
   private readonly alerts: Alerts;
@@ -206,6 +207,7 @@ export class App {
     const loaded = await loadUis(conversation.id);
     this.uis = loaded.uis;
     this.folds = loaded.folds;
+    this.views = loaded.views;
     this.blockView = { displays: loaded.displays, cache: new Map() };
     this.activePlugins = loaded.active;
     if (loaded.problems.length > 0) this.flash(loaded.problems.join("; "));
@@ -218,6 +220,7 @@ export class App {
     if (this.quitting) return;
     const id = this.conversation.id;
     this.transcript.refresh();
+    if (this.views !== null && await this.views.refresh()) this.head = "unset";
     if (this.transcript.head() !== this.head) {
       this.head = this.transcript.head();
       const all = sinceClear(this.transcript.all(), this.cleared.get(id) ?? null);
@@ -260,11 +263,11 @@ export class App {
     const seen = this.pluginSet;
     this.pluginSet = set;
     if (seen === null || seen === set) return;
-    await forgetPluginModules();
     const loaded = await loadUis(id);
     if (this.conversation.id !== id) return;
     this.uis = loaded.uis;
     this.folds = loaded.folds;
+    this.views = loaded.views;
     this.activePlugins = loaded.active;
     this.head = "unset";
     this.flash(loaded.problems.length > 0 ? `plugins reloaded; ${loaded.problems.join("; ")}` : "plugins reloaded");
@@ -277,10 +280,9 @@ export class App {
     const running = runs.filter(r => r.agent !== "orchestrator" && live(r)).length;
     const bubbles = (await bubblesFor(this.conversation.directory)).length;
     const parts = [`${running} agent${running === 1 ? "" : "s"}`, `${bubbles} bubble${bubbles === 1 ? "" : "s"}`];
-    for (const bound of this.uis) for (const count of bound.ui.counts) {
-      const n = await count.count(bound.ctx).catch(() => null);
-      if (count.id === "questions") this.alerts.questions(this.chat(), n);
-      if (n !== null && n > 0) parts.push(count.label(n));
+    for (const count of this.uis.length === 0 ? [] : await statusCounts(id)) {
+      if (count.id === "questions") this.alerts.questions(this.chat(), count.n);
+      if (count.text !== null) parts.push(count.text);
     }
     this.counts = parts.join(" │ ");
     await this.refreshHeader();
@@ -357,6 +359,12 @@ export class App {
       say: async text => { await say(this.conversation.id, text, [], "steer"); await this.startDaemon(this.conversation.id); },
       open: async path => { await this.deps.open(path); },
       attach: async plan => { await this.attach(plan); } };
+  }
+
+  private async deliverQueued(): Promise<void> {
+    const id = this.conversation.id;
+    const queued = (await readdir(paths.events(id)).catch((): string[] => [])).some(name => name.endsWith(".json"));
+    if (queued) await this.startDaemon(id);
   }
 
   private async startDaemon(conversation: string): Promise<boolean> {
@@ -601,7 +609,7 @@ export class App {
     if (core !== null && core.run !== null) { await this.runCore(core, core.run, rest.filter(a => a.length > 0)); return; }
     const own = this.uis.flatMap(bound => bound.ui.commands.map(command => ({ bound, command }))).find(c => c.command.name === name);
     if (own === undefined) { this.flash(`unknown command /${name}`); return; }
-    try { await own.command.run(args, this.host(own.bound)); } catch (error) { this.flash(`/${name}: ${errorMessage(error)}`, true); }
+    try { await own.command.run(args, this.host(own.bound)); await this.deliverQueued(); } catch (error) { this.flash(`/${name}: ${errorMessage(error)}`, true); }
   }
 
   private commandContext(signal: AbortSignal | null, write: (text: string) => void): CommandContext {
@@ -760,9 +768,10 @@ export class App {
     if (tab === undefined) return;
     try {
       if (tab.plugin === null && tab.id === "plugins") {
-        const plugins = await availablePlugins(this.conversation.directory, await trustState(this.conversation.directory) === "trusted");
-        this.pluginsPage = { plugins, enabled: await enabledNames(this.conversation.id) };
-        page.rows = pluginRows(plugins.plugins, plugins.problems, this.pluginsPage.enabled, this.pluginPages());
+        const registry = await hostRegistry(this.conversation.id);
+        if (!registry.ok) throw new Error(registry.error);
+        this.pluginsPage = { plugins: registry.data.plugins, problems: registry.data.problems, enabled: registry.data.enabled };
+        page.rows = pluginRows(this.pluginsPage.plugins, this.pluginsPage.problems, this.pluginsPage.enabled, this.pluginPages());
       } else if (tab.plugin === null && tab.id === "bubbles") {
         this.bubbles = await bubbleEntries(this.conversation.directory);
         page.rows = bubbleRows(this.bubbles, this.conversation.id);
@@ -789,7 +798,7 @@ export class App {
       return [...archivedSection(await shelfEntry(this.conversation.id, shelfKey(tab.plugin.name, tab.id)), row), ...own];
     }
     if (tab.id === "bubbles") return bubbleDetails(this.bubbles, row);
-    if (tab.id === "plugins") return this.pluginsPage === null ? [] : pluginDetails(this.pluginsPage.plugins.plugins, this.pluginsPage.plugins.problems, this.pluginsPage.enabled, this.pluginPages(), row);
+    if (tab.id === "plugins") return this.pluginsPage === null ? [] : pluginDetails(this.pluginsPage.plugins, this.pluginsPage.problems, this.pluginsPage.enabled, this.pluginPages(), row);
     const run = (await listRuns(this.conversation.id)).find(r => r.agent === row.id);
     if (run === undefined) return [];
     const log = await readFile(run.log, "utf8").catch(() => "");
@@ -824,7 +833,7 @@ export class App {
       const pressed = key.name === "enter" ? "enter" : char;
       const action = isHeading(page.rows[page.index]) ? undefined : def?.actions.find(a => a.key === pressed);
       if (action !== undefined) {
-        try { await action.run(page.rows[page.index] ?? null, this.host(tab.plugin)); } catch (error) { page.status = `${action.label}: ${errorMessage(error)}`; }
+        try { await action.run(page.rows[page.index] ?? null, this.host(tab.plugin)); await this.deliverQueued(); } catch (error) { page.status = `${action.label}: ${errorMessage(error)}`; }
       }
     }
     await this.loadPage();

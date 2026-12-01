@@ -10,6 +10,7 @@ import { COMMANDS, type Run } from "../core/commands";
 import { askUser, pendingConfirms } from "../core/confirm";
 import { createConversation, readConversation } from "../core/conversations";
 import { writeStatus } from "../core/daemon/channel";
+import { reloadHost } from "../core/host/client";
 import { pending } from "../core/inbox";
 import { pluginHash } from "../core/plugins/loader";
 import { registerBuiltins } from "../core/plugins";
@@ -110,6 +111,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await t.press({ name: "enter" });
       expect(await t.shows("glow v1")).toContain("glow v1");
       const second = await install("v2");
+      expect((await reloadHost(id)).ok).toBe(true);
       await writeStatus(id, { ...status, run: "r2", plugins: { glow: second } });
       await t.app.poll();
       expect(await t.shows("plugins reloaded")).toContain("plugins reloaded");

@@ -9,17 +9,13 @@ import { drainEvents, emitCore } from "../events";
 import { consume, pending, put } from "../inbox";
 import { tryStorageLock } from "../lock";
 import type { RollingCompactor } from "../loop/rolling";
-import { availablePlugins, pluginHash } from "../plugins/loader";
 import { enabledNames } from "../plugins/enable";
-import type { BackgroundContext, Watcher } from "../plugins/types";
-import { backgroundContext } from "../plugins/context";
+import { hostCall } from "../host/client";
 import { fileConfirm, runtimeFor, stopAgent } from "../runner/runtime";
 import { listRuns, live, updateRun } from "../runner/runs";
 import { openSession } from "../session";
 import { openTranscript, type Transcript } from "../transcript";
-import { trustState } from "../trust";
-import { lockPath, markReload, reloadSummary, takeCommands, takeReload, writeStatus, type DaemonStatus } from "./channel";
-import { ensureDaemon } from "./client";
+import { lockPath, reloadSummary, takeCommands, takeReload, writeStatus, type DaemonStatus } from "./channel";
 import { liveWriter } from "./live";
 import { runBackgroundHooks } from "../lifecycle";
 import { flushSpans, phaseTracker, spanRecorder } from "../spans";
@@ -30,26 +26,12 @@ const ARCHIVE_MS = 3_600_000;
 
 export type DaemonOptions = { conversation: string; run: string; exitWhenIdle: boolean; model: string | null; log: (text: string) => void };
 
-type ScheduledWatcher = { watcher: Watcher; ctx: BackgroundContext; next: number; running: boolean };
+const HostHello = z.object({ pid: z.number(), build: z.string(), plugins: z.record(z.string(), z.string()) });
 
-type LoadedSet = { watchers: ScheduledWatcher[]; hashes: Record<string, string> };
-
-async function loadPlugins(conversation: string, directory: string): Promise<LoadedSet> {
-  const trusted = await trustState(directory) === "trusted";
-  const { plugins } = await availablePlugins(directory, trusted);
-  const out: ScheduledWatcher[] = [];
-  const hashes: Record<string, string> = {};
-  for (const name of await enabledNames(conversation)) {
-    const loaded = plugins.get(name);
-    if (loaded === undefined) continue;
-    hashes[name] = await pluginHash(loaded.dir);
-    const loadedBackground = await loaded.background();
-    const background = loadedBackground.ok ? loadedBackground.data : null;
-    if (background === null) continue;
-    const ctx = backgroundContext(conversation, name, directory);
-    for (const watcher of background.watchers) out.push({ watcher, ctx, next: 0, running: false });
-  }
-  return { watchers: out, hashes };
+async function pluginHashes(conversation: string, log: (text: string) => void): Promise<{ pid: number | null; hashes: Record<string, string> }> {
+  const hello = await hostCall(conversation, "hello", { build: BUILD_ID, pid: process.pid }, HostHello);
+  if (!hello.ok) { log(`plugin host: ${hello.error}\n`); return { pid: null, hashes: {} }; }
+  return { pid: hello.data.pid, hashes: hello.data.plugins };
 }
 
 async function exitWatchdog(conversation: string): Promise<void> {
@@ -95,15 +77,15 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
   let rolling: RollingCompactor | null = null;
   let status: DaemonStatus = { pid: process.pid, run: options.run, build: BUILD_ID, state: "idle", since: new Date().toISOString(), turns: 0, error: null, contextTokens: null, phase: null, plugins: {} };
   const setStatus = async (patch: Partial<DaemonStatus>): Promise<void> => { status = { ...status, ...patch, since: new Date().toISOString() }; await writeStatus(conversation, status); };
-  const { watchers, hashes } = await loadPlugins(conversation, meta.directory);
-  await setStatus({ plugins: hashes });
+  const started = await pluginHashes(conversation, options.log);
+  let hostPid = started.pid;
+  await setStatus({ plugins: started.hashes });
   await updateRun(conversation, "orchestrator", { state: "running", pid: process.pid });
   const before = await takeReload(conversation);
-  if (before !== null) await transcript.append({ type: "replies", messages: [{ from: "orca", text: reloadSummary(before, hashes) }] });
+  if (before !== null) await transcript.append({ type: "replies", messages: [{ from: "orca", text: reloadSummary(before, started.hashes) }] });
   const idle = phaseTracker(spanRecorder(conversation, "orchestrator", event => { if (event.kind === "notice") options.log(`${event.text}\n`); }));
-  let compactRequested = false, stopping = false, reloading = false;
-  const stopRequested = (): boolean => stopping || reloading;
-  const reloadOnly = (): boolean => reloading && !stopping;
+  let compactRequested = false, stopping = false;
+  const stopRequested = (): boolean => stopping;
   const compactPending = (): boolean => compactRequested;
   let turnAbort: AbortController | null = null;
   const stopSignals: NodeJS.Signals[] = ["SIGTERM", "SIGHUP", "SIGINT"];
@@ -112,7 +94,13 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
   const handleCommands = async (): Promise<void> => {
     for (const command of await takeCommands(conversation)) {
       if (command.kind === "stop") stopping = true;
-      if (command.kind === "reload") reloading = true;
+      if (command.kind === "reload") {
+        const reloaded = await takeReload(conversation);
+        const now = await pluginHashes(conversation, options.log);
+        hostPid = now.pid;
+        await setStatus({ plugins: now.hashes });
+        if (reloaded !== null) await transcript.append({ type: "replies", messages: [{ from: "orca", text: reloadSummary(reloaded, now.hashes) }] });
+      }
       if (command.kind === "compact") compactRequested = true;
       if (command.kind === "cancel") {
         turnAbort?.abort(new Error("cancelled by user"));
@@ -136,12 +124,9 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
     await exitWatchdog(conversation).catch((error: unknown) => { options.log(`watchdog: ${String(error)}\n`); });
     await pluginSwitches(conversation).catch((error: unknown) => { options.log(`plugins: ${String(error)}\n`); });
     await drainUser(conversation, transcript, userSeen).catch(() => {});
-    for (const item of watchers) {
-      if (item.running || Date.now() < item.next) continue;
-      item.running = true;
-      void item.watcher.run(item.ctx).catch((error: unknown) => { options.log(`${item.ctx.plugin}/${item.watcher.name}: ${String(error)}\n`); })
-        .finally(() => { item.running = false; item.next = Date.now() + item.watcher.everyMs; });
-    }
+    const host = await pluginHashes(conversation, options.log);
+    if (host.pid !== null && hostPid !== null && host.pid !== hostPid) await transcript.append({ type: "replies", messages: [{ from: "orca", text: `plugin host restarted (pid ${String(host.pid)}); plugin calls in flight were answered with a retry` }] });
+    if (host.pid !== null) hostPid = host.pid;
   };
 
   let wake: (() => void) | null = null;
@@ -212,16 +197,10 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
     await flushSpans();
     rolling?.dispose();
     await events();
-    const reload = reloadOnly();
-    if (reload) await markReload(conversation, hashes);
-    else await runBackgroundHooks(conversation, "stop", options.log);
+    await runBackgroundHooks(conversation, "stop", options.log);
     await setStatus({ state: "stopped", phase: null });
     await updateRun(conversation, "orchestrator", { state: "stopped", endedAt: new Date().toISOString() });
     await release();
-    if (reload) {
-      const next = await ensureDaemon(conversation, options.model);
-      if (!next.ok) options.log(`reload: ${next.error}\n`);
-    }
   }
   return 0;
 }

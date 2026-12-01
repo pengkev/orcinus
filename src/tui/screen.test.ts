@@ -186,7 +186,7 @@ describe("drawing the chat", () => {
 
 describe("a plugin block in the chat", () => {
   const entry = (n: number, message: MessageParam, inbox: Message[] = []): Entry => ({ type: "message", uuid: `m${n}`, parent: null, ts: "", inbox, message });
-  const block: BlockEntry = { type: "block", uuid: "b1", parent: null, ts: "", id: "card-1", plugin: "example", kind: "example/pinned", title: "pinned", data: { id: "p1", text: "ship on friday", by: "user", total: 1 }, model: null };
+  const block: BlockEntry = { type: "block", uuid: "b1", parent: null, ts: "", id: "card-1", plugin: "example", kind: "example/pinned", title: "pinned", data: { id: "p1", text: "ship on friday", by: "user", total: 1 }, model: null, parts: null };
   const entries: Entry[] = [
     entry(1, { role: "user", content: "[user] pin it" }, [{ id: "i1", from: "user", text: "pin it", ts: "", images: [], delivery: "steer" }]),
     entry(2, { role: "assistant", content: "Pinned." }),

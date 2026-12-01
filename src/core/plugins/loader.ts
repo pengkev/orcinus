@@ -40,7 +40,9 @@ export type LoadedPlugin = {
 export type PluginProblem = { name: string; dir: string; problem: string };
 
 let builtins: BuiltinPlugin[] = [];
-export function registerBuiltins(list: BuiltinPlugin[]): void { builtins = list; }
+let builtinsVersion = 0;
+export function registerBuiltins(list: BuiltinPlugin[]): void { builtins = list; builtinsVersion++; }
+export function builtinsRevision(): number { return builtinsVersion; }
 export function builtinPlugins(): BuiltinPlugin[] { return builtins; }
 
 const NAME = /^[a-z][a-z0-9-]{0,39}$/;
@@ -176,8 +178,36 @@ async function loadFolder(dir: string, name: string, source: PluginSource): Prom
 async function folders(root: string): Promise<string[]> {
   const names = await readdir(root).catch((): string[] => []);
   const out: string[] = [];
-  for (const name of names.sort()) if (NAME.test(name) && await Bun.file(join(root, name, "index.ts")).exists()) out.push(name);
+  for (const name of names.sort()) if (NAME.test(name) && await Bun.file(join(root, name, "index.ts")).exists() && !await Bun.file(join(root, name, "plugin.json")).exists()) out.push(name);
   return out;
+}
+
+export async function manifestFolders(root: string): Promise<string[]> {
+  const names = await readdir(root).catch((): string[] => []);
+  const out: string[] = [];
+  for (const name of names.sort()) if (NAME.test(name) && await Bun.file(join(root, name, "plugin.json")).exists()) out.push(name);
+  return out;
+}
+
+export type PluginRoot = { root: string; source: PluginSource };
+
+export async function pluginRoots(directory: string | null, trusted: boolean): Promise<PluginRoot[]> {
+  const roots: PluginRoot[] = [{ root: paths.plugins, source: "user" }];
+  if (trusted && directory !== null) roots.push({ root: repoPluginsDir(directory), source: "repo" });
+  const visited = new Set<string>(), out: PluginRoot[] = [];
+  for (const entry of roots) {
+    const location = await realpath(entry.root).catch(() => entry.root);
+    if (visited.has(location)) continue;
+    visited.add(location);
+    out.push(entry);
+  }
+  return out;
+}
+
+export async function approvalProblem(name: string, dir: string, approved: string[]): Promise<string | null> {
+  if (approved.includes(`${name}@${await pluginHash(dir)}`)) return null;
+  const changed = approved.some(pin => pin.startsWith(`${name}@`));
+  return changed ? `not approved (changed): run orca plugin update ${name}` : `not approved (new): run orca plugin enable ${name}`;
 }
 
 export type Available = { plugins: Map<string, LoadedPlugin>; problems: PluginProblem[] };
@@ -207,11 +237,8 @@ export async function availablePlugins(directory: string | null, trusted: boolea
       const dir = join(root, name);
       if (source === "user" && plugins.get(name)?.source === "builtin") continue;
       if (plugins.has(name)) { problems.push({ name, dir, problem: `a plugin named ${name} is already loaded` }); continue; }
-      if (source === "user" && !config.approved.includes(`${name}@${await pluginHash(dir)}`)) {
-        const changed = config.approved.some(pin => pin.startsWith(`${name}@`));
-        problems.push({ name, dir, problem: changed ? `not approved (changed): run orca plugin update ${name}` : `not approved (new): run orca plugin enable ${name}` });
-        continue;
-      }
+      const unapproved = source === "user" ? await approvalProblem(name, dir, config.approved) : null;
+      if (unapproved !== null) { problems.push({ name, dir, problem: unapproved }); continue; }
       const loaded = await loadFolder(dir, name, source);
       if (loaded.ok) plugins.set(name, loaded.data);
       else problems.push({ name, dir, problem: loaded.error });

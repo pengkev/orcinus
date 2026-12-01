@@ -80,7 +80,7 @@ describe("an agent turn", () => {
 
     test("a box the daemon appends during a tool batch reaches the next request after the results as model text; a display-only box never does", async () => {
       let transcript: Transcript | null = null;
-      const box = (title: string | null, data: unknown, model: string | null) => ({ type: "block" as const, id: crypto.randomUUID(), plugin: "cards", kind: "cards/status", title, data, model });
+      const box = (title: string | null, data: unknown, model: string | null) => ({ type: "block" as const, id: crypto.randomUUID(), plugin: "cards", kind: "cards/status", title, data, model, parts: null });
       const s = await setup([[toolUse("t1", "echo", { text: "a" })], [text("seen")]], [echoTool(async () => {
         await transcript?.append(box(null, { secret: "only on screen" }, null));
         await transcript?.append(box("status", { n: 1 }, "build is green"));

@@ -1,9 +1,11 @@
 #!/usr/bin/env bun
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { BUILD_ID, errorMessage, fail, ok, paths, type Result } from "../config";
 import { conversationFor, listConversations, readConversation } from "../core/conversations";
 import { removeConversation } from "../core/lifecycle";
 import { runDaemon } from "../core/daemon/daemon";
+import { runHost } from "../core/host/server";
+import { runCliPluginCommand } from "./plugin-commands";
 import { ensureDaemon, say, stopDaemon } from "../core/daemon/client";
 import { runHeadless } from "../core/headless";
 import { agentProcess } from "../core/process/agent";
@@ -56,6 +58,11 @@ export async function main(argv: string[]): Promise<number> {
   if (command === "agent") {
     const get = (flag: string): string => option(args, flag) ?? "";
     return agentProcess({ conversation: get("--conversation"), agent: get("--agent"), run: get("--run"), bundle: get("--bundle"), branch: get("--branch"), cwd: get("--cwd"), fresh: args.includes("--fresh") });
+  }
+  if (command === "host") {
+    const conversation = option(args, "--conversation") ?? "";
+    if (conversation.length === 0) { out("usage: orca host --conversation <id>  (the conversation's plugin host; the daemon and agents start it on their own)\n"); return 2; }
+    return runHost(conversation, out);
   }
   if (command === "daemon") {
     return runDaemon({ conversation: option(args, "--conversation") ?? "", run: option(args, "--run") ?? "", exitWhenIdle: args.includes("--exit-when-idle"), model: option(args, "--model"), log: out });
@@ -147,6 +154,13 @@ export async function main(argv: string[]): Promise<number> {
   if (command === "help" || command === "--help" || command === "-h") { out(`usage:\n  ${USAGE}\n`); return 0; }
   const core = command === undefined ? null : coreCommand(command);
   if (core !== null) return runCommand(core, args, out, text => { process.stderr.write(text); });
+  if (command !== undefined && args.length > 0 && /^[a-z][a-z0-9-]{0,39}$/.test(command) && !existsSync(command)) {
+    const picked = await conversationArg(args);
+    if (picked.ok) {
+      const ran = await runCliPluginCommand(picked.data, command, args.filter((arg, i) => arg !== "--conversation" && args[i - 1] !== "--conversation" && arg !== "--yes"), args.includes("--yes"), out, ask);
+      if (ran !== null) return ran;
+    }
+  }
   if (command === undefined || command === "start" || !command.startsWith("-")) {
     const { startTui } = await import("../tui/app");
     return startTui(command === "start" ? args[0] ?? process.cwd() : command ?? process.cwd());
