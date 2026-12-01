@@ -14,6 +14,7 @@ export function registerPluginModules(): void {
     name: "orca-plugin-api",
     setup(build) {
       for (const specifier of PLUGIN_SPECIFIERS) build.module(specifier, () => ({ exports: { ...api }, loader: "object" }));
+      build.module("orca/events", () => ({ exports: {}, loader: "object" }));
       for (const specifier of PLUGIN_TESTING_SPECIFIERS) build.module(specifier, async () => ({ exports: await testing(), loader: "object" }));
     },
   });

@@ -74,6 +74,7 @@ const sameRows = (a: string[], b: string[]): boolean => a === b || (a.length ===
 function sameItem(a: screens.ScreenItem, b: screens.ScreenItem): boolean {
   if (a.kind !== b.kind || a.key !== b.key || a.gap !== b.gap || !sameRows(a.rows, b.rows)) return false;
   if (a.kind === "user" && b.kind === "user") return a.fill === b.fill && a.open === b.open && a.more === b.more;
+  if (a.kind === "block" && b.kind === "block") return a.title === b.title;
   if (a.kind !== "fold" || b.kind !== "fold") return true;
   return a.title === b.title && a.failed === b.failed && a.open === b.open && a.opens === b.opens;
 }
@@ -230,6 +231,7 @@ export class ChatView {
     const box = new BoxRenderable(this.ctx, { flexDirection: "column", marginTop: item.gap ? 1 : 0, flexShrink: 0 });
     if (item.kind === "rows") box.add(this.rows(item.rows));
     else if (item.kind === "user") box.add(this.user(item));
+    else if (item.kind === "block") box.add(this.block(item));
     else box.add(this.fold(item));
     return box;
   }
@@ -271,6 +273,13 @@ export class ChatView {
     }
     line.add(block);
     return line;
+  }
+
+  private block(item: Extract<screens.ScreenItem, { kind: "block" }>): BoxRenderable {
+    const frame = new BoxRenderable(this.ctx, { border: true, borderStyle: "single", borderColor: COLOURS.dark, title: ` ${item.title} `, titleColor: COLOURS.mid, titleAlignment: "left",
+      paddingX: 1, flexDirection: "column", flexShrink: 0, marginRight: 1 });
+    frame.add(this.rows(item.rows));
+    return frame;
   }
 
   private fold(item: Extract<screens.ScreenItem, { kind: "fold" }>): CollapsibleRootRenderable {

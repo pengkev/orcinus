@@ -1,4 +1,5 @@
 import { mkdir } from "node:fs/promises";
+import { emitCore } from "../events";
 import { fail, loadConfig, ok, parseJson, paths, saveConfig, type Result } from "../../config";
 import { askUser } from "../confirm";
 import { readConversation } from "../conversations";
@@ -77,6 +78,7 @@ export async function stopAgent(conversation: string, agent: string): Promise<st
   const runner = (await runners(conversation)).find(r => r.name === run.runner) ?? plainRunner;
   await runner.stop(conversation, agent);
   await updateRun(conversation, agent, { state: "stopped", endedAt: new Date().toISOString() });
+  await emitCore(conversation, "core/agent.stopped", { agent, role: run.role, branch: run.branch, state: "stopped" });
   return `stopped ${agent}`;
 }
 

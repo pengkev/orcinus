@@ -15,7 +15,7 @@ import { readInputHistory, recordInput, remember } from "../core/input-history";
 import { pending } from "../core/inbox";
 import { enabledNames } from "../core/plugins/enable";
 import { availablePlugins } from "../core/plugins/loader";
-import type { Attach, Fold, PickOptions, Row, Section, Tab, UiHost } from "../core/plugins/types";
+import type { Attach, Emit, Fold, PickOptions, Row, Section, Tab, UiHost } from "../core/plugins/types";
 import { bubblesFor, createBubble, ensureBubble, joinBubble, leaveBubbles, readBubble, setBubblePlugin } from "../core/bubbles";
 import { runners, stopAgent, stopAgents } from "../core/runner/runtime";
 import { listRuns, live } from "../core/runner/runs";
@@ -28,7 +28,7 @@ import { archivedSection, isHeading, shelved } from "./archive";
 import { isProblem, pluginDetails, pluginRows } from "./plugins-page";
 import { archiveItems, restoreItems, shelfEntry, shelfKey } from "../core/shelf";
 import { loadUis, type BoundUi } from "./plugins";
-import { composerRows, items, pieces, tail, userItem, type ComposerBox } from "./view";
+import { composerRows, items, noBlockView, pieces, tail, userItem, type BlockView, type ComposerBox } from "./view";
 import { browsing, newer, older, onRecalled, sinceClear, type Browse, type Step } from "./history";
 import { renderWork, type WorkTab } from "./work";
 import { pickHint, pickKey, pickRows, pickStart, type PickState } from "./pick";
@@ -97,6 +97,7 @@ export class App {
   private page: Page | null = null;
   private uis: BoundUi[] = [];
   private folds = new Map<string, Fold>();
+  private blockView: BlockView = noBlockView();
   private counts = "";
   private account = "";
   private bubbleName: string | null = null;
@@ -203,6 +204,7 @@ export class App {
     const loaded = await loadUis(conversation.id);
     this.uis = loaded.uis;
     this.folds = loaded.folds;
+    this.blockView = { displays: loaded.displays, cache: new Map() };
     this.activePlugins = loaded.active;
     if (loaded.problems.length > 0) this.flash(loaded.problems.join("; "));
     this.deps.terminal.setTitle?.(`orca · ${conversation.name}`);
@@ -218,7 +220,7 @@ export class App {
       this.head = this.transcript.head();
       const all = sinceClear(this.transcript.all(), this.cleared.get(id) ?? null);
       const list = pieces(all);
-      this.cached = items(list, { cols: this.deps.terminal.cols, open: this.open, folds: this.folds });
+      this.cached = items(list, { cols: this.deps.terminal.cols, open: this.open, folds: this.folds }, this.blockView);
       const last = [...list].reverse().find(p => p.kind === "text");
       this.lastText = last?.kind === "text" ? last.text : "";
       this.alerts.notices(this.chat(), pluginNotices(all, this.activePlugins));
@@ -321,7 +323,14 @@ export class App {
   }
 
   private host(bound: BoundUi): UiHost {
-    return { ...bound.ctx, note: text => { this.flash(text); },
+    const id = this.conversation.id;
+    const emit: Emit = async (event, payload) => {
+      const sent = await bound.ctx.links.emit(event, payload);
+      if (sent.ok) await this.startDaemon(id);
+      return sent;
+    };
+    const links = { ...bound.ctx.links, emit };
+    return { ...bound.ctx, links, note: text => { this.flash(text); },
       confirm: question => this.ask({ kind: "confirm", question }),
       input: (prompt, initial) => this.ask({ kind: "input", prompt, initial }),
       pick: (title, options, opts) => this.ask({ kind: "pick", title, options, opts }),

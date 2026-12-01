@@ -11,6 +11,7 @@ import { createConversation } from "../core/conversations";
 import { withInstallation } from "../core/install/installation";
 import { availablePlugins, loadForCheck, registerBuiltins } from "../core/plugins";
 import { tempHome } from "../test/home";
+import { EXAMPLE } from "../test/plugins";
 import { agentGuide, USAGE } from "./guide";
 import { main } from "./main";
 import { MCP_USAGE } from "./mcp";
@@ -95,6 +96,43 @@ describe("orca plugin", () => {
     await writeFile(join(dir, "index.ts"), pluginTemplate(name)["index.ts"] ?? "");
     return dir;
   }
+  test("plugin check passes a ui.ts written before blocks existed, typed as PluginUi through defineUi", async () => {
+    const dir = join(home.path(), "drafts", "older-ui");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "index.ts"), (pluginTemplate("older-ui")["index.ts"] ?? "").replace("ui: null", "ui: \"./ui.ts\""));
+    await writeFile(join(dir, "ui.ts"), `import { defineUi, type PluginUi } from "orca2/plugin";\nconst ui: PluginUi = defineUi({ tabs: [], counts: [], commands: [], toolLines: {}, folds: {} });\nexport default ui;\n`);
+    const { code, output } = await cli("check", dir);
+    expect(output).toContain("ok   types");
+    expect(output).toContain("older-ui: all checks passed");
+    expect(code).toBe(0);
+  }, 60_000);
+
+  test("event contracts are types for every sender and receiver: plugin check passes a correct receiver and fails an unknown event or a wrong payload", async () => {
+    registerBuiltins([EXAMPLE]);
+    try {
+      const write = async (name: string, on: string, emit: string): Promise<string> => {
+        const dir = join(home.path(), "drafts", name);
+        await mkdir(dir, { recursive: true });
+        await writeFile(join(dir, "events.ts"), `import { defineEvent, defineEvents, span, z } from "orca/plugin";\nexport default defineEvents(defineEvent("${name}/counted", "a count: { n }", z.object({ n: z.number() }), { title: () => null, model: p => \`count \${p.n}\`, render: p => [[span(String(p.n))]] }));\n`);
+        await writeFile(join(dir, "index.ts"), `import { on, type Plugin } from "orca/plugin";\nimport events from "./events";\nconst plugin: Plugin = { name: "${name}", description: "d", tools: [], prompt: [], skills: [], storage: [], hooks: { beforeTool: [], afterTool: [], beforeRequest: [], onInput: [] }, guard: [], retention: [], provides: [], uses: [], bundles: [], ui: null, background: null,\n  emits: events,\n  on: [on(${on}, async (pin, ctx) => { await ctx.links.emit(${emit}); })] };\nexport default plugin;\n`);
+        return dir;
+      };
+      const good = await cli("check", await write("counter", `"example/pinned"`, `"counter/counted", { n: pin.total + pin.text.length }`));
+      expect(good.output).toContain("ok   types");
+      expect(good.code).toBe(0);
+      const cases: [string, string, string, string][] = [
+        ["misnamed", `"example/pined"`, `"misnamed/counted", { n: 1 }`, "\"example/pined\""],
+        ["misread", `"example/pinned"`, `"misread/counted", { n: pin.missing }`, "Property 'missing' does not exist"],
+        ["missent", `"example/pinned"`, `"missent/counted", { n: pin.text }`, "Type 'string' is not assignable to type 'number'"],
+        ["unsent", `"example/pinned"`, `"unsent/nothing", { n: 1 }`, "\"unsent/nothing\""],
+      ];
+      for (const [name, on, emit, error] of cases) {
+        const bad = await cli("check", await write(name, on, emit));
+        expect([name, bad.code, bad.output.includes("FAIL types"), bad.output.includes(error)]).toEqual([name, 1, true, true]);
+      }
+    } finally { registerBuiltins([]); }
+  }, 120_000);
+
   test("an agent approves the exact local version and changes only its conversation's bubble", async () => {
     registerBuiltins([]);
     const a = await createConversation(home.path(), "a"),

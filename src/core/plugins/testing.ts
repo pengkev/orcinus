@@ -14,7 +14,7 @@ const idleProvider: Provider = {
 
 export const noLinks: Links = {
   call: async () => ({ ok: false, error: "no plugin links in this test" }),
-  emit: async () => ({ ok: true, data: 0 }),
+  emit: async () => ({ ok: true, data: null }),
   runner: async () => { const { plainRunner } = await import("../runner/plain"); return plainRunner; },
   runnerNamed: async () => null,
 };

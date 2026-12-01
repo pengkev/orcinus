@@ -1,11 +1,14 @@
 import { errorMessage, fail, ok, type Result } from "../../config";
 import { pluginData } from "../bubbles";
 import { readConversation } from "../conversations";
+import { queueEvent } from "../events";
 import { put } from "../inbox";
 import { listRuns, live } from "../runner/runs";
 import { trustState } from "../trust";
 import { enabledNames } from "./enable";
 import { availablePlugins, type LoadedPlugin } from "./loader";
+import type { AnyContract } from "./contracts";
+import { CORE_EVENTS } from "./core-events";
 import type { BackgroundContext, Links } from "./types";
 
 type Enabled = { directory: string; plugins: LoadedPlugin[] };
@@ -16,6 +19,38 @@ async function enabledPlugins(conversation: string): Promise<Result<Enabled>> {
   const { plugins } = await availablePlugins(meta.directory, await trustState(meta.directory) === "trusted");
   const names = await enabledNames(conversation);
   return ok({ directory: meta.directory, plugins: names.flatMap(name => { const loaded = plugins.get(name); return loaded === undefined ? [] : [loaded]; }) });
+}
+
+async function deliver(conversation: string, enabled: Enabled, event: string, payload: unknown, from: string): Promise<number> {
+  let delivered = 0;
+  for (const listener of enabled.plugins) for (const on of listener.plugin.on) {
+    if (on.event !== event) continue;
+    const name = listener.plugin.name;
+    try { await on.run(payload, { ...backgroundContext(conversation, name, enabled.directory), from }); delivered++; }
+    catch (error) { process.stderr.write(`${name} on ${event}: ${errorMessage(error)}\n`); }
+  }
+  return delivered;
+}
+
+export async function deliverEvent(conversation: string, event: string, payload: unknown, from: string): Promise<Result<number>> {
+  const enabled = await enabledPlugins(conversation);
+  return enabled.ok ? ok(await deliver(conversation, enabled.data, event, payload, from)) : enabled;
+}
+
+export type Resolved = { owner: string; contract: AnyContract };
+
+const ownerOf = (event: string): string => event.split("/")[0] ?? "";
+
+function contractIn(plugins: LoadedPlugin[], event: string): Resolved | null {
+  const owner = ownerOf(event);
+  if (owner === "core") { const contract = CORE_EVENTS.find(c => c.name === event); return contract === undefined ? null : { owner, contract }; }
+  const contract = plugins.find(p => p.plugin.name === owner)?.plugin.emits.find(c => c.name === event);
+  return contract === undefined ? null : { owner, contract };
+}
+
+export async function resolveContract(conversation: string, event: string): Promise<Resolved | null> {
+  const enabled = await enabledPlugins(conversation);
+  return enabled.ok ? contractIn(enabled.data.plugins, event) : null;
 }
 
 export function linksFor(conversation: string, from: string): Links {
@@ -31,19 +66,12 @@ export function linksFor(conversation: string, from: string): Links {
       catch (error) { return fail(`${plugin}/${service} failed: ${errorMessage(error)}`); }
     },
     async emit(event, payload) {
+      if (ownerOf(event) !== from) return fail(`${from} cannot send ${event}: a plugin sends only its own <plugin>/<event> events`);
       const enabled = await enabledPlugins(conversation);
       if (!enabled.ok) return enabled;
-      const declared = enabled.data.plugins.find(p => p.plugin.name === from)?.plugin.emits.find(e => e.name === event);
-      if (declared === undefined) return fail(`${from} does not declare the event ${event}`);
-      const checked = declared.check(payload);
-      if (!checked.ok) return checked;
-      let delivered = 0;
-      for (const listener of enabled.data.plugins) for (const on of listener.plugin.on) {
-        if (on.event !== `${from}/${event}`) continue;
-        try { await on.run(checked.data, { ...backgroundContext(conversation, listener.plugin.name, enabled.data.directory), from }); delivered++; }
-        catch (error) { process.stderr.write(`${listener.plugin.name} on ${from}/${event}: ${errorMessage(error)}\n`); }
-      }
-      return ok(delivered);
+      const found = contractIn(enabled.data.plugins, event);
+      if (found === null) return fail(`${from} declares no event ${event} in its events.ts (or it is off in this bubble)`);
+      return queueEvent(conversation, from, found.contract, payload);
     },
     async runner() {
       const { selectedRunner } = await import("../runner/runtime");

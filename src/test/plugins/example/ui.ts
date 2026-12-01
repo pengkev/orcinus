@@ -38,6 +38,16 @@ const ui: PluginUi = defineUi({
         await writePins(folder.data, read.data.map(p => p.id === row.id ? { ...p, by: chosen } : p));
         host.note(`${row.id} pinned by ${chosen}`);
       },
+    }, {
+      key: "c", label: "show in chat",
+      run: async (row, host) => {
+        if (row === null) return;
+        const pins = await shownPins(await host.data("conversation"));
+        const pin = pins.find(p => p.id === row.id);
+        if (pin === undefined) return;
+        const shown = await host.links.emit("example/shown", { id: pin.id, text: pin.text, by: pin.by, total: pins.length });
+        host.note(shown.ok ? `${pin.id} shown in the chat` : shown.error);
+      },
     }],
   }],
   counts: [{ id: "pins", count: async ctx => (await shownPins(await ctx.data("conversation"))).length, label: n => `${n} pin${n === 1 ? "" : "s"}` }],
