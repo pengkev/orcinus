@@ -14,7 +14,6 @@ import { hostPid, stopHost } from "../host/client";
 import { ensureDaemon, reloadDaemon, say, stopDaemon } from "./client";
 
 describe("orca reload", () => {
-  const home = tempHome("reload");
   const conversations: string[] = [];
   const children: { kill: () => void }[] = [];
   const main = resolve(import.meta.dir, "../../cli/main.ts");
@@ -24,6 +23,7 @@ describe("orca reload", () => {
     delete process.env.ORCA_SCRIPTED;
     delete process.env.ORCA_SELF;
   });
+  const home = tempHome("reload");
 
   const tool = (id: string, name: string, input: unknown) => ({ type: "tool_use", id, name, input });
   const text = (t: string) => ({ type: "text", text: t, citations: null });

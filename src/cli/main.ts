@@ -64,7 +64,7 @@ export async function main(argv: string[]): Promise<number> {
     if (conversation.length === 0) { out("usage: orca host --conversation <id>  (the conversation's plugin host; the daemon and agents start it on their own)\n"); return 2; }
     return runHost(conversation, out);
   }
-  if (command === "daemon") {
+  if (command === "daemon" && args[0] !== "stop") {
     return runDaemon({ conversation: option(args, "--conversation") ?? "", run: option(args, "--run") ?? "", exitWhenIdle: args.includes("--exit-when-idle"), model: option(args, "--model"), log: out });
   }
   if (command === "msg") {
