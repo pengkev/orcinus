@@ -7,6 +7,7 @@ import { tempHome } from "../../test/home";
 import { createConversation, type Conversation } from "../conversations";
 import { daemonPid, lockPath } from "../daemon/channel";
 import { ensureDaemon, startOnce, stopDaemon } from "../daemon/client";
+import { stopHost } from "../host/client";
 import { pending, put } from "../inbox";
 import { pidAlive, tryStorageLock } from "../lock";
 import { pluginHash, registerBuiltins } from "../plugins/loader";
@@ -160,6 +161,7 @@ describe("a daemon is started once", () => {
     for (const conversation of conversations.splice(0)) {
       await stopDaemon(conversation);
       expect(await until(async () => await daemonPid(conversation) === null)).toBe(true);
+      await stopHost(conversation);
     }
     registerBuiltins([]);
     await saveConfig({ plugins: [], runner: "plain", approved: [] });

@@ -10,6 +10,7 @@ import { tempHome } from "../../test/home";
 import { createConversation, readConversation, saveConversation, type Conversation } from "../conversations";
 import { ANTIGRAVITY_REVISION, lockPath, readStatus, request, takeCommands } from "../daemon/channel";
 import { checkAntigravityDaemon, ensureDaemon, say, stopDaemon } from "../daemon/client";
+import { stopHost } from "../host/client";
 import { runDaemon } from "../daemon/daemon";
 import { runHeadless } from "../headless";
 import { pending, put } from "../inbox";
@@ -184,6 +185,7 @@ describe("end to end through the CLI", () => {
   };
   afterAll(async () => {
     if (conversation.length > 0) await stopDaemon(conversation);
+    if (conversation.length > 0) await stopHost(conversation);
     if (group !== null) await endGroup(group);
     delete process.env.ORCA_SCRIPTED;
     delete process.env.ORCA_SELF;
@@ -268,6 +270,7 @@ describe("core events end to end", () => {
   let conversation = "";
   afterAll(async () => {
     if (conversation.length > 0) await stopDaemon(conversation);
+    if (conversation.length > 0) await stopHost(conversation);
     delete process.env.ORCA_SCRIPTED;
     delete process.env.ORCA_SELF;
   });

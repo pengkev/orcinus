@@ -20,10 +20,10 @@ import type { Provider } from "../../api";
 import type { ToolContext } from "../tools/registry";
 import { trustState } from "../trust";
 import type { Message } from "../types";
-import { manifestPlugin, type HostEnv } from "./activate";
+import { manifestPlugin, withTimeout, type HostEnv } from "./activate";
 import { legacyPlugin } from "./legacy";
 import { HOOK_EVENTS, ManifestRecord, readManifest } from "./manifest";
-import type { BoxData, HostPlugin, Registry } from "./plugin";
+import type { BoxData, Count, HostPlugin, Registry } from "./plugin";
 import { registryPlugin } from "./plugin";
 import { CallerRecord, ClientMessage, ToolResultRecord, lines, type CallerInfo, type HostMessage, type StoredView, type UiAsk } from "./protocol";
 import { socketFile, socketPathFile, hostLock } from "./where";
@@ -37,6 +37,10 @@ type Method = (call: Call) => Promise<unknown>;
 
 const IDLE_MS = 30_000;
 const ENABLED_MS = 1000;
+const COUNT_MS = 5000;
+
+export const STARTED = Date.now() - Math.round(process.uptime() * 1000);
+const detail = (error: unknown): string => error instanceof Error ? error.stack ?? error.message : String(error);
 
 const RowRecord = z.object({ id: z.string(), name: z.string(), status: z.string(), info: z.string(), tone: z.enum(["normal", "good", "warn", "bad", "dim"]) });
 const Queued = z.object({ id: z.string(), name: z.string(), from: z.string(), payload: z.json() });
@@ -65,6 +69,7 @@ export class PluginHost {
   private boxes: BoxEntry[] = [];
   private refreshing: Promise<void> | null = null;
   private written = "";
+  private readonly counting = new Map<string, Promise<Count>>();
   private draining: Promise<{ delivered: Delivered[]; boxes: BoxEntry[] }> = Promise.resolve({ delivered: [], boxes: [] });
   private readonly log: (text: string) => void;
 
@@ -277,12 +282,15 @@ export class PluginHost {
   }
 
   async counts(): Promise<unknown> {
-    const out: { plugin: string; id: string; n: number | null; text: string | null }[] = [];
-    for (const plugin of await this.enabled()) for (const status of plugin.manifest.contributes.status) {
-      try { out.push({ plugin: plugin.name, ...await plugin.count(status.id, this.uiHost(plugin.name, async () => null)) }); }
-      catch (error) { this.log(`${plugin.name} count ${status.id}: ${errorMessage(error)}\n`); }
-    }
-    return out;
+    const asked = (await this.enabled()).flatMap(plugin => plugin.manifest.contributes.status.map(status => ({ plugin, id: status.id })));
+    const counted = await Promise.all(asked.map(async ({ plugin, id }) => {
+      const key = `${plugin.name}\0${id}`;
+      const running = this.counting.get(key) ?? plugin.count(id, this.uiHost(plugin.name, async () => null)).finally(() => { this.counting.delete(key); });
+      this.counting.set(key, running);
+      try { return [{ plugin: plugin.name, ...await withTimeout(`${plugin.name} count ${id}`, running, COUNT_MS) }]; }
+      catch (error) { this.log(`${plugin.name} count ${id}: ${errorMessage(error)}\n`); return []; }
+    }));
+    return counted.flat();
   }
 
   async command(name: string, command: string, args: string, frontend: Frontend): Promise<null> {
@@ -433,7 +441,8 @@ export type HostControl = { stop: () => void; reload: () => Promise<void> };
 
 function methods(host: PluginHost, control: HostControl): Record<string, Method> {
   return {
-    hello: async () => ({ pid: process.pid, build: BUILD_ID, plugins: await host.hashes() }),
+    hello: async () => ({ pid: process.pid, build: BUILD_ID, started: STARTED, plugins: await host.hashes() }),
+    ping: async () => null,
     registry: async () => host.registry(),
     tool: async ({ params, signal }) => {
       const p = paramsOf(Named.extend({ tool: z.string(), input: z.record(z.string(), z.unknown()), caller: CallerRecord }), params);
@@ -464,7 +473,7 @@ function methods(host: PluginHost, control: HostControl): Record<string, Method>
   };
 }
 
-export const HelloRecord = z.object({ pid: z.number(), build: z.string(), plugins: z.record(z.string(), z.string()) });
+export const HelloRecord = z.object({ pid: z.number(), build: z.string(), started: z.number().default(0), plugins: z.record(z.string(), z.string()) });
 
 export type Serving = { server: Server; connections: () => number; close: () => Promise<void> };
 
@@ -544,16 +553,19 @@ export async function runHost(conversation: string, log: (text: string) => void)
   let stopping: (() => void) | null = null;
   const done = new Promise<void>(resolve => { stopping = resolve; });
   const stop = (): void => { stopping?.(); };
+  process.on("unhandledRejection", (reason: unknown) => { log(`a plugin left a rejection unhandled; the host keeps serving: ${detail(reason)}\n`); });
+  process.on("uncaughtException", (error: unknown) => { log(`a plugin threw outside a handler; the host keeps serving: ${detail(error)}\n`); });
   const bound = await bindHost(conversation, log, (_serving, host) => ({
     stop,
     reload: async () => { setTimeout(stop, 10); await Promise.resolve(host.conversation); },
   }));
   if (!bound.ok) { log(`${bound.error}\n`); return 70; }
-  const { host, serving, release } = bound.data;
+  const { host, serving, socket, release } = bound.data;
   for (const signal of ["SIGTERM", "SIGHUP", "SIGINT"] as const) process.on(signal, stop);
   let idleSince = Date.now();
   const idle = setInterval(() => {
     void (async () => {
+      if (!await Bun.file(paths.meta(conversation)).exists()) { log(`conversation ${conversation} is gone; stopping\n`); stop(); return; }
       if (serving.connections() > 0) { idleSince = Date.now(); return; }
       if (await daemonPid(conversation) !== null) { idleSince = Date.now(); return; }
       if (Date.now() - idleSince > IDLE_MS) stop();
@@ -562,10 +574,10 @@ export async function runHost(conversation: string, log: (text: string) => void)
   log(`plugin host ${String(process.pid)} for ${conversation} (${BUILD_ID})\n`);
   await done;
   clearInterval(idle);
-  await host.dispose();
-  await serving.close();
   await rm(socketPathFile(conversation), { force: true });
-  await rm(serving.server.address() === null ? "" : socketFile(conversation), { force: true });
+  await serving.close();
+  await host.dispose();
+  await rm(socket, { force: true });
   await release();
   return 0;
 }

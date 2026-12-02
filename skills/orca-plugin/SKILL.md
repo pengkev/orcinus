@@ -129,8 +129,13 @@ export const activate: Activate<NotesContract> = async host => {
 - Handlers get 30 s; a `tool.before` handler that throws or times out blocks the call. When the host is down (it
   crashed and cannot start) `tool.before` hooks block (fail closed), `tool.after` passes the result with a notice and
   plugin tools answer `plugin host unavailable: …`.
-- One event loop runs every plugin of the conversation: never block it (`*Sync` calls, busy loops). Your tool runs
-  in the host, not the agent: use `caller.cwd` and `caller.data`, not `process.cwd()`.
+- One event loop runs every plugin of the conversation: never block it (`*Sync` calls, busy loops). A host that
+  answers nothing for 30 s while a call waits is killed and started again; every call in flight then fails. Your tool
+  runs in the host, not the agent: use `caller.cwd` and `caller.data`, not `process.cwd()`.
+- A rejection nobody handles or a throw outside a handler is written to `logs/host.log` and the host keeps serving;
+  await or catch your promises all the same. A status count gets 5 s and is not asked again while it runs.
+- When the host restarts during a call (`orca reload`, a crash), `tool.before` is asked again on the new host, so
+  it must give the same answer when asked twice; a tool call and `tool.after` are not repeated.
 
 ## Tests (plugin.json shape)
 
