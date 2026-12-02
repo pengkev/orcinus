@@ -5,10 +5,13 @@ import { put, withdraw } from "../inbox";
 import { launch, selectedRunner } from "../runner/runtime";
 import { newRun, readRun, writeRun } from "../runner/runs";
 import type { Delivery, Message } from "../types";
-import { ANTIGRAVITY_REVISION, daemonPid, markReload, readStatus, reloadSummary, request } from "./channel";
+import { ANTIGRAVITY_REVISION, claimStart, daemonPid, markReload, readStatus, reloadSummary, request, startInFlight } from "./channel";
 import { reloadHost } from "../host/client";
 
 export const STOP_WAIT_MS = 10_000;
+export const RELOAD_WAIT_MS = 20_000;
+export const DAEMON_START_MS = 120_000;
+const DAEMON_BOOT_MS = 5000;
 
 export async function checkAntigravityDaemon(conversation: string, selecting: boolean): Promise<Result<null>> {
   let retiring: string | null = null;
@@ -38,11 +41,24 @@ export async function ensureDaemon(conversation: string, model: string | null): 
   if (running !== null) return ok(running);
   const meta = await readConversation(conversation);
   if (meta === null) return fail(`no conversation ${conversation}`);
+  return startOnce(conversation, meta.directory, model, DAEMON_START_MS);
+}
+
+export async function startOnce(conversation: string, directory: string, model: string | null, startMs: number): Promise<Result<number>> {
+  const release = await claimStart(conversation);
+  if (release === null) return joinStart(conversation, startMs + 2 * DAEMON_BOOT_MS);
+  try { return await startDaemon(conversation, directory, model, startMs); } finally { await release(); }
+}
+
+async function startDaemon(conversation: string, directory: string, model: string | null, startMs: number): Promise<Result<number>> {
+  const running = await daemonPid(conversation);
+  if (running !== null) return ok(running);
   const record = newRun({ conversation, agent: "orchestrator", role: "orchestrator", bundle: "orchestrator", branch: "", runner: (await selectedRunner(conversation)).name });
   await writeRun(record);
-  const launched = await launch(record, meta.directory, model === null ? [] : ["--model", model], "daemon");
+  const launched = await within(launch(record, directory, model === null ? [] : ["--model", model], "daemon"), startMs);
+  if (launched === null) return fail(`the ${record.runner} runner did not start the daemon within ${Math.round(startMs / 1000)} s; see ${record.log}`);
   if (!launched.ok) return launched;
-  for (let i = 0; i < 50; i++) {
+  for (let i = 0; i < DAEMON_BOOT_MS / 100; i++) {
     const pid = await daemonPid(conversation);
     if (pid !== null) return ok(pid);
     const run = await readRun(conversation, "orchestrator");
@@ -50,6 +66,27 @@ export async function ensureDaemon(conversation: string, model: string | null): 
     await Bun.sleep(100);
   }
   return fail(`the daemon did not start; see ${record.log}`);
+}
+
+async function joinStart(conversation: string, waitMs: number): Promise<Result<number>> {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const pid = await daemonPid(conversation);
+    if (pid !== null) return ok(pid);
+    if (!await startInFlight(conversation)) {
+      const late = await daemonPid(conversation);
+      return late !== null ? ok(late) : fail(`another start of this chat's daemon ended without a daemon; see ${(await readRun(conversation, "orchestrator"))?.log ?? "the orchestrator log"}`);
+    }
+    if (Date.now() >= deadline) return fail(`another process is still starting this chat's daemon after ${Math.round(waitMs / 1000)} s`);
+    await Bun.sleep(100);
+  }
+}
+
+function within<T>(work: Promise<T>, ms: number): Promise<T | null> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { resolve(null); }, ms);
+    work.then(value => { clearTimeout(timer); resolve(value); }, (error: unknown) => { clearTimeout(timer); reject(error instanceof Error ? error : new Error(String(error))); });
+  });
 }
 
 export async function say(conversation: string, text: string, images: string[], delivery: Delivery): Promise<Message> {

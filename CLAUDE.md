@@ -76,6 +76,13 @@ What the core is:
 - The plain runner (`src/core/runner/`): agents are detached child processes with a log and a run record
   (`runs/<agent>.json`); workers in a Git checkout get a worktree under `~/.orca/worktrees/`. Runner plugins (tmux,
   rex) start agents through the core's `launchCommand`; `/mux` saves the choice as `runner` in config.toml.
+- Started once: an agent process holds the storage lock `runs/<agent>.holder` while it runs, and a second process
+  for the same agent exits with 70. A run record changes only under `runs/<agent>.json.lock`; the launcher adds the
+  runner's handle, the agent its own pid, and a process writes only the record whose `run` id it was started with
+  (`updateOwnRun`). A daemon start holds `daemon/starting` (`ensureDaemon`): other callers wait for it instead of
+  launching, a dead owner's marker is taken over, and a live owner gives its start up after 120 s. A plugin host start is
+  claimed the same way (`host/starting`): one caller spawns `orca host`, the others wait for its socket; the host
+  itself serves only while it holds `host/lock`, and writes `host/sock.path` atomically after it listens.
 - Memory: workers compact in the foreground at 90% of the window; the orchestrator keeps background rolling memory
   from 25% (~50k verbatim tail). Everything compaction replaces is archived in `archive.sqlite`; `memory search`
   finds it. Bubbles share memory nodes, notebook pages, behavior lines and plugin switches.

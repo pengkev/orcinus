@@ -14,7 +14,7 @@ import { noLinks } from "../plugins/testing";
 import type { ToolContext } from "../tools/registry";
 import { openTranscript } from "../transcript";
 import { renderParts } from "../blocks";
-import { hostPid, reloadHost, stopHost } from "./client";
+import { ensureHost, hostPid, reloadHost, stopHost } from "./client";
 import { hostRegistry, memoryText, runPluginCommand, statusCounts, tabAction, tabRows } from "./remote";
 import { definePlugin, defineUi, noHooks } from "../plugins/types";
 import { StoredViewRecord, type UiAsk } from "./protocol";
@@ -198,6 +198,13 @@ describe("the plugin host", () => {
     expect(await hostPid(doomed.id)).toBeNull();
     expect(existsSync(socketFile(doomed.id))).toBe(false);
     expect(doomedHost === null ? false : pidAlive(doomedHost)).toBe(false);
+
+    const raced = await createConversation(work, "raced");
+    const sockets = await Promise.all(Array.from({ length: 6 }, () => ensureHost(raced.id)));
+    expect(new Set(sockets.map(r => settled(r))).size).toBe(1);
+    const hostLog = readFileSync(join(paths.logs(raced.id), "host.log"), "utf8").split("\n");
+    expect([hostLog.filter(line => line.startsWith("plugin host ")).length, hostLog.filter(line => line.includes("another plugin host")).length]).toEqual([1, 0]);
+    await stopHost(raced.id);
 
     await stopHost(c.id);
     process.env.ORCA_SELF = JSON.stringify(["false"]);

@@ -1,14 +1,15 @@
 import { openSync, closeSync, mkdirSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import { join } from "node:path";
 import { z } from "zod";
 import { BUILD_ID, errorMessage, fail, ok, parseJson, paths, type Result } from "../../config";
-import { lockOwner, pidAlive } from "../lock";
+import { lockHeld, lockOwner, ownerAlive, pidAlive, tryStorageLock } from "../lock";
 import { builtinPlugins, forgetPluginModules } from "../plugins/loader";
 import { selfCommand } from "../runner/runtime";
 import { HostMessage, type UiAsk } from "./protocol";
 import { bindHost, HelloRecord, type PluginHost, type Serving } from "./server";
-import { hostLock, socketFile, socketPathFile } from "./where";
+import { hostLock, socketFile, socketPathFile, startingLock } from "./where";
 
 export type Frontend = (ask: UiAsk) => Promise<unknown>;
 export type CallOptions = { frontend: Frontend | null; signal: AbortSignal | null };
@@ -122,7 +123,16 @@ function open(path: string, key: string): Promise<Result<Connection>> {
 
 async function hostAlive(conversation: string): Promise<boolean> {
   const owner = await lockOwner(hostLock(conversation));
-  return owner !== null && pidAlive(owner.pid);
+  return owner !== null && ownerAlive(owner);
+}
+
+async function hostReady(conversation: string): Promise<string | null> {
+  if (!await hostAlive(conversation) || !await Bun.file(socketPathFile(conversation)).exists()) return null;
+  const path = await readSocket(conversation);
+  const probe = await open(path, `probe\0${conversation}`);
+  if (!probe.ok) return null;
+  probe.data.close();
+  return path;
 }
 
 function startInProcess(conversation: string): Promise<Result<InProcess>> {
@@ -174,23 +184,39 @@ export async function ensureHost(conversation: string): Promise<Result<string>> 
     const started = await startInProcess(conversation);
     return started.ok ? ok(started.data.socket) : started;
   }
-  if (await hostAlive(conversation)) {
-    const path = await readSocket(conversation);
-    if (await Bun.file(socketPathFile(conversation)).exists()) return ok(path);
-  }
-  const spawned = spawnHost(conversation);
-  if (!spawned.ok) return fail(`plugin host unavailable: ${spawned.error}`);
-  const deadline = Date.now() + HOST_START_MS;
-  while (Date.now() < deadline) {
-    if (await hostAlive(conversation) && await Bun.file(socketPathFile(conversation)).exists()) {
-      const path = await readSocket(conversation);
-      const probe = await open(path, `probe\0${conversation}`);
-      if (probe.ok) { probe.data.close(); return ok(path); }
+  const ready = await hostReady(conversation);
+  if (ready !== null) return ok(ready);
+  await mkdir(paths.host(conversation), { recursive: true, mode: 0o700 });
+  const release = await tryStorageLock(startingLock(conversation), conversation);
+  if (release === null) return joinHostStart(conversation);
+  try {
+    const late = await hostReady(conversation);
+    if (late !== null) return ok(late);
+    const spawned = spawnHost(conversation);
+    if (!spawned.ok) return fail(`plugin host unavailable: ${spawned.error}`);
+    const deadline = Date.now() + HOST_START_MS;
+    while (Date.now() < deadline) {
+      const path = await hostReady(conversation);
+      if (path !== null) return ok(path);
+      if (spawned.data.exited() && !await hostAlive(conversation)) break;
+      await Bun.sleep(50);
     }
-    if (spawned.data.exited() && !await hostAlive(conversation)) break;
+    return fail(`plugin host unavailable: it did not start; see ${join(paths.logs(conversation), "host.log")}`);
+  } finally { await release(); }
+}
+
+async function joinHostStart(conversation: string): Promise<Result<string>> {
+  const deadline = Date.now() + HOST_START_MS + 2000;
+  while (Date.now() < deadline) {
+    const path = await hostReady(conversation);
+    if (path !== null) return ok(path);
+    if (!await lockHeld(startingLock(conversation))) {
+      const late = await hostReady(conversation);
+      return late !== null ? ok(late) : fail(`plugin host unavailable: another start of it ended without a host; see ${join(paths.logs(conversation), "host.log")}`);
+    }
     await Bun.sleep(50);
   }
-  return fail(`plugin host unavailable: it did not start; see ${join(paths.logs(conversation), "host.log")}`);
+  return fail("plugin host unavailable: another process is still starting it");
 }
 
 async function connection(conversation: string): Promise<Result<Connection>> {

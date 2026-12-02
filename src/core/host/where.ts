@@ -6,6 +6,7 @@ import { paths } from "../../config";
 const SOCKET_BYTES = 100;
 
 export const hostLock = (conversation: string): string => join(paths.host(conversation), "lock");
+export const startingLock = (conversation: string): string => join(paths.host(conversation), "starting");
 export const socketPathFile = (conversation: string): string => join(paths.host(conversation), "sock.path");
 export const viewsFile = (conversation: string): string => join(paths.host(conversation), "views.jsonl");
 
