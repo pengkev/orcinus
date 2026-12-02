@@ -12,7 +12,8 @@ import { writeStatus } from "../core/daemon/channel";
 import { pending } from "../core/inbox";
 import { removeConversation } from "../core/lifecycle";
 import { pluginHash } from "../core/plugins/loader";
-import { builtinPlugins, defineBackground, definePlugin, noHooks, registerBuiltins, type BuiltinPlugin } from "../core/plugins";
+import { say } from "../core/daemon/client";
+import { builtinPlugins, defineBackground, definePlugin, defineUi, noHooks, registerBuiltins, type BuiltinPlugin } from "../core/plugins";
 import { setTrust } from "../core/trust";
 import { tempHome } from "../test/home";
 import { EXAMPLE, runnerPlugin } from "../test/plugins";
@@ -891,6 +892,91 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       for (const start of starts.get(first) ?? []) start.resolve({ ok: false, error: "the first is broken" });
       expect(await t.shows("daemon: the first is broken")).toContain("daemon: the first is broken");
       a.stop();
+    });
+
+    test("a message waiting for a daemon whose start is slow asks for that start once, not again every slow poll; after the start fails the next slow poll asks again", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-wake-"));
+      const c = await createConversation(dir, null);
+      const starts: PromiseWithResolvers<Result<number>>[] = [];
+      const clock = { now: 0 };
+      const asked = { next: Promise.withResolvers<null>() };
+      const t = fakeTerminal();
+      const a = new App({ terminal: t.terminal, directory: dir, now: () => clock.now, clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }),
+        pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {},
+        ensureDaemon: () => {
+          const start = Promise.withResolvers<Result<number>>();
+          starts.push(start);
+          asked.next.resolve(null);
+          return start.promise;
+        } });
+      const slowPolls = async (periods: number): Promise<void> => {
+        for (let period = 0; period < periods; period++) {
+          clock.now += 2001;
+          asked.next = Promise.withResolvers<null>();
+          await Promise.race([a.poll(), asked.next.promise]);
+        }
+      };
+      await a.start();
+      await asked.next.promise;
+      starts[0]?.resolve({ ok: true, data: 0 });
+      const called = async (times: number): Promise<void> => { while (starts.length < times) await Bun.sleep(5); };
+      await say(c.id, "anyone there", [], "steer");
+      await slowPolls(4);
+      await called(2);
+      expect(starts.length - 1).toBe(1);
+      starts[1]?.resolve({ ok: false, error: "the runner is broken" });
+      await slowPolls(3);
+      await called(3);
+      expect(starts.length - 1).toBe(2);
+      expect(t.text()).not.toContain("the runner is broken");
+      for (const start of starts) start.resolve({ ok: true, data: 0 });
+      a.stop();
+    });
+
+    test("a poll that is still running is not overlapped by the next one, which runs once it ends", async () => {
+      const before = builtinPlugins();
+      const gates: PromiseWithResolvers<null>[] = [];
+      const counting = { running: 0, most: 0, held: true };
+      const release = (): void => { counting.held = false; for (const gate of gates) gate.resolve(null); };
+      registerBuiltins([{ ...EXAMPLE, ui: async () => ({ default: defineUi({ tabs: [], commands: [], toolLines: {}, folds: {}, counts: [{ id: "slow", label: n => `${n} slow`,
+        count: async () => {
+          if (!counting.held) return 0;
+          const gate = Promise.withResolvers<null>();
+          counting.running++;
+          counting.most = Math.max(counting.most, counting.running);
+          gates.push(gate);
+          await gate.promise;
+          counting.running--;
+          return 0;
+        } }] }) }) }]);
+      await saveConfig({ plugins: ["example"] });
+      const clock = { now: 0 };
+      const t = fakeTerminal();
+      const a = new App({ terminal: t.terminal, directory: mkdtempSync(join(tmpdir(), "orca-tui-overlap-")), now: () => clock.now, ensureDaemon: async () => ({ ok: true, data: 0 }),
+        clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }),
+        openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {} });
+      const counted = async (calls: number, ms: number): Promise<number> => {
+        for (let waited = 0; waited < ms && gates.length < calls; waited += 10) await Bun.sleep(10);
+        return gates.length;
+      };
+      try {
+        const starting = a.start();
+        expect(await counted(1, 5000)).toBe(1);
+        clock.now += 2001;
+        const next = a.poll();
+        const overlapping = await counted(2, 500);
+        gates[0]?.resolve(null);
+        const afterwards = await counted(2, 5000);
+        release();
+        await next;
+        await starting;
+        expect({ overlapping, afterwards, most: counting.most }).toEqual({ overlapping: 1, afterwards: 2, most: 1 });
+      } finally {
+        release();
+        a.stop();
+        registerBuiltins(before);
+        await saveConfig({ plugins: [] });
+      }
     });
 
     test("plugin pages and commands load after the paint: keys work meanwhile, a command waits for its plugin, and what loaded for a chat the user left is dropped", async () => {

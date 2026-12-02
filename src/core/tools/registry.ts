@@ -22,8 +22,10 @@ export type AgentInfo = {
 
 export type SpawnRequest = { bundle: string; branch: string; brief: string; fresh: boolean; images: string[]; runner: string | null };
 
+export type Spawned = AgentInfo & { delivered: boolean };
+
 export type Runtime = {
-  spawn: (request: SpawnRequest) => Promise<AgentInfo>;
+  spawn: (request: SpawnRequest) => Promise<Spawned>;
   agents: () => Promise<AgentInfo[]>;
   stop: (agent: string) => Promise<string>;
   show: (agent: string) => Promise<string>;
