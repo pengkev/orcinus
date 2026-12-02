@@ -120,12 +120,12 @@ class OpenTuiTerminal implements PaintingTerminal {
     return this.live !== null && this.live.renderer.copyToClipboardOSC52(text);
   }
 
-  async handOver(argv: string[]): Promise<number> {
+  async handOver(argv: string[], directory: string): Promise<number> {
     const renderer = this.live?.renderer ?? null;
     if (renderer !== null) await renderer.suspend();
     try {
       const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== "TMUX" && key !== "TMUX_PANE"));
-      return await Bun.spawn(argv, { stdin: "inherit", stdout: "inherit", stderr: "inherit", env }).exited;
+      return await Bun.spawn(argv, { cwd: directory, stdin: "inherit", stdout: "inherit", stderr: "inherit", env }).exited;
     } finally {
       if (renderer !== null) await renderer.resume();
       if (this.latest !== null) this.live?.display.show(this.latest);

@@ -20,9 +20,18 @@ curl -fsSL https://raw.githubusercontent.com/wabarurse/orca/main/install.sh | sh
 ## Log in
 
 ```sh
-orca login anthropic
-orca login openai
+orca login gemini personal
+orca login openai personal
+orca login anthropic personal
 ```
+
+For Google subscriptions, install [Google’s Antigravity CLI](https://antigravity.google/docs/install/) (`agy`).
+In an Orca chat, run `/login gemini personal` and choose your Google account. The header then shows
+`gemini:personal`. Use `/model` to choose a Gemini model.
+
+Names like `personal` and `work` are local labels. Google’s CLI keeps one account signed in per OS user.
+Use `/accounts gemini:work` to switch labels or `/logout gemini work` to forget one.
+Gemini handles text turns with its own tools and history. Open `/gemini` if Google asks you to verify your account.
 
 ## Then
 

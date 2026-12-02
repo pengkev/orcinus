@@ -3,14 +3,16 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFil
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readAntigravityProfiles, selectAntigravityProfile } from "../api/auth/antigravity-profiles";
 import { fail, loadConfig, ok, paths } from "../config";
 import { ensureBubble } from "../core/bubbles";
 import { ensureBuiltinSkills } from "../core/builtin-skills";
-import { COMMANDS, commandUsage } from "../core/commands";
-import { createConversation } from "../core/conversations";
+import { command, COMMANDS, commandUsage } from "../core/commands";
+import { createConversation, readConversation } from "../core/conversations";
 import { withInstallation } from "../core/install/installation";
 import { availablePlugins, loadForCheck, registerBuiltins } from "../core/plugins";
 import { tempHome } from "../test/home";
+import { runCommand } from "./commands";
 import { agentGuide, USAGE } from "./guide";
 import { main } from "./main";
 import { MCP_USAGE } from "./mcp";
@@ -295,5 +297,30 @@ describe("install:local", () => {
     writeFileSync(join(fresh, ".local", "bin", "orca"), "#!/bin/sh\n");
     const launcher = await withInstallation(fresh, false, installation => installation.replace(binary(fresh, "x")));
     expect(launcher.ok ? "" : launcher.error).toContain("launcher script you wrote yourself");
+  });
+});
+
+describe("orca logout gemini", () => {
+  const home = tempHome("cli-gemini");
+
+  test("CLI logout is limited to the requested Gemini subscription alias", async () => {
+    const logout = command("logout");
+    if (logout === null) throw new Error("missing logout command");
+    const chat = await createConversation(home.path(), "logout");
+    const config = await loadConfig();
+    await selectAntigravityProfile("work", false, async () => ok(null), null);
+    await selectAntigravityProfile("personal", false, async () => ok(null), null);
+    const messages: string[] = [];
+    const write = (s: string) => { messages.push(s); };
+    for (const provider of ["anthropic", "openai", "google"]) {
+      expect(await runCommand(logout, [provider, "work", "--conversation", chat.id], write, write)).toBe(1);
+      expect(messages.at(-1)).toContain("usage: /logout gemini");
+    }
+    expect((await readAntigravityProfiles()).profiles).toEqual(["personal", "work"]);
+    expect(await runCommand(logout, ["gemini", "work", "--conversation", chat.id], write, write)).toBe(0);
+    expect(messages.at(-1)).toContain("removed saved gemini:work");
+    expect(await readAntigravityProfiles()).toEqual({ profiles: ["personal"], selected: "personal" });
+    expect(await loadConfig()).toEqual(config);
+    expect(await readConversation(chat.id)).toEqual(chat);
   });
 });

@@ -14,7 +14,7 @@ export async function provider(name: ProviderName, options: { promptCache?: bool
   const profile = activeProfile(options.profile ?? "");
   if (name === "anthropic") {
     if (process.env.ANTHROPIC_CUSTOM_HEADERS?.split("\n").some((line) => /^\s*authorization\s*:/i.test(line)) === true) {
-      return fail("custom anthropic authorization headers are unsupported; use /login anthropic for claude code subscription access.");
+      return fail(`custom anthropic authorization headers are unsupported. Run /login anthropic ${profile} to use your subscription.`);
     }
     if ((await readClaudeTokens(profile)) === null) return fail(`claude profile '${profile}' is not signed in; run /login anthropic ${profile}.`);
     return ok(metered({ account: `${name}:${profile}`, ...anthropic(new Anthropic({

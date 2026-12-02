@@ -2,6 +2,7 @@ import { basename } from "node:path";
 import { readFile } from "node:fs/promises";
 import { saveViewer, viewerHere } from "../core/viewer";
 import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../config";
+import { readAntigravityProfiles } from "../api/auth/antigravity-profiles";
 import { contextWindow } from "../api/model";
 import { answerConfirm, pendingConfirms, type Confirm } from "../core/confirm";
 import { createConversation, listConversations, readConversation, type Conversation } from "../core/conversations";
@@ -178,6 +179,7 @@ export class App {
   }
 
   stop(): void {
+    this.signing?.controller.abort();
     if (this.timer !== null) clearInterval(this.timer);
     if (this.frame !== null) clearInterval(this.frame);
     this.alerts.leave();
@@ -296,6 +298,8 @@ export class App {
     const config = await loadConfig();
     const meta = await readConversation(id);
     const bubbleName = meta?.noBubble === true ? null : meta === null || meta.bubble === null ? null : (await readBubble(meta.bubble))?.name ?? meta.bubble;
+    const subscription = meta?.antigravity ?? null;
+    const profiles = subscription === null ? null : await readAntigravityProfiles();
     const viewClear = await readViewClear(id);
     if (this.conversation.id !== id) return;
     if (viewClear !== null && viewClear.at > (this.viewClears.get(id) ?? this.openedAt)) {
@@ -309,12 +313,17 @@ export class App {
       if (tab !== undefined && tab.name !== meta.name) { tab.name = meta.name; this.deps.terminal.setTitle?.(`orca · ${meta.name}`); }
     }
     this.alerts.configure(config.notifications, config.notificationChannel);
-    this.model = meta?.model ?? config.model;
-    this.learn(this.model);
-    this.settings = settingsLabel(meta);
+    this.model = subscription === null ? meta?.model ?? config.model : subscription.model ?? "Gemini default";
+    if (subscription === null) this.learn(this.model);
+    this.settings = subscription === null ? settingsLabel(meta) : "";
     this.bubbleName = bubbleName;
     this.noBubble = meta?.noBubble === true;
-    this.account = this.model.startsWith("claude") ? `anthropic:${config.account.length > 0 ? config.account : "default"}` : `openai:${config.openaiAccount.length > 0 ? config.openaiAccount : "default"}`;
+    if (subscription === null || profiles === null) {
+      this.account = this.model.startsWith("claude") ? `anthropic:${config.account.length > 0 ? config.account : "default"}` : `openai:${config.openaiAccount.length > 0 ? config.openaiAccount : "default"}`;
+    } else {
+      const status = profiles.selected === subscription.profile ? "" : profiles.profiles.includes(subscription.profile) ? " (inactive)" : " (signed out)";
+      this.account = `gemini:${subscription.profile}${status}`;
+    }
   }
 
   private async answerConfirms(): Promise<void> {
@@ -476,7 +485,8 @@ export class App {
     if (text.length > 0) await this.remember(text);
     else this.history = browsing(this.history.entries);
     if (text.startsWith("/")) { await this.command(text); return; }
-    await say(this.conversation.id, text, this.images, delivery);
+    try { await say(this.conversation.id, text, this.images, delivery); }
+    catch (error) { this.input.setValue(text); this.failed(error); return; }
     this.images = [];
     this.deps.terminal.scroll("end");
     await this.startDaemon(this.conversation.id);
@@ -605,14 +615,13 @@ export class App {
       stopAgents: conversation => this.deps.stopAgents(conversation),
       write,
       openBrowser: async url => { await this.deps.openUrl(url); },
+      handOver: async argv => ok(await this.deps.terminal.handOver(argv, fallback.directory)),
       signal,
     };
   }
 
   private async runCore(c: CoreCommand, run: Run, given: string[]): Promise<void> {
-    if (c.name === "login" && this.signing !== null) { this.flash("a sign-in is already waiting; esc cancels it", true); return; }
-    const signing = c.name === "login" ? { controller: new AbortController(), text: "signing in…   esc cancels" } : null;
-    const ctx = this.commandContext(signing === null ? null : signing.controller.signal, text => { if (signing !== null) { signing.text = `${text.trim()}   esc cancels`; this.draw(); } });
+    const ctx = this.commandContext(null, () => {});
     let args = given;
     if (args.length === 0 && c.ask !== null) {
       if (c.ask.kind === "input") {
@@ -625,9 +634,21 @@ export class App {
         const picked = await this.choose(listed.data.title, listed.data.choices);
         if (picked === null) return;
         args = [picked];
+        if (c.name === "login") {
+          const name = await this.ask({ kind: "input", prompt: `Account name for ${picked}: `, initial: "" });
+          if (name === null) return;
+          args.push(name.trim());
+        }
       }
     }
-    this.signing = signing;
+    const authenticating = c.name === "login" || c.name === "logout" || (c.name === "accounts" && args[0]?.startsWith("gemini:") === true);
+    if (this.signing !== null && (authenticating || c.name === "accounts")) { this.flash("an account change is already waiting; esc cancels it", true); return; }
+    const signing = authenticating ? { controller: new AbortController(), text: c.name === "logout" ? "signing out…   esc cancels" : "signing in…   esc cancels" } : null;
+    if (signing !== null) {
+      this.signing = signing;
+      ctx.signal = signing.controller.signal;
+      ctx.write = text => { signing.text = `${text.trim()}   esc cancels`; this.draw(); };
+    }
     this.draw();
     const done = await run(args, ctx).catch((error: unknown) => fail(errorMessage(error)));
     if (signing !== null) this.signing = null;
@@ -849,7 +870,7 @@ export class App {
 
   private async attach(plan: Attach): Promise<void> {
     if (plan.kind === "shown") { this.flash(plan.note); return; }
-    const code = await this.deps.terminal.handOver(plan.argv);
+    const code = await this.deps.terminal.handOver(plan.argv, process.cwd());
     this.head = "unset";
     this.flash(code === 0 ? "back from the window" : `the window exited ${code}`);
   }
@@ -909,7 +930,7 @@ export class App {
     footer.push(...box.rows);
     const fin = this.cached.length === 0 && this.queued.length === 0 && !this.busy ? null : { time: this.deps.now(), active: this.busy };
     const header: screens.ScreenHeader = { tabs: this.openTabs.map(tab => ({ label: tab.name, active: tab.id === this.conversation.id, busy: tab.id === this.conversation.id ? this.busy : tab.busy })), bubble: this.noBubble ? "no bubble" : this.bubbleName === null ? null : `bubble ${this.bubbleName}`,
-      account: this.account.length > 0 ? `${this.account} · ${this.model}${this.settings}${contextLine(this.status?.contextTokens ?? null, this.model)}` : null, details: [this.conversation.directory], fin };
+      account: this.account.length > 0 ? `${this.account} · ${this.model}${this.settings}${this.conversation.antigravity === null ? contextLine(this.status?.contextTokens ?? null, this.model) : ""}` : null, details: [this.conversation.directory], fin };
     const sent = this.busy ? [] : this.queued.map(m => userItem(m.text, `sent-${m.id}`, { cols, open: this.open }));
     t.show({ kind: "chat", header, items: [...this.cached, ...sent], tail: tail(this.events, this.lastText, cols, this.deps.now(), this.busy, this.waiting),
       welcome: whaleRows(cols, t.rows - HEADER_ROWS - footer.length), footer, cursor });

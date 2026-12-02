@@ -17,15 +17,23 @@ export async function cliConversation(given: string | null, cwd: string): Promis
 }
 
 export function cliContext(given: string | null, cwd: string, out: Out): CommandContext {
-  return {
+  const ctx: CommandContext = {
     conversation: () => cliConversation(given, cwd),
     directory: cwd,
     ensureDaemon: conversation => ensureDaemon(conversation, null),
     stopAgents,
     write: text => { out(`${text}\n`); },
     openBrowser: async url => { Bun.spawn(process.platform === "darwin" ? ["open", url] : ["xdg-open", url], { stdout: "ignore", stderr: "ignore" }); },
+    handOver: async argv => {
+      if (process.stdin.isTTY !== true || process.stdout.isTTY !== true) return fail("Gemini needs an interactive terminal; run this command from your terminal");
+      const target = given ?? process.env.ORCA_CONVERSATION ?? null;
+      const conversation = target === null ? null : await readConversation(target);
+      if (target !== null && conversation === null) return fail(`no conversation ${target}`);
+      return ok(await Bun.spawn(argv, { cwd: conversation?.directory ?? cwd, stdin: "inherit", stdout: "inherit", stderr: "inherit", ...(ctx.signal === null ? {} : { signal: ctx.signal }) }).exited);
+    },
     signal: null,
   };
+  return ctx;
 }
 
 export function splitArgs(args: string[]): { positional: string[]; conversation: string | null } {
@@ -49,10 +57,27 @@ export async function runCommand(c: CoreCommand, args: string[], out: Out, err: 
     const listed = await c.ask.choices(ctx);
     if (!listed.ok) { err(`orca: ${listed.error}\n`); return 1; }
     out(`${listed.data.title.split("   ")[0] ?? c.name}; orca ${c.name} ${c.args} sets one:\n`);
-    for (const choice of listed.data.choices) out(`${choice.current ? "*" : " "} ${choice.value}${choice.detail.length > 0 ? `  ${choice.detail}` : ""}\n`);
+    for (const choice of listed.data.choices) {
+      const description = choice.detail === choice.value ? choice.label : choice.detail;
+      out(`${choice.current ? "*" : " "} ${choice.value}${description.length > 0 && description !== choice.value ? `  ${description}` : ""}\n`);
+    }
     return 0;
   }
-  const done = await run(positional, ctx);
+  const googleAuth = (c.name === "login" || c.name === "logout") && positional[0] === "gemini"
+    || c.name === "accounts" && positional[0]?.startsWith("gemini:") === true;
+  const controller = new AbortController();
+  const cancel = (): void => { controller.abort(); };
+  if (googleAuth) {
+    ctx.signal = controller.signal;
+    process.once("SIGINT", cancel);
+    process.once("SIGTERM", cancel);
+  }
+  const done = await run(positional, ctx).finally(() => {
+    if (googleAuth) {
+      process.off("SIGINT", cancel);
+      process.off("SIGTERM", cancel);
+    }
+  });
   if (!done.ok) { err(`orca: ${done.error}\n`); return 1; }
   out(`${done.data}\n`);
   return 0;
