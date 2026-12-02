@@ -66,7 +66,8 @@ export async function main(argv: string[]): Promise<number> {
     const picked = await conversationArg(args);
     if (!picked.ok) return refuse(picked.error);
     const conversation = picked.data;
-    await say(conversation, text, [], "steer");
+    const sent = await say(conversation, text, [], "steer").then(() => ok(null), (error: unknown) => fail(errorMessage(error)));
+    if (!sent.ok) return refuse(sent.error);
     const started = await ensureDaemon(conversation, null);
     if (!started.ok) return refuse(started.error);
     out(`sent to ${conversation}\n`);

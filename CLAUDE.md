@@ -58,6 +58,10 @@ What the core is:
   after the current tool batch), Tab while busy as follow-up.
 - The orchestrator daemon (`src/core/daemon/`): one process per conversation runs every orchestrator turn, the
   plugins' background watchers and an exit watchdog; TUIs and `orca msg` only read files and write the inbox.
+- Deleting a chat (`removeConversation`, `src/core/lifecycle.ts`) first writes `conversations/<id>/deleting`. From
+  then on the chat is in no list and gets no message, daemon, reload or TUI switch (`listConversations`, `say`,
+  `ensureDaemon`, `runDaemon`, `reloadDaemon`), while `readConversation` still serves the plugins' `remove` hooks. A
+  delete that stops halfway stays hidden; `orca delete --conversation <id>` (or `orca clean`) finishes it.
 - The plain runner (`src/core/runner/`): agents are detached child processes with a log and a run record
   (`runs/<agent>.json`); workers in a Git checkout get a worktree under `~/.orca/worktrees/`. Runner plugins (tmux,
   rex) start agents through the core's `launchCommand`; `/mux` saves the choice as `runner` in config.toml.

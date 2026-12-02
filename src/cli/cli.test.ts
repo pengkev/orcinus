@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +8,8 @@ import { fail, loadConfig, ok, paths } from "../config";
 import { ensureBubble } from "../core/bubbles";
 import { ensureBuiltinSkills } from "../core/builtin-skills";
 import { command, COMMANDS, commandUsage } from "../core/commands";
-import { createConversation, readConversation } from "../core/conversations";
+import { createConversation, markDeleting, readConversation } from "../core/conversations";
+import { pending } from "../core/inbox";
 import { withInstallation } from "../core/install/installation";
 import { availablePlugins, loadForCheck, registerBuiltins } from "../core/plugins";
 import { tempHome } from "../test/home";
@@ -297,6 +298,34 @@ describe("install:local", () => {
     writeFileSync(join(fresh, ".local", "bin", "orca"), "#!/bin/sh\n");
     const launcher = await withInstallation(fresh, false, installation => installation.replace(binary(fresh, "x")));
     expect(launcher.ok ? "" : launcher.error).toContain("launcher script you wrote yourself");
+  });
+});
+
+describe("orca delete", () => {
+  const home = tempHome("cli-delete");
+
+  async function run(argv: string[]): Promise<{ code: number; out: string; err: string }> {
+    const out: string[] = [], err: string[] = [];
+    const stdout = process.stdout.write.bind(process.stdout), stderr = process.stderr.write.bind(process.stderr);
+    process.stdout.write = (chunk: string | Uint8Array): boolean => { out.push(String(chunk)); return true; };
+    process.stderr.write = (chunk: string | Uint8Array): boolean => { err.push(String(chunk)); return true; };
+    try { return { code: await main(argv), out: out.join(""), err: err.join("") }; } finally { process.stdout.write = stdout; process.stderr.write = stderr; }
+  }
+
+  test("orca delete removes a chat with its folder and worktrees; a chat whose delete was interrupted is not listed, refuses orca msg, and orca delete finishes it", async () => {
+    const whole = await createConversation(join(home.path(), "whole"), "whole");
+    const interrupted = await createConversation(join(home.path(), "interrupted"), "interrupted");
+    for (const chat of [whole, interrupted]) mkdirSync(join(paths.worktrees(chat.id), "branch"), { recursive: true });
+    expect(await run(["delete", "--conversation", whole.id])).toEqual({ code: 0, out: `deleted ${whole.id}\n`, err: "" });
+    expect([paths.conversation(whole.id), paths.worktrees(whole.id)].filter(path => existsSync(path))).toEqual([]);
+
+    expect(await markDeleting(interrupted.id)).toEqual(ok(null));
+    expect((await run(["list"])).out).not.toContain(interrupted.id);
+    expect(await run(["msg", "are you there", "--conversation", interrupted.id])).toEqual({ code: 1, out: "", err: "orca: interrupted is being deleted and takes no messages\n" });
+    expect(await pending(interrupted.id, "orchestrator")).toEqual([]);
+    expect(await run(["delete", "--conversation", interrupted.id])).toEqual({ code: 0, out: `deleted ${interrupted.id}\n`, err: "" });
+    expect([paths.conversation(interrupted.id), paths.worktrees(interrupted.id)].filter(path => existsSync(path))).toEqual([]);
+    expect(await run(["delete", "--conversation", interrupted.id])).toEqual({ code: 1, out: "", err: `orca: no conversation ${interrupted.id}\n` });
   });
 });
 

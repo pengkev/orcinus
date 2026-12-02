@@ -1,5 +1,5 @@
 import { readBubble, renameBubble } from "./bubbles";
-import { deleteConversation, readConversation, saveConversation, type Conversation } from "./conversations";
+import { conversationRemains, deleteConversation, markDeleting, readConversation, saveConversation, type Conversation } from "./conversations";
 import { stopDaemon } from "./daemon/client";
 import { enabledNames } from "./plugins/enable";
 import { availablePlugins } from "./plugins/loader";
@@ -48,14 +48,23 @@ export async function renameConversation(conversation: string, requested: string
   return ok({ conversation: renamed, bubble: moved.ok ? moved.data.name : null });
 }
 
+async function unfinished(conversation: string, error: string): Promise<Result<null>> {
+  const left = await conversationRemains(conversation);
+  return fail(left.length === 0 ? error : `${left.join(" and ")} left; finish with: orca delete --conversation ${conversation} (${error})`);
+}
+
 export async function removeConversation(conversation: string, log: (text: string) => void): Promise<Result<null>> {
   const meta = await readConversation(conversation);
-  if (meta === null) return fail(`no conversation ${conversation}`);
-  await stopDaemon(conversation);
-  for (const run of await listRuns(conversation)) if (live(run)) await stopAgent(conversation, run.agent);
-  await runBackgroundHooks(conversation, "remove", log);
-  const deleted = await deleteConversation(conversation);
-  if (!deleted.ok) return deleted;
-  await pruneWorktrees(meta.directory);
+  if (meta === null && (await conversationRemains(conversation)).length === 0) return fail(`no conversation ${conversation}`);
+  const marked = await markDeleting(conversation);
+  if (meta !== null && !marked.ok) return fail(`${meta.name} was not deleted: ${marked.error}`);
+  try {
+    await stopDaemon(conversation);
+    for (const run of await listRuns(conversation)) if (live(run)) await stopAgent(conversation, run.agent);
+    await runBackgroundHooks(conversation, "remove", log);
+    const deleted = await deleteConversation(conversation);
+    if (!deleted.ok) return await unfinished(conversation, deleted.error);
+    if (meta !== null) await pruneWorktrees(meta.directory);
+  } catch (error) { return unfinished(conversation, errorMessage(error)); }
   return ok(null);
 }

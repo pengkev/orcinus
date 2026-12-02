@@ -1,6 +1,6 @@
 import { fail, ok, type Result } from "../../config";
 import { pidAlive } from "../lock";
-import { readConversation } from "../conversations";
+import { deleting, readConversation } from "../conversations";
 import { put, withdraw } from "../inbox";
 import { launch, selectedRunner } from "../runner/runtime";
 import { newRun, readRun, writeRun } from "../runner/runs";
@@ -33,6 +33,7 @@ export async function checkAntigravityDaemon(conversation: string, selecting: bo
 }
 
 export async function ensureDaemon(conversation: string, model: string | null): Promise<Result<number>> {
+  if (await deleting(conversation)) return fail(`conversation ${conversation} is being deleted`);
   const running = await daemonPid(conversation);
   if (running !== null) return ok(running);
   const meta = await readConversation(conversation);
@@ -53,7 +54,9 @@ export async function ensureDaemon(conversation: string, model: string | null): 
 
 export async function say(conversation: string, text: string, images: string[], delivery: Delivery): Promise<Message> {
   const meta = await readConversation(conversation);
-  if (meta !== null && meta.antigravity !== null) {
+  if (meta === null) throw new Error(`no conversation ${conversation}`);
+  if (await deleting(conversation)) throw new Error(`${meta.name} is being deleted and takes no messages`);
+  if (meta.antigravity !== null) {
     const ready = await checkAntigravityDaemon(conversation, false);
     if (!ready.ok) throw new Error(ready.error);
   }
@@ -85,6 +88,7 @@ export async function busy(conversation: string): Promise<boolean> {
 }
 
 export async function reloadDaemon(conversation: string, start: (conversation: string) => Promise<Result<number>>, waitMs = RELOAD_WAIT_MS): Promise<Result<string>> {
+  if (await deleting(conversation)) return fail(`conversation ${conversation} is being deleted`);
   const pid = await daemonPid(conversation);
   const old = await readStatus(conversation);
   if (pid === null || old === null || old.state === "stopped") {

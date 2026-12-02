@@ -1,15 +1,17 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Account } from "../api/auth/accounts";
 import { selectAntigravityProfile } from "../api/auth/antigravity-profiles";
-import { ok, paths, saveConfig } from "../config";
+import { fail, ok, paths, saveConfig } from "../config";
 import { tempHome } from "../test/home";
-import { ensureBubble, writeNode } from "./bubbles";
+import { ensureBubble, ensureDataDirs, pluginData, writeNode } from "./bubbles";
 import { cleanStorage } from "./clean";
-import { createConversation, deleteConversation, listConversations, readConversation, saveConversation } from "./conversations";
+import { conversationRemains, createConversation, deleteConversation, listConversations, markDeleting, readConversation, saveConversation } from "./conversations";
+import { ensureDaemon, say } from "./daemon/client";
+import { runDaemon } from "./daemon/daemon";
 import { INPUT_HISTORY_LIMIT, readInputHistory, recordInput, remember } from "./input-history";
 import { removeConversation } from "./lifecycle";
 import { definePlugin, noHooks, registerBuiltins } from "./plugins";
@@ -205,6 +207,48 @@ describe("removing a conversation", () => {
     const removed = await removeConversation(conversation.id, () => {});
     expect(removed).toEqual({ ok: true, data: null });
     expect(await readConversation(conversation.id)).toBeNull();
+  });
+
+  test("a chat being deleted leaves the lists, takes no message and gets no daemon; once removed, nothing brings its folder back", async () => {
+    const chat = await createConversation(join(home.path(), "doomed-project"), "doomed");
+    expect((await pluginData(chat.id, "notes", "conversation")).ok).toBe(true);
+    mkdirSync(join(paths.worktrees(chat.id), "branch"), { recursive: true });
+    expect(await markDeleting(chat.id)).toEqual(ok(null));
+
+    expect((await listConversations()).map(c => c.id)).not.toContain(chat.id);
+    expect(await ensureDaemon(chat.id, null)).toEqual(fail(`conversation ${chat.id} is being deleted`));
+    await expect(say(chat.id, "hello", [], "steer")).rejects.toThrow("doomed is being deleted and takes no messages");
+    const logged: string[] = [];
+    expect(await runDaemon({ conversation: chat.id, run: "run-1", exitWhenIdle: true, model: null, log: text => { logged.push(text); } })).toBe(1);
+    expect(logged).toEqual([`conversation ${chat.id} is being deleted\n`]);
+    expect([paths.runs(chat.id), paths.inboxes(chat.id), paths.daemon(chat.id)].filter(path => existsSync(path))).toEqual([]);
+
+    expect(await removeConversation(chat.id, () => {})).toEqual(ok(null));
+    expect(await conversationRemains(chat.id)).toEqual([]);
+    const missing = fail(`no conversation ${chat.id}`);
+    expect(await ensureDataDirs(chat.id)).toEqual(missing);
+    for (const scope of ["conversation", "bubble", "global"] as const) expect(await pluginData(chat.id, "notes", scope)).toEqual(missing);
+    expect(await ensureDaemon(chat.id, null)).toEqual(missing);
+    await expect(say(chat.id, "hello", [], "steer")).rejects.toThrow(missing.error);
+    expect(await removeConversation(chat.id, () => {})).toEqual(missing);
+    expect(existsSync(paths.conversation(chat.id))).toBe(false);
+  });
+
+  test("a removal that fails says what is left and how to finish; the chat stays out of the lists, and deleting it again finishes", async () => {
+    const chat = await createConversation(join(home.path(), "stuck-project"), "stuck");
+    const locked = join(paths.logs(chat.id), "locked");
+    mkdirSync(locked, { recursive: true });
+    writeFileSync(join(locked, "agent.log"), "still open");
+    mkdirSync(join(paths.worktrees(chat.id), "branch"), { recursive: true });
+    chmodSync(locked, 0o500);
+    const failed = await removeConversation(chat.id, () => {}).finally(() => { chmodSync(locked, 0o700); });
+    expect(failed.ok ? "" : failed.error).toStartWith(`chat folder left; finish with: orca delete --conversation ${chat.id} (`);
+    expect(await conversationRemains(chat.id)).toEqual(["chat folder"]);
+    expect((await listConversations()).map(c => c.id)).not.toContain(chat.id);
+    expect((await ensureDaemon(chat.id, null)).ok).toBe(false);
+
+    expect(await removeConversation(chat.id, () => {})).toEqual(ok(null));
+    expect(await conversationRemains(chat.id)).toEqual([]);
   });
 });
 

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { main } from "../cli/main";
@@ -7,11 +7,12 @@ import { loadConfig, paths, saveConfig, type Result } from "../config";
 import { ensureBubble, readBubble } from "../core/bubbles";
 import { COMMANDS, type Run } from "../core/commands";
 import { askUser, pendingConfirms } from "../core/confirm";
-import { createConversation, readConversation } from "../core/conversations";
+import { createConversation, markDeleting, readConversation } from "../core/conversations";
 import { writeStatus } from "../core/daemon/channel";
 import { pending } from "../core/inbox";
+import { removeConversation } from "../core/lifecycle";
 import { pluginHash } from "../core/plugins/loader";
-import { builtinPlugins, registerBuiltins } from "../core/plugins";
+import { builtinPlugins, defineBackground, definePlugin, noHooks, registerBuiltins, type BuiltinPlugin } from "../core/plugins";
 import { setTrust } from "../core/trust";
 import { tempHome } from "../test/home";
 import { EXAMPLE, runnerPlugin } from "../test/plugins";
@@ -645,6 +646,141 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await saveConfig({ plugins: [] });
       t.app.stop();
     });
+
+    function removalPlugin(name: string, remove: () => Promise<void>): BuiltinPlugin {
+      return { name, dir: join(import.meta.dir, name), ui: null,
+        index: async () => ({ default: definePlugin({ name, description: name, tools: [], prompt: [], skills: [], storage: [], hooks: noHooks(), bundles: [], guard: [], retention: [],
+          provides: [], uses: [], emits: [], on: [], ui: null, background: "./background.ts" }) }),
+        background: async () => ({ default: defineBackground({ watchers: [], memory: null, runner: null, stop: null, remove }) }) };
+    }
+
+    async function until(check: () => boolean | Promise<boolean>): Promise<boolean> {
+      for (let waited = 0; waited < 5000 && !await check(); waited += 20) await Bun.sleep(20);
+      return check();
+    }
+
+    async function selectInBubbles(t: Awaited<ReturnType<typeof app>>, chat: { id: string }): Promise<void> {
+      const row = (): number => t.app["page"]?.rows.findIndex(shown => shown.id === `conversation:${chat.id}`) ?? -1;
+      await t.press({ name: "b", ctrl: true });
+      expect(await until(() => t.text().includes("[Bubbles]") && row() !== -1)).toBe(true);
+      await t.press(...Array.from({ length: row() }, (): Key => ({ name: "char", text: "j" })));
+      expect(await until(() => t.text().includes(`id ${chat.id}`))).toBe(true);
+    }
+
+    async function deleteFromBubbles(t: Awaited<ReturnType<typeof app>>, chat: { id: string; name: string }): Promise<void> {
+      await selectInBubbles(t, chat);
+      await t.press({ name: "char", text: "d" });
+      expect(await t.shows(`delete chat ${chat.name}?`, 5000)).toContain(`delete chat ${chat.name}?`);
+      await t.press({ name: "char", text: "y" });
+    }
+
+    test("d on the open chat closes its tab and row at once and says deleting; keys keep working during a slow cleanup, the chat is never restarted, and deleted is shown with the plugins' notes when it ends", async () => {
+      const cleanup = Promise.withResolvers<null>();
+      const builtins = builtinPlugins();
+      registerBuiltins([removalPlugin("closer", async () => { await cleanup.promise; throw new Error("its window stayed open"); })]);
+      await saveConfig({ plugins: ["closer"] });
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-delete-"));
+      const kept = await createConversation(dir, "kept");
+      await Bun.sleep(5);
+      const doomed = await createConversation(dir, "doomed");
+      const t = await app(dir);
+      try {
+        expect(t.app.conversationId()).toBe(doomed.id);
+        const startsOf = (id: string): number => t.started.filter(c => c === id).length;
+        expect(await until(() => startsOf(doomed.id) === 1)).toBe(true);
+
+        await deleteFromBubbles(t, doomed);
+        expect(await t.shows("deleting doomed…", 5000)).toContain("deleting doomed…");
+        expect(t.text()).toMatch(/─ kept/);
+        expect(t.text()).not.toMatch(/─ doomed/);
+        expect(await until(() => t.app.conversationId() === kept.id)).toBe(true);
+        expect(existsSync(paths.meta(doomed.id))).toBe(true);
+
+        await t.app.refresh();
+        expect(t.text()).toContain("deleting doomed…");
+        await t.press({ name: "escape" });
+        const screen = t.screen();
+        expect(screen?.kind === "chat" ? screen.header?.tabs.map(tab => tab.label) : []).toEqual(["kept"]);
+        await t.type("still here");
+        await t.press({ name: "enter" });
+        expect(await until(async () => (await pending(kept.id, "orchestrator")).some(i => i.message.text === "still here"))).toBe(true);
+        await t.app.refresh();
+        expect(startsOf(doomed.id)).toBe(1);
+        expect(existsSync(paths.meta(doomed.id))).toBe(true);
+
+        cleanup.resolve(null);
+        expect(await t.shows("deleted doomed", 5000)).toContain("deleted doomed (closer remove: its window stayed open)");
+        expect(existsSync(paths.conversation(doomed.id))).toBe(false);
+        t.app["switchTo"](doomed, "close");
+        await t.press({ name: "l", ctrl: true }, { name: "h", ctrl: true });
+        await t.app.refresh();
+        expect(t.app.conversationId()).toBe(kept.id);
+        expect(existsSync(paths.conversation(doomed.id))).toBe(false);
+        expect(startsOf(doomed.id)).toBe(1);
+      } finally {
+        cleanup.resolve(null);
+        await saveConfig({ plugins: [] });
+        registerBuiltins(builtins);
+        t.app.stop();
+      }
+    }, 30_000);
+
+    test("a chat that another process is deleting is not opened from its stale Bubbles row or its tab and its daemon is not started; once it is gone, a late switch does not bring its folder back", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-elsewhere-"));
+      const leaving = await createConversation(dir, "leaving");
+      await Bun.sleep(5);
+      const kept = await createConversation(dir, "kept");
+      const t = await app(dir);
+      expect(t.app.conversationId()).toBe(kept.id);
+      await selectInBubbles(t, leaving);
+      expect(await markDeleting(leaving.id)).toEqual({ ok: true, data: null });
+
+      await t.press({ name: "enter" });
+      expect(await t.shows("leaving is being deleted", 5000)).toContain("leaving is being deleted");
+      await t.press({ name: "escape" }, { name: "l", ctrl: true });
+      await t.app.refresh();
+      expect(t.app.conversationId()).toBe(kept.id);
+      expect(t.started).not.toContain(leaving.id);
+
+      expect(await removeConversation(leaving.id, () => {})).toEqual({ ok: true, data: null });
+      t.app["switchTo"](leaving, "close");
+      await t.press({ name: "l", ctrl: true });
+      await t.app.refresh();
+      expect(t.app.conversationId()).toBe(kept.id);
+      expect(t.started).not.toContain(leaving.id);
+      expect(existsSync(paths.conversation(leaving.id))).toBe(false);
+      t.app.stop();
+    }, 30_000);
+
+    test("a delete that cannot finish says what is left and how to finish it; the chat stays off the list instead of coming back half deleted", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-stuck-"));
+      const stuck = await createConversation(dir, "stuck");
+      await Bun.sleep(5);
+      const kept = await createConversation(dir, "kept");
+      const locked = join(paths.logs(stuck.id), "locked");
+      mkdirSync(locked, { recursive: true });
+      writeFileSync(join(locked, "agent.log"), "still open");
+      chmodSync(locked, 0o500);
+      const t = await app(dir);
+      expect(t.app.conversationId()).toBe(kept.id);
+
+      let said = "";
+      try {
+        await deleteFromBubbles(t, stuck);
+        said = await t.shows("delete stuck failed", 10_000);
+      } finally { chmodSync(locked, 0o700); }
+      expect(said).toContain(`delete stuck failed: chat folder left; finish with: orca delete --conversation ${stuck.id}`);
+      expect(t.text()).toMatch(/─ kept/);
+      expect(t.text()).not.toMatch(/─ stuck/);
+      expect(t.app.conversationId()).toBe(kept.id);
+      expect(t.started).not.toContain(stuck.id);
+
+      const write = process.stdout.write.bind(process.stdout);
+      process.stdout.write = (): boolean => true;
+      try { expect(await main(["delete", "--conversation", stuck.id])).toBe(0); } finally { process.stdout.write = write; }
+      expect(existsSync(paths.conversation(stuck.id))).toBe(false);
+      t.app.stop();
+    }, 30_000);
 
     test("a long chat opens showing only its last messages; scrolling up loads the earlier ones in chunks under the same keys, and all of them and their folds stay reachable", async () => {
       const dir = mkdtempSync(join(tmpdir(), "orca-tui-long-"));
