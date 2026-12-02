@@ -39,7 +39,8 @@ describe("orca skill and help", () => {
     for (const line of lines) expect(guide.text).toContain(line);
     expect(USAGE).toContain("orca skill");
     expect(guide.text).toContain("orca plugin update <name>");
-    expect(guide.text).toContain("orca daemon stop --conversation id, then the user reopens orca.");
+    expect(guide.text).toContain("after orca plugin update (or enable/disable), or when the user asks to refresh or reload plugins,\n  run orca reload. It is allowed on your own conversation");
+    expect(guide.text).toContain("(orca reload is the exception above: use it, not daemon stop, to load plugins)");
   });
 
   test("ensureBuiltinSkills installs the thin orca skill that runs orca skill", async () => {
@@ -76,7 +77,7 @@ describe("orca skill and help", () => {
 });
 
 describe("orca plugin", () => {
-  const RESTART = "New agents load this now; a running chat keeps the plugin code, watchers and tabs it loaded until you run orca daemon stop --conversation <id> and reopen orca.\n";
+  const RESTART = "New agents load this now; run orca reload [--conversation id] (or /reload) to load it into a running chat: its plugin code, watchers and tabs.\n";
   const home = tempHome("plugin-cli");
   async function cli(...args: string[]) {
     let output = "";

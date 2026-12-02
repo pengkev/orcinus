@@ -8,7 +8,10 @@ import { ensureBubble, readBubble } from "../core/bubbles";
 import { COMMANDS, type Run } from "../core/commands";
 import { askUser, pendingConfirms } from "../core/confirm";
 import { createConversation, markDeleting, readConversation } from "../core/conversations";
+import { writeStatus } from "../core/daemon/channel";
 import { pending } from "../core/inbox";
+import { removeConversation } from "../core/lifecycle";
+import { pluginHash } from "../core/plugins/loader";
 import { builtinPlugins, defineBackground, definePlugin, noHooks, registerBuiltins, type BuiltinPlugin } from "../core/plugins";
 import { setTrust } from "../core/trust";
 import { tempHome } from "../test/home";
@@ -121,6 +124,43 @@ for await (const line of console) {
       expect((await pending(id, "orchestrator")).map(i => i.message.text)).toEqual(["hello"]);
       expect(t.text()).toContain("› later");
       t.app.stop();
+    });
+
+    test("when the daemon's plugin set changes (orca reload after a plugin update), the open TUI reloads that plugin's commands and tabs by itself", async () => {
+      registerBuiltins([]);
+      const dir = join(paths.plugins, "glow");
+      const install = async (version: string): Promise<string> => {
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "index.ts"), `import { definePlugin, noHooks } from "orca/plugin";
+export default definePlugin({ name: "glow", description: "glow", tools: [], prompt: [], skills: [], storage: [], hooks: noHooks(), bundles: [], guard: [],
+  retention: [], provides: [], uses: [], emits: [], on: [], ui: "./ui.ts", background: null });
+`);
+        writeFileSync(join(dir, "ui.ts"), `import { defineUi } from "orca/plugin";
+export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, commands: [{ name: "glow", description: "glow", run: async (_args, host) => { host.note("glow ${version}"); } }] });
+`);
+        const hash = await pluginHash(dir);
+        await saveConfig({ plugins: ["glow"], approved: [`glow@${hash}`] });
+        return hash;
+      };
+      const folder = mkdtempSync(join(tmpdir(), "orca-tui-reload-"));
+      const first = await install("v1");
+      const t = await app(folder);
+      const id = t.app.conversationId();
+      const status = { pid: process.pid, run: "r1", build: "test", antigravity: true, antigravityRevision: 2, state: "idle" as const, since: new Date().toISOString(), turns: 0, error: null, contextTokens: null, phase: null };
+      await writeStatus(id, { ...status, plugins: { glow: first } });
+      await t.app.poll();
+      await t.type("/glow");
+      await t.press({ name: "enter" });
+      expect(await t.shows("glow v1")).toContain("glow v1");
+      const second = await install("v2");
+      await writeStatus(id, { ...status, run: "r2", plugins: { glow: second } });
+      await t.app.poll();
+      expect(await t.shows("plugins reloaded")).toContain("plugins reloaded");
+      await t.type("/glow");
+      await t.press({ name: "enter" });
+      expect(await t.shows("glow v2")).toContain("glow v2");
+      t.app.stop();
+      await saveConfig({ plugins: [], approved: [] });
     });
 
     test("a new folder opens without a trust question; a plugin tab, its count and its command work", async () => {
@@ -644,38 +684,48 @@ for await (const line of console) {
       await Bun.sleep(5);
       const doomed = await createConversation(dir, "doomed");
       const t = await app(dir);
-      expect(t.app.conversationId()).toBe(doomed.id);
-      const startsOf = (id: string): number => t.started.filter(c => c === id).length;
-      expect(await until(() => startsOf(doomed.id) === 1)).toBe(true);
+      try {
+        expect(t.app.conversationId()).toBe(doomed.id);
+        const startsOf = (id: string): number => t.started.filter(c => c === id).length;
+        expect(await until(() => startsOf(doomed.id) === 1)).toBe(true);
 
-      await deleteFromBubbles(t, doomed);
-      expect(await t.shows("deleting doomed…", 5000)).toContain("deleting doomed…");
-      expect(t.text()).toMatch(/─ kept/);
-      expect(t.text()).not.toMatch(/─ doomed/);
-      expect(await until(() => t.app.conversationId() === kept.id)).toBe(true);
-      expect(existsSync(paths.meta(doomed.id))).toBe(true);
+        await deleteFromBubbles(t, doomed);
+        expect(await t.shows("deleting doomed…", 5000)).toContain("deleting doomed…");
+        expect(t.text()).toMatch(/─ kept/);
+        expect(t.text()).not.toMatch(/─ doomed/);
+        expect(await until(() => t.app.conversationId() === kept.id)).toBe(true);
+        expect(existsSync(paths.meta(doomed.id))).toBe(true);
 
-      await t.press({ name: "escape" });
-      const screen = t.screen();
-      expect(screen?.kind === "chat" ? screen.header?.tabs.map(tab => tab.label) : []).toEqual(["kept"]);
-      await t.type("still here");
-      await t.press({ name: "enter" });
-      expect(await until(async () => (await pending(kept.id, "orchestrator")).some(i => i.message.text === "still here"))).toBe(true);
-      await t.app.refresh();
-      expect(startsOf(doomed.id)).toBe(1);
-      expect(existsSync(paths.meta(doomed.id))).toBe(true);
+        await t.app.refresh();
+        expect(t.text()).toContain("deleting doomed…");
+        await t.press({ name: "escape" });
+        const screen = t.screen();
+        expect(screen?.kind === "chat" ? screen.header?.tabs.map(tab => tab.label) : []).toEqual(["kept"]);
+        await t.type("still here");
+        await t.press({ name: "enter" });
+        expect(await until(async () => (await pending(kept.id, "orchestrator")).some(i => i.message.text === "still here"))).toBe(true);
+        await t.app.refresh();
+        expect(startsOf(doomed.id)).toBe(1);
+        expect(existsSync(paths.meta(doomed.id))).toBe(true);
 
-      cleanup.resolve(null);
-      expect(await t.shows("deleted doomed", 5000)).toContain("deleted doomed (closer remove: its window stayed open)");
-      await t.app.refresh();
-      expect(existsSync(paths.conversation(doomed.id))).toBe(false);
-      expect(startsOf(doomed.id)).toBe(1);
-      await saveConfig({ plugins: [] });
-      registerBuiltins(builtins);
-      t.app.stop();
+        cleanup.resolve(null);
+        expect(await t.shows("deleted doomed", 5000)).toContain("deleted doomed (closer remove: its window stayed open)");
+        expect(existsSync(paths.conversation(doomed.id))).toBe(false);
+        t.app["switchTo"](doomed, "close");
+        await t.press({ name: "l", ctrl: true }, { name: "h", ctrl: true });
+        await t.app.refresh();
+        expect(t.app.conversationId()).toBe(kept.id);
+        expect(existsSync(paths.conversation(doomed.id))).toBe(false);
+        expect(startsOf(doomed.id)).toBe(1);
+      } finally {
+        cleanup.resolve(null);
+        await saveConfig({ plugins: [] });
+        registerBuiltins(builtins);
+        t.app.stop();
+      }
     }, 30_000);
 
-    test("a chat that another process is deleting is not opened from its stale Bubbles row or its tab, and its daemon is not started", async () => {
+    test("a chat that another process is deleting is not opened from its stale Bubbles row or its tab and its daemon is not started; once it is gone, a late switch does not bring its folder back", async () => {
       const dir = mkdtempSync(join(tmpdir(), "orca-tui-elsewhere-"));
       const leaving = await createConversation(dir, "leaving");
       await Bun.sleep(5);
@@ -691,6 +741,14 @@ for await (const line of console) {
       await t.app.refresh();
       expect(t.app.conversationId()).toBe(kept.id);
       expect(t.started).not.toContain(leaving.id);
+
+      expect(await removeConversation(leaving.id, () => {})).toEqual({ ok: true, data: null });
+      t.app["switchTo"](leaving, "close");
+      await t.press({ name: "l", ctrl: true });
+      await t.app.refresh();
+      expect(t.app.conversationId()).toBe(kept.id);
+      expect(t.started).not.toContain(leaving.id);
+      expect(existsSync(paths.conversation(leaving.id))).toBe(false);
       t.app.stop();
     }, 30_000);
 

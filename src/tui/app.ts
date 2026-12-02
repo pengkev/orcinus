@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import { readFile } from "node:fs/promises";
 import { saveViewer, viewerHere } from "../core/viewer";
@@ -15,7 +16,7 @@ import { COMMANDS, command as coreCommand, readViewClear, rejectsArguments, type
 import { readInputHistory, recordInput, remember } from "../core/input-history";
 import { pending } from "../core/inbox";
 import { enabledNames } from "../core/plugins/enable";
-import { availablePlugins } from "../core/plugins/loader";
+import { availablePlugins, forgetPluginModules } from "../core/plugins/loader";
 import type { Attach, Fold, PickOptions, PluginUi, Row, Section, Tab, UiHost } from "../core/plugins/types";
 import { bubblesFor, createBubble, ensureBubble, joinBubble, leaveBubbles, readBubble, setBubblePlugin } from "../core/bubbles";
 import { runners, stopAgent, stopAgents } from "../core/runner/runtime";
@@ -60,6 +61,7 @@ type Opened = {
   plugins: { uis: BoundUi[]; active: string[] } | null;
   folds: Map<string, Fold>;
   foldsFrom: PluginUi[];
+  pluginSet: string | null;
 };
 
 export type AppDeps = {
@@ -215,7 +217,7 @@ export class App {
 
   private chatFor(id: string): Opened {
     const chat = this.chats.get(id) ?? { transcript: openTranscript(paths.transcript(id, "orchestrator")), cache: new ItemCache(), stale: true, head: null, cleared: null, blocks: [], start: null, items: [],
-      lastText: "", recalled: false, status: null, plugins: null, folds: this.folds, foldsFrom: this.foldsFrom };
+      lastText: "", recalled: false, status: null, plugins: null, folds: this.folds, foldsFrom: this.foldsFrom, pluginSet: null };
     this.chats.delete(id);
     this.chats.set(id, chat);
     for (const oldest of this.chats.keys()) {
@@ -238,8 +240,17 @@ export class App {
     return this.deps.ensureDaemon(id).catch((error: unknown) => fail(errorMessage(error)));
   }
 
+  private closed(conversation: Conversation): string | null {
+    const id = conversation.id;
+    if (this.removing.has(id)) return `${conversation.name} is being deleted`;
+    if (this.chats.has(id)) return null;
+    if (existsSync(paths.deleting(id))) return `${conversation.name} is being deleted`;
+    return existsSync(paths.meta(id)) ? null : `${conversation.name} no longer exists`;
+  }
+
   private switchTo(conversation: Conversation, pages: "close" | "keep"): void {
-    if (this.removing.has(conversation.id)) { this.flash(`${conversation.name} is being deleted`, true); return; }
+    const closed = this.closed(conversation);
+    if (closed !== null) { this.flash(closed, true); return; }
     const page = pages === "keep" ? this.page : null;
     const shown = this.shownTab();
     if (this.current !== null) {
@@ -362,6 +373,8 @@ export class App {
     const status = await readStatus(id);
     if (left()) return;
     this.status = status;
+    await this.followPlugins(id, chat);
+    if (left()) return;
     const turnError = this.status?.error ?? null;
     if (turnError !== null && turnError !== this.shownError) this.flash(`last turn failed: ${turnError}`, true);
     this.shownError = turnError;
@@ -389,6 +402,21 @@ export class App {
       await this.slow(pid);
     }
     this.draw();
+  }
+
+  private async followPlugins(id: string, chat: Opened): Promise<void> {
+    const status = this.status;
+    if (status === null || status.state === "stopped" || this.removing.has(id)) return;
+    const set = JSON.stringify(Object.entries(status.plugins).sort(([a], [b]) => a.localeCompare(b)));
+    const seen = chat.pluginSet;
+    chat.pluginSet = set;
+    if (seen === null || seen === set) return;
+    await forgetPluginModules();
+    const loaded = await loadUis(id);
+    if (this.current?.chat !== chat) return;
+    this.plugged(chat, loaded);
+    this.render();
+    this.flash(loaded.problems.length > 0 ? `plugins reloaded; ${loaded.problems.join("; ")}` : "plugins reloaded");
   }
 
   private async slow(pid: number | null): Promise<void> {
@@ -705,21 +733,24 @@ export class App {
     this.openTabs = this.openTabs.filter(tab => tab.id !== meta.id);
     this.chats.delete(meta.id);
     if (this.page !== null) this.page.rows = this.page.rows.filter(shown => shown.id !== row?.id);
-    this.flash(`deleting ${meta.name}…`);
-    this.finishDelete(meta).catch((error: unknown) => { this.failed(error); });
+    const progress = { text: `deleting ${meta.name}…`, error: false };
+    this.flash(progress.text);
+    this.removal(meta).then(done => { progress.text = done.text; progress.error = done.error; this.flash(done.text, done.error); }, (error: unknown) => { this.failed(error); });
     if (meta.id === this.conversation.id) {
       const next = this.openTabs[0];
       const other = next === undefined || await this.doomed(next.id) ? null : await readConversation(next.id);
       this.switchTo(other ?? await createConversation(this.deps.directory, null), "keep");
+      await this.loading;
+      this.flash(progress.text, progress.error);
     }
     this.drafts.delete(meta.id);
   }
 
-  private async finishDelete(meta: Conversation): Promise<void> {
+  private async removal(meta: Conversation): Promise<{ text: string; error: boolean }> {
     const notes: string[] = [];
     const removed = await removeConversation(meta.id, text => { notes.push(text.trim()); }).catch((error: unknown) => fail(errorMessage(error)));
-    if (!removed.ok) { this.flash(`delete ${meta.name} failed: ${removed.error}`, true); return; }
-    this.flash(`deleted ${meta.name}${notes.length > 0 ? ` (${notes.join("; ")})` : ""}`);
+    if (!removed.ok) return { text: `delete ${meta.name} failed: ${removed.error}`, error: true };
+    return { text: `deleted ${meta.name}${notes.length > 0 ? ` (${notes.join("; ")})` : ""}`, error: false };
   }
 
   private async command(text: string): Promise<void> {
