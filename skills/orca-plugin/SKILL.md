@@ -240,8 +240,8 @@ skill (`skills/<skill>/SKILL.md` with a `description:` line); agents find it wit
 Declare each scope you use in `storage` with what is kept there. In a tool, `join(ctx.data, "<plugin>")` is the
 conversation folder (create it); in hooks, UI and background code call `await ctx.data("conversation" | "bubble" |
 "global")`, which creates the folder and returns `{ ok: true, data: folder }`, or `{ ok: false, error }` (e.g. `bubble`
-before the conversation has one). Agents may read these folders; change them only through your tools. Deleting a
-conversation deletes its folder.
+before the conversation has one, or any scope once the conversation is deleted). Agents may read these folders;
+change them only through your tools. Deleting a conversation deletes its folder.
 
 Writing: write files whole (a temp file in the same folder, then rename) so a reader never sees half a file. That
 alone does not stop two processes (a worker's tool and the daemon's watcher) from losing each other's update in a

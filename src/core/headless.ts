@@ -1,6 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import { errorMessage, paths, type Result } from "../config";
-import { createConversation, readConversation, saveConversation } from "./conversations";
+import { createConversation, deleting, readConversation, saveConversation } from "./conversations";
 import { lockPath } from "./daemon/channel";
 import { pending, put } from "./inbox";
 import { tryStorageLock } from "./lock";
@@ -30,6 +30,7 @@ const IDLE_POLL_MS = 500;
 export async function runHeadless(options: HeadlessOptions): Promise<number> {
   const existing = options.conversation === null ? null : await readConversation(options.conversation);
   if (options.conversation !== null && existing === null) { options.out(`no conversation ${options.conversation}\n`); return 1; }
+  if (existing !== null && await deleting(existing.id)) { options.out(`conversation ${existing.id} is being deleted\n`); return 1; }
   const conversation = existing ?? await createConversation(options.cwd, "headless");
   if (conversation.antigravity !== null && options.bundle !== "orchestrator") {
     options.out("Google subscription chats run through Gemini. Choose an Orca-managed account to run an Orca worker bundle.\n");

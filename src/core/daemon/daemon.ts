@@ -4,7 +4,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { BUILD_ID, errorMessage, parseJson, paths } from "../../config";
-import { readConversation, writeAtomic } from "../conversations";
+import { deleting, readConversation, writeAtomic } from "../conversations";
 import { drainEvents, emitCore } from "../events";
 import { consume, pending, put } from "../inbox";
 import { tryStorageLock } from "../lock";
@@ -69,6 +69,7 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
   const { conversation } = options;
   const meta = await readConversation(conversation);
   if (meta === null) { options.log(`no conversation ${conversation}\n`); return 1; }
+  if (await deleting(conversation)) { options.log(`conversation ${conversation} is being deleted\n`); return 1; }
   await mkdir(paths.daemon(conversation), { recursive: true, mode: 0o700 });
   const release = await tryStorageLock(lockPath(conversation), conversation);
   if (release === null) { options.log("another daemon holds this conversation\n"); return 70; }
@@ -94,6 +95,7 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
   const handleCommands = async (): Promise<void> => {
     for (const command of await takeCommands(conversation, options.run)) {
       if (command.kind === "stop") stopping = true;
+      if (command.kind === "reload" && await deleting(conversation)) { options.log(`reload: conversation ${conversation} is being deleted; stopping\n`); stopping = true; continue; }
       if (command.kind === "reload") {
         const reloaded = await takeReload(conversation);
         const now = await pluginHashes(conversation, options.log);
@@ -121,7 +123,7 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
       lastArchive = Date.now();
       void archiveDue(conversation, Date.now(), true).catch((error: unknown) => { options.log(`archive: ${String(error)}\n`); }).finally(() => { archiving = false; });
     }
-    if (await readConversation(conversation) === null) { stopping = true; return; }
+    if (await readConversation(conversation) === null || await deleting(conversation)) { stopping = true; return; }
     await exitWatchdog(conversation).catch((error: unknown) => { options.log(`watchdog: ${String(error)}\n`); });
     await pluginSwitches(conversation).catch((error: unknown) => { options.log(`plugins: ${String(error)}\n`); });
     await drainUser(conversation, transcript, userSeen).catch(() => {});

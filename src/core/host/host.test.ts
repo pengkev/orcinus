@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { cpSync, mkdirSync, readFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { paths, saveConfig, loadConfig } from "../../config";
 import { main } from "../../cli/main";
@@ -18,7 +18,9 @@ import { hostPid, reloadHost, stopHost } from "./client";
 import { hostRegistry, memoryText, runPluginCommand, statusCounts, tabAction, tabRows } from "./remote";
 import { definePlugin, defineUi, noHooks } from "../plugins/types";
 import { StoredViewRecord, type UiAsk } from "./protocol";
-import { viewsFile } from "./where";
+import { socketFile, viewsFile } from "./where";
+import { removeConversation } from "../lifecycle";
+import { pidAlive } from "../lock";
 
 const FIXTURES = resolve(import.meta.dir, "../../test/plugins");
 const MAIN = resolve(import.meta.dir, "../../cli/main.ts");
@@ -186,6 +188,16 @@ describe("the plugin host", () => {
     const next = await hostPid(c.id);
     expect(next).not.toBe(pid);
     expect(await run(orchestrator, "task", { action: "list" }, context(c.id, "orchestrator", "orchestrator", work))).toBe("#1 login fix [closed] branch fix-login");
+
+    const doomed = await createConversation(work, "doomed");
+    expect(settled(await hostRegistry(doomed.id)).plugins.length).toBeGreaterThan(0);
+    const doomedHost = await hostPid(doomed.id);
+    expect(doomedHost).not.toBeNull();
+    expect(existsSync(socketFile(doomed.id))).toBe(true);
+    expect((await removeConversation(doomed.id, () => undefined)).ok).toBe(true);
+    expect(await hostPid(doomed.id)).toBeNull();
+    expect(existsSync(socketFile(doomed.id))).toBe(false);
+    expect(doomedHost === null ? false : pidAlive(doomedHost)).toBe(false);
 
     await stopHost(c.id);
     process.env.ORCA_SELF = JSON.stringify(["false"]);

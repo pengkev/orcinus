@@ -69,6 +69,10 @@ What the core is:
   the daemon, the TUI and the CLI get the registry and call it through `src/core/host/client.ts`/`remote.ts`;
   `orca reload` restarts only the host. Test runs (a `*.test.ts` entry or registered builtins) serve the same host
   in-process; `ORCA_HOST=process|inprocess` forces one.
+- Deleting a chat (`removeConversation`, `src/core/lifecycle.ts`) first writes `conversations/<id>/deleting`. From
+  then on the chat is in no list and gets no message, daemon, reload or TUI switch (`listConversations`, `say`,
+  `ensureDaemon`, `runDaemon`, `reloadDaemon`), while `readConversation` still serves the plugins' `remove` hooks (run in the plugin host, which is then stopped and its socket removed). A
+  delete that stops halfway stays hidden; `orca delete --conversation <id>` (or `orca clean`) finishes it.
 - The plain runner (`src/core/runner/`): agents are detached child processes with a log and a run record
   (`runs/<agent>.json`); workers in a Git checkout get a worktree under `~/.orca/worktrees/`. Runner plugins (tmux,
   rex) start agents through the core's `launchCommand`; `/mux` saves the choice as `runner` in config.toml.

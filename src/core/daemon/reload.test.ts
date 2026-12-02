@@ -1,15 +1,15 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { paths, saveConfig } from "../../config";
+import { fail, paths, saveConfig } from "../../config";
 import { tempHome } from "../../test/home";
 import { COMMANDS } from "../commands";
-import { createConversation } from "../conversations";
+import { createConversation, markDeleting } from "../conversations";
 import { pidAlive } from "../lock";
 import { pluginHash } from "../plugins/loader";
 import { newRun, readRun, writeRun } from "../runner/runs";
 import { openTranscript } from "../transcript";
-import { daemonPid, readStatus } from "./channel";
+import { daemonPid, readStatus, request } from "./channel";
 import { hostPid, stopHost } from "../host/client";
 import { ensureDaemon, reloadDaemon, say, stopDaemon } from "./client";
 
@@ -117,6 +117,34 @@ export default defineBackground({ watchers: [{ name: "beat", everyMs: 100, run: 
     expect(notes(c.id)).toEqual(["reloaded: 1 plugin (changed: none)"]);
     expect(await daemonPid(c.id)).toBe(first);
     await until(async () => (await readStatus(c.id))?.state === "idle", "the daemon to be idle");
+  }, 60_000);
+
+  test("a chat being deleted is not reloaded: orca reload refuses it and starts nothing, and a daemon already told to reload stops without a successor", async () => {
+    process.env.ORCA_SCRIPTED = scripts();
+    process.env.ORCA_SELF = JSON.stringify([process.execPath, main]);
+    const stopped = await createConversation(home.path(), "no daemon");
+    expect(await markDeleting(stopped.id)).toEqual({ ok: true, data: null });
+    const starts: string[] = [];
+    const refused = await reloadDaemon(stopped.id, async id => { starts.push(id); return ensureDaemon(id, null); });
+    expect(refused).toEqual(fail(`conversation ${stopped.id} is being deleted`));
+    expect(starts).toEqual([]);
+    expect(existsSync(paths.daemon(stopped.id))).toBe(false);
+
+    const running = await createConversation(home.path(), "daemon up");
+    conversations.push(running.id);
+    expect((await ensureDaemon(running.id, null)).ok).toBe(true);
+    await until(async () => (await readStatus(running.id))?.state === "idle", "the daemon to be idle");
+    const old = await readStatus(running.id);
+    const log = (await readRun(running.id, "orchestrator"))?.log ?? "";
+    expect(await markDeleting(running.id)).toEqual({ ok: true, data: null });
+    expect(await reloadDaemon(running.id, id => ensureDaemon(id, null))).toEqual(fail(`conversation ${running.id} is being deleted`));
+    expect((await readStatus(running.id))?.run).toBe(old?.run ?? "");
+
+    await request(running.id, "reload", old?.run ?? null);
+    await until(() => { try { return readFileSync(log, "utf8").includes(`reload: conversation ${running.id} is being deleted`); } catch { return false; } }, "the daemon to refuse its own restart");
+    await until(async () => await daemonPid(running.id) === null, "the old daemon to exit");
+    expect((await readStatus(running.id))?.state).toBe("stopped");
+    expect((await readStatus(running.id))?.run).toBe(old?.run ?? "");
   }, 60_000);
 
   test("the reload command is in the shared table, so /reload and orca reload run the same code", () => {
