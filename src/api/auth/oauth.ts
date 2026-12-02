@@ -73,11 +73,12 @@ export async function breakStaleLock(lock: string): Promise<boolean> {
   return true;
 }
 
-export async function withCredentialLock<T>(path: string, action: () => Promise<T>): Promise<T> {
+export async function withCredentialLock<T>(path: string, action: () => Promise<T>, signal: AbortSignal | null = null): Promise<T> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const lock = `${path}.lock`;
   const deadline = Date.now() + 45_000;
   for (;;) {
+    signal?.throwIfAborted();
     try {
       await mkdir(lock, { mode: 0o700 });
       break;

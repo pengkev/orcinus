@@ -38,7 +38,7 @@ From a checkout:
 ```bash
 bun install
 bun run install:local                  # build dist/orca and install ~/.local/bin/orca
-bun src/cli/main.ts login anthropic    # or openai; --import copies an existing Claude Code / Codex login
+bun src/cli/main.ts login anthropic personal    # or openai personal; --import copies an existing Claude Code / Codex login
 bun src/cli/main.ts                    # TUI for the current folder's conversation (bun run dev)
 bun src/cli/main.ts -p "task" --json   # headless: every event as JSON lines
 bun run check && bun run lint && bun test

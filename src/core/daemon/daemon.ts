@@ -15,7 +15,7 @@ import { fileConfirm, runtimeFor, stopAgent } from "../runner/runtime";
 import { listRuns, live, updateRun } from "../runner/runs";
 import { openSession } from "../session";
 import { openTranscript, type Transcript } from "../transcript";
-import { lockPath, reloadSummary, takeCommands, takeReload, writeStatus, type DaemonStatus } from "./channel";
+import { ANTIGRAVITY_REVISION, lockPath, reloadSummary, takeCommands, takeReload, writeStatus, type DaemonStatus } from "./channel";
 import { liveWriter } from "./live";
 import { runBackgroundHooks } from "../lifecycle";
 import { flushSpans, phaseTracker, spanRecorder } from "../spans";
@@ -75,7 +75,7 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
   const transcript = openTranscript(paths.transcript(conversation, "orchestrator"));
   const userSeen = new Set<string>();
   let rolling: RollingCompactor | null = null;
-  let status: DaemonStatus = { pid: process.pid, run: options.run, build: BUILD_ID, state: "idle", since: new Date().toISOString(), turns: 0, error: null, contextTokens: null, phase: null, plugins: {} };
+  let status: DaemonStatus = { pid: process.pid, run: options.run, build: BUILD_ID, antigravity: true, antigravityRevision: ANTIGRAVITY_REVISION, state: "idle", since: new Date().toISOString(), turns: 0, error: null, contextTokens: null, phase: null, plugins: {} };
   const setStatus = async (patch: Partial<DaemonStatus>): Promise<void> => { status = { ...status, ...patch, since: new Date().toISOString() }; await writeStatus(conversation, status); };
   const started = await pluginHashes(conversation, options.log);
   let hostPid = started.pid;
@@ -92,7 +92,7 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
   for (const signal of stopSignals) process.on(signal, () => { stopping = true; turnAbort?.abort(new Error(`daemon ${signal}`)); });
 
   const handleCommands = async (): Promise<void> => {
-    for (const command of await takeCommands(conversation)) {
+    for (const command of await takeCommands(conversation, options.run)) {
       if (command.kind === "stop") stopping = true;
       if (command.kind === "reload") {
         const reloaded = await takeReload(conversation);
@@ -142,7 +142,7 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
       await handleCommands();
       if (stopRequested()) break;
       await maintenance();
-      if ((await pending(conversation, "orchestrator")).length > 0 || compactPending()) {
+      if ((await pending(conversation, "orchestrator", true)).length > 0 || compactPending()) {
         const turn = status.turns + 1;
         const writer = liveWriter(conversation, turn);
         turnAbort = new AbortController();

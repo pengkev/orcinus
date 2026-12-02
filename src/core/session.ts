@@ -1,3 +1,4 @@
+import { runAntigravityChat } from "./antigravity-chat";
 import { rename } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { provider as loadProvider } from "../api";
@@ -98,6 +99,12 @@ async function assembleSession(input: SessionInput, spans: Spans): Promise<Resul
   if (input.fresh && existsSync(path)) await rename(path, path.replace(/\.jsonl$/, `.${Date.now()}.jsonl`));
   const transcript = input.keep?.transcript ?? openTranscript(path);
   transcript.refresh();
+  const selected = meta.antigravity;
+  if (selected !== null && input.agent === "orchestrator" && assembled.bundle.role === "orchestrator") {
+    input.keep?.rolling?.dispose();
+    const native = input.model === null ? selected : { ...selected, model: input.model === "default" ? null : input.model };
+    return ok({ assembled, transcript, rolling: null, run: () => runAntigravityChat(input, native, meta.directory, trusted, transcript, assembled, spans) });
+  }
   const dataDirs = await ensureDataDirs(input.conversation);
   if (!dataDirs.ok) input.emit({ kind: "notice", text: dataDirs.error });
   const data = dataDirs.ok ? dataDirs.data : paths.data(input.conversation);

@@ -1,8 +1,12 @@
+import { antigravityModels } from "../api/antigravity-models";
+import { checkAntigravityProfile, readAntigravityProfiles } from "../api/auth/antigravity-profiles";
 import { provider } from "../api";
 import { accounts, type Account, type ProviderName } from "../api/auth";
 import { modelCapabilities, providerFor } from "../api/model";
-import { loadConfig, ok, fail, saveConfig, type Result } from "../config";
-import { saveConversation, type Conversation } from "./conversations";
+import { loadConfig, ok, fail, paths, saveConfig, type Result } from "../config";
+import { busy } from "./daemon/client";
+import { readConversation, saveConversation, type Conversation } from "./conversations";
+import { withStorageLock } from "./lock";
 import { learnCatalog } from "./session";
 
 export type Choice<T> = { value: T; label: string; detail: string; current: boolean };
@@ -46,12 +50,67 @@ export function fastChoices(fast: boolean): Choice<boolean>[] {
   return [{ value: false, label: "off", detail: "", current: !fast }, { value: true, label: "on", detail: "", current: fast }];
 }
 
-export async function accountChoices(model: string): Promise<Choice<Account>[]> {
+export async function accountChoices(model: string, subscription: Conversation["antigravity"]): Promise<Choice<string>[]> {
   const selected = await selectedAccount(model);
-  return (await accounts(selected)).filter(a => a.ok).map(a => ({ value: a, current: a.active, label: a.id.padEnd(22), detail: a.source }));
+  const modelAccounts = (await accounts(selected)).filter(a => a.ok).map(a => ({ value: a.id, current: subscription === null && a.active, label: a.id.padEnd(22), detail: a.source }));
+  const subscriptions = await readAntigravityProfiles();
+  return [...modelAccounts, ...subscriptions.profiles.map(profile => {
+    const id = `gemini:${profile}`;
+    return { value: id, current: subscription?.profile === profile && subscriptions.selected === profile, label: id.padEnd(22), detail: subscriptions.selected === profile ? "signed in to Google" : "Google subscription" };
+  })];
+}
+
+export async function subscriptionModels(subscription: NonNullable<Conversation["antigravity"]>): Promise<Result<Choice<string>[]>> {
+  const active = await checkAntigravityProfile(subscription.profile);
+  if (!active.ok) return active;
+  const offered = await antigravityModels(null, process.env.PATH ?? "");
+  if (!offered.ok) return offered;
+  return ok([{ value: "default", label: "Gemini default", detail: "", current: subscription.model === null },
+    ...offered.data.map(({ id, label }) => ({ value: id, label, detail: id, current: subscription.model === id }))]);
+}
+
+type Subscription = NonNullable<Conversation["antigravity"]>;
+
+async function saveSubscription(previous: Conversation, selection: Subscription, signal: AbortSignal | null): Promise<Result<Conversation>> {
+  return withStorageLock(`${paths.runtime}/gemini-model-locks/${previous.id}`, async () => {
+    const active = await checkAntigravityProfile(selection.profile);
+    if (!active.ok) return active;
+    const current = await readConversation(previous.id);
+    if (signal?.aborted === true) return fail("Google account or model selection was cancelled.");
+    if (current === null) return fail("The original chat was removed.");
+    if (current.antigravity?.profile !== previous.antigravity?.profile || current.antigravity?.model !== previous.antigravity?.model)
+      return fail("The chat’s account or model changed during this operation. Kept the newer selection.");
+    if (current.antigravity?.profile === selection.profile && current.antigravity.model === selection.model) return ok(current);
+    const next = { ...current, antigravity: selection };
+    await saveConversation(next);
+    return ok(next);
+  });
+}
+
+export async function selectSubscription(conversation: Conversation, profile: string, signal: AbortSignal | null): Promise<Result<string>> {
+  let model = conversation.antigravity?.profile === profile ? conversation.antigravity.model : null;
+  let note = "";
+  if (model !== null) {
+    const catalog = await antigravityModels(signal, process.env.PATH ?? "");
+    if (!catalog.ok) note = ` Could not verify ${model}, so its selection was kept. ${catalog.error}`;
+    else if (!catalog.data.some(entry => entry.id === model)) {
+      note = ` Google’s model list for this sign-in does not include ${model}. Switched to Gemini default.`;
+      model = null;
+    }
+  }
+  const saved = await saveSubscription(conversation, { profile, model }, signal);
+  return saved.ok ? ok(note) : saved;
 }
 
 export async function setModel(conversation: Conversation, model: string): Promise<Result<Conversation>> {
+  if (conversation.antigravity !== null) {
+    if (model !== "default") {
+      const offered = await subscriptionModels(conversation.antigravity);
+      if (!offered.ok) return offered;
+      if (!offered.data.some(choice => choice.value === model)) return fail(`unknown model for gemini:${conversation.antigravity.profile}: ${model}. Run /model to see available models.`);
+    }
+    return saveSubscription(conversation, { profile: conversation.antigravity.profile, model: model === "default" ? null : model }, null);
+  }
   const effort = modelCapabilities(model).effort.some(e => e === conversation.effort) ? conversation.effort : null;
   const fast = conversation.fast && modelCapabilities(model).fast;
   const next = { ...conversation, model, effort, fast };
@@ -77,10 +136,13 @@ export async function setFast(conversation: Conversation, on: boolean): Promise<
 
 export async function useAccount(conversation: Conversation, account: Account): Promise<Result<{ conversation: Conversation; note: string }>> {
   const model = conversation.model ?? (await loadConfig()).model;
+  if (conversation.antigravity !== null && await busy(conversation.id)) return fail("Wait for this chat’s current turn to finish before switching accounts.");
   const profile = account.profile === "default" ? "" : account.profile;
   if (providerFor(model) === account.provider) {
     await saveConfig(account.provider === "anthropic" ? { account: profile } : { openaiAccount: profile });
-    return ok({ conversation, note: `using ${account.id} from the next request` });
+    const next = { ...conversation, antigravity: null };
+    if (conversation.antigravity !== null) await saveConversation(next);
+    return ok({ conversation: next, note: `using ${account.id} from the next request` });
   }
   const loaded = await provider(account.provider, { profile: account.profile });
   if (!loaded.ok) return loaded;
@@ -88,7 +150,7 @@ export async function useAccount(conversation: Conversation, account: Account): 
   const next = offered.at(0);
   if (next === undefined) return fail(`${account.provider} offers no models for ${account.id}; this chat keeps ${model}`);
   await saveConfig(account.provider === "anthropic" ? { account: profile } : { openaiAccount: profile });
-  const moved = await setModel(conversation, next);
+  const moved = await setModel({ ...conversation, antigravity: null }, next);
   if (!moved.ok) return moved;
   return ok({ conversation: moved.data, note: `using ${account.id}; the model changed from ${model} to ${next} (model picks another)` });
 }
