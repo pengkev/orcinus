@@ -149,7 +149,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       const first = await install("v1");
       const t = await app(folder);
       const id = t.app.conversationId();
-      const status = { pid: process.pid, run: "r1", build: "test", antigravity: false, antigravityRevision: 0, state: "idle" as const, since: new Date().toISOString(), turns: 0, error: null, contextTokens: null, phase: null };
+      const status = { pid: process.pid, run: "r1", build: "test", antigravity: true, antigravityRevision: 2, state: "idle" as const, since: new Date().toISOString(), turns: 0, error: null, contextTokens: null, phase: null };
       await writeStatus(id, { ...status, plugins: { glow: first } });
       await t.app.poll();
       await t.type("/glow");
