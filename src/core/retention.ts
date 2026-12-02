@@ -1,9 +1,9 @@
 import { errorMessage } from "../config";
 import { readConversation } from "./conversations";
-import { availablePlugins, backgroundContext, enabledNames } from "./plugins";
+import { backgroundContext } from "./plugins/context";
+import { enabledOf, hostRegistry, remoteRetention } from "./host/remote";
 import type { BackgroundContext, Retention } from "./plugins/types";
 import { archiveItems, forgetItems, shelfEntry, shelfKey } from "./shelf";
-import { trustState } from "./trust";
 
 export type BoundRetention = { plugin: string; retention: Retention; ctx: BackgroundContext };
 export type RetentionChange = { path: string; disposition: string };
@@ -17,13 +17,12 @@ const olderThan = (at: string, days: number, now: number): boolean => {
 export async function retentionFor(conversation: string): Promise<BoundRetention[]> {
   const meta = await readConversation(conversation);
   if (meta === null) return [];
-  const { plugins } = await availablePlugins(meta.directory, await trustState(meta.directory) === "trusted");
+  const registry = await hostRegistry(conversation);
+  if (!registry.ok) return [];
   const out: BoundRetention[] = [];
-  for (const name of await enabledNames(conversation)) {
-    const loaded = plugins.get(name);
-    if (loaded === undefined) continue;
-    const ctx = backgroundContext(conversation, name, meta.directory);
-    for (const retention of loaded.plugin.retention) out.push({ plugin: name, retention, ctx });
+  for (const plugin of enabledOf(registry.data)) {
+    const ctx = backgroundContext(conversation, plugin.name, meta.directory);
+    for (const entry of plugin.manifest.contributes.retention) out.push({ plugin: plugin.name, retention: remoteRetention(conversation, plugin.name, entry), ctx });
   }
   return out;
 }

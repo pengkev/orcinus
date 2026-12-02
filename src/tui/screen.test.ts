@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { TextAttributes } from "@opentui/core";
 import { createTestRenderer } from "@opentui/core/testing";
-import type { AgentEvent, OpenSpan } from "../core/types";
+import type { MessageParam } from "@anthropic-ai/sdk/resources/messages";
+import type { EventDisplay } from "../core/plugins/types";
+import exampleEvents from "../test/plugins/example/events";
+import type { AgentEvent, BlockEntry, Entry, Message, OpenSpan } from "../core/types";
 import { Alerts, gistOf } from "./alerts";
 import { contextLine } from "./app";
 import type { screens } from "./components";
@@ -10,7 +13,7 @@ import { autoChannel, isChannelSetting, notification, notifyChannel, passthrough
 import { swimming, WAVE_MS } from "./components/shimmer";
 import { wordWrap } from "./components/text";
 import { Display } from "./otui/display";
-import { CORE_FOLDS, items, type Piece, tail, USER_ROWS, userItem } from "./view";
+import { CORE_FOLDS, items, type Piece, pieces, tail, USER_ROWS, userItem } from "./view";
 
 describe("the conversation view", () => {
   const NOW = Date.parse("2026-01-01T00:10:00.000Z");
@@ -247,6 +250,64 @@ describe("drawing the chat", () => {
     expect(loading.frame().split("\n")[0]).toContain("line 0");
     await loading.setup.dispose();
     await fixed.setup.dispose();
+  });
+});
+
+describe("a plugin block in the chat", () => {
+  const entry = (n: number, message: MessageParam, inbox: Message[] = []): Entry => ({ type: "message", uuid: `m${n}`, parent: null, ts: "", inbox, message });
+  const block: BlockEntry = { type: "block", uuid: "b1", parent: null, ts: "", id: "card-1", plugin: "example", kind: "example/pinned", title: "pinned", data: { id: "p1", text: "ship on friday", by: "user", total: 1 }, model: null, parts: null };
+  const entries: Entry[] = [
+    entry(1, { role: "user", content: "[user] pin it" }, [{ id: "i1", from: "user", text: "pin it", ts: "", images: [], delivery: "steer" }]),
+    entry(2, { role: "assistant", content: "Pinned." }),
+    block,
+    entry(3, { role: "assistant", content: "Anything else?" }),
+  ];
+  const pinned = exampleEvents.find(c => c.name === "example/pinned")?.display ?? null;
+  if (pinned === null) throw new Error("example/pinned has no display");
+  const card: EventDisplay<unknown> = pinned;
+
+  test("it is drawn boxed with a from-plugin header between the messages around it, its frame kept out of a copied selection", async () => {
+    const setup = await createTestRenderer({ width: 50, height: 16 });
+    const actions: screens.ScreenAction[] = [];
+    const display = new Display(setup.renderer, action => { actions.push(action); }, () => {});
+    const view = { displays: new Map([["example/pinned", card]]), cache: new Map<string, string[]>() };
+    const list = items(pieces(entries), { cols: 50, open: new Set(), folds: new Map(CORE_FOLDS) }, view);
+    expect(list.map(i => i.kind)).toEqual(["user", "rows", "block", "rows"]);
+    display.show({ kind: "chat", header: null, items: list, tail: [], welcome: [], footer: ["› "], cursor: null });
+    await setup.renderOnce();
+    const frame = setup.captureCharFrame().split("\n").map(line => line.trimEnd());
+    const top = frame.findIndex(line => line.includes("from plugin example"));
+    expect(frame.slice(top - 2, top + 6)).toEqual([
+      "Pinned.",
+      "",
+      "┌─ from plugin example · pinned ────────────────┐",
+      "│ ◆ p1  ship on friday                          │",
+      "│ by user · 1 pin in this conversation          │",
+      "└───────────────────────────────────────────────┘",
+      "",
+      "Anything else?",
+    ]);
+    const y = top + 1;
+    await setup.mockMouse.drag(2, y, 40, y + 1);
+    await setup.renderOnce();
+    const copied = actions.flatMap(a => a.kind === "copy" ? [a.text] : []).join("");
+    expect(copied).toContain("ship on friday");
+    expect(copied).not.toMatch(/[│┌└─]/);
+    await setup.dispose();
+  });
+
+  test("the layout is reused while the block and width stay the same; without its plugin the box still shows, with (no renderer)", () => {
+    let renders = 0;
+    const counted: EventDisplay<unknown> = { ...card, render: (data, width) => { renders++; return card.render(data, width); } };
+    const view = { displays: new Map([["example/pinned", counted]]), cache: new Map<string, string[]>() };
+    const state = { cols: 50, open: new Set<string>(), folds: new Map(CORE_FOLDS) };
+    items(pieces(entries), state, view);
+    items(pieces(entries), state, view);
+    expect(renders).toBe(1);
+    items(pieces(entries), { ...state, cols: 60 }, view);
+    expect(renders).toBe(2);
+    const off = items(pieces(entries), state).find(i => i.kind === "block");
+    expect(off?.kind === "block" ? [off.title, off.rows.map(r => Bun.stripANSI(r))] : null).toEqual(["from plugin example · pinned", ["(no renderer)"]]);
   });
 });
 

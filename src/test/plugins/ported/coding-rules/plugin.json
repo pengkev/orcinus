@@ -1,0 +1,15 @@
+{
+  "name": "coding-rules",
+  "version": "2.0.0",
+  "description": "Coding rules as skills (typescript-rules, testing-rules); write/edit of code files is blocked until the agent has loaded the rules it needs.",
+  "main": "main.ts",
+  "contributes": {
+    "prompt": [{ "role": "worker", "text": "Before writing or editing any code, load the coding-rules skills (typescript-rules for TypeScript/JavaScript, testing-rules always) and follow them; reviewers check changes against them." }],
+    "skills": ["skills/typescript-rules", "skills/testing-rules"],
+    "storage": [{ "scope": "conversation", "about": "coding-rules/<agent>.json: which coding-rules skills that agent has loaded" }],
+    "hooks": [
+      { "event": "core/tool.before", "tools": ["write", "edit"], "roles": ["worker"] },
+      { "event": "core/tool.after", "tools": ["skill"], "roles": ["worker"] }
+    ]
+  }
+}

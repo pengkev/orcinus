@@ -1,11 +1,11 @@
 import { mkdir } from "node:fs/promises";
+import { emitCore } from "../events";
 import { fail, loadConfig, ok, parseJson, paths, saveConfig, type Result } from "../../config";
 import { askUser } from "../confirm";
 import { readConversation } from "../conversations";
 import { put } from "../inbox";
 import { assemble } from "../plugins/assemble";
-import { availablePlugins } from "../plugins/loader";
-import { enabledNames } from "../plugins/enable";
+import { enabledOf, hostRegistry, remoteRunner } from "../host/remote";
 import type { Runner } from "../plugins/types";
 import { settled, type AgentInfo, type Runtime, type Spawned, type SpawnRequest } from "../tools/registry";
 import { agentEnv } from "../tools/bash";
@@ -29,15 +29,12 @@ export function selfCommand(): string[] {
 }
 
 export async function runners(conversation: string): Promise<Runner[]> {
-  const meta = await readConversation(conversation);
-  const directory = meta?.directory ?? null;
-  const trusted = directory === null ? false : await trustState(directory) === "trusted";
-  const { plugins } = await availablePlugins(directory, trusted);
+  const registry = await hostRegistry(conversation);
   const out: Runner[] = [plainRunner];
-  for (const name of await enabledNames(conversation)) {
-    const background = await plugins.get(name)?.background();
-    const runner = background?.ok === true ? background.data?.runner ?? null : null;
-    if (runner !== null) out.push(runner);
+  if (!registry.ok) return out;
+  for (const plugin of enabledOf(registry.data)) {
+    const runner = plugin.manifest.contributes.runner;
+    if (runner !== null) out.push(remoteRunner(conversation, runner.name));
   }
   return out;
 }
@@ -77,6 +74,7 @@ export async function stopAgent(conversation: string, agent: string): Promise<st
   const runner = (await runners(conversation)).find(r => r.name === run.runner) ?? plainRunner;
   await runner.stop(conversation, agent);
   await updateOwnRun(run, { state: "stopped", endedAt: new Date().toISOString() });
+  await emitCore(conversation, "core/agent.stopped", { agent, role: run.role, branch: run.branch, state: "stopped" });
   return `stopped ${agent}`;
 }
 

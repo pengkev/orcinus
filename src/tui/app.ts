@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { basename } from "node:path";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { saveViewer, viewerHere } from "../core/viewer";
 import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../config";
 import { readAntigravityProfiles } from "../api/auth/antigravity-profiles";
@@ -15,22 +15,22 @@ import { saveImage } from "../core/images";
 import { COMMANDS, command as coreCommand, readViewClear, rejectsArguments, type CommandContext, type CoreCommand, type Run } from "../core/commands";
 import { readInputHistory, recordInput, remember } from "../core/input-history";
 import { pending } from "../core/inbox";
-import { enabledNames } from "../core/plugins/enable";
-import { availablePlugins, forgetPluginModules } from "../core/plugins/loader";
-import type { Attach, Fold, PickOptions, PluginUi, Row, Section, Tab, UiHost } from "../core/plugins/types";
+import type { PluginProblem } from "../core/plugins/loader";
+import type { RegistryPlugin } from "../core/host/plugin";
+import { hostRegistry, statusCounts } from "../core/host/remote";
+import type { Attach, Emit, Fold, PickOptions, PluginUi, Row, Section, Tab, UiHost } from "../core/plugins/types";
 import { bubblesFor, createBubble, ensureBubble, joinBubble, leaveBubbles, readBubble, setBubblePlugin } from "../core/bubbles";
 import { runners, stopAgent, stopAgents } from "../core/runner/runtime";
 import { listRuns, live } from "../core/runner/runs";
 import { openTranscript, type Transcript } from "../core/transcript";
-import { trustState } from "../core/trust";
 import type { AgentEvent, Entry, Message, OpenSpan } from "../core/types";
 import { dim, editor, fit, keyLog, noColour, OPENABLE, pastel, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
 import { bubbleChoices, bubbleDetails, bubbleEntries, bubbleRows, bubbleTarget, type BubbleChoice } from "./bubbles";
 import { archivedSection, isHeading, shelved } from "./archive";
 import { isProblem, pluginDetails, pluginRows } from "./plugins-page";
 import { archiveItems, restoreItems, shelfEntry, shelfKey } from "../core/shelf";
-import { loadUis, type BoundUi } from "./plugins";
-import { blocks, composerRows, CORE_FOLDS, earlierItem, ItemCache, pieces, tail, userItem, type Block, type ComposerBox } from "./view";
+import { loadUis, type BoundUi, type ToolViews } from "./plugins";
+import { blocks, composerRows, CORE_FOLDS, earlierItem, ItemCache, noBlockView, pieces, tail, userItem, type Block, type BlockView, type ComposerBox } from "./view";
 import { browsing, newer, older, onRecalled, sinceClear, type Browse, type Step } from "./history";
 import { renderWork, type WorkTab } from "./work";
 import { pickHint, pickKey, pickRows, pickStart, type PickState } from "./pick";
@@ -61,7 +61,10 @@ type Opened = {
   plugins: { uis: BoundUi[]; active: string[] } | null;
   folds: Map<string, Fold>;
   foldsFrom: PluginUi[];
+  views: ToolViews | null;
+  blockView: BlockView;
   pluginSet: string | null;
+  pluginsKey: string;
 };
 
 export type AppDeps = {
@@ -140,7 +143,7 @@ export class App {
   private quitting = false;
   private noBubble = false;
   private activePlugins: string[] = [];
-  private pluginsPage: { plugins: Awaited<ReturnType<typeof availablePlugins>>; enabled: string[] } | null = null;
+  private pluginsPage: { plugins: RegistryPlugin[]; problems: PluginProblem[]; enabled: string[] } | null = null;
   private openTabs: { id: string; name: string; busy: boolean }[] = [];
   private bubbles: Awaited<ReturnType<typeof bubbleEntries>> = { entries: [], loose: [] };
   private readonly alerts: Alerts;
@@ -220,7 +223,7 @@ export class App {
 
   private chatFor(id: string): Opened {
     const chat = this.chats.get(id) ?? { transcript: openTranscript(paths.transcript(id, "orchestrator")), cache: new ItemCache(), stale: true, head: null, cleared: null, blocks: [], start: null, items: [],
-      lastText: "", recalled: false, status: null, plugins: null, folds: this.folds, foldsFrom: this.foldsFrom, pluginSet: null };
+      lastText: "", recalled: false, status: null, plugins: null, folds: this.folds, foldsFrom: this.foldsFrom, views: null, blockView: noBlockView(), pluginSet: null, pluginsKey: "" };
     this.chats.delete(id);
     this.chats.set(id, chat);
     for (const oldest of this.chats.keys()) {
@@ -324,10 +327,13 @@ export class App {
 
   private plugged(chat: Opened, loaded: Loaded): void {
     const shown = this.shownTab();
-    const from = loaded.uis.map(bound => bound.ui);
-    if (from.length !== chat.foldsFrom.length || !from.every((ui, i) => ui === chat.foldsFrom[i])) {
+    const key = JSON.stringify([loaded.active, loaded.plugins.map(p => [p.name, p.hash])]);
+    if (key !== chat.pluginsKey || chat.views === null) {
       chat.folds = loaded.folds;
-      chat.foldsFrom = from;
+      chat.foldsFrom = loaded.uis.map(bound => bound.ui);
+      chat.views = loaded.views;
+      chat.blockView = { displays: loaded.displays, cache: new Map() };
+      chat.pluginsKey = key;
     }
     chat.plugins = { uis: loaded.uis, active: loaded.active };
     chat.stale = true;
@@ -361,7 +367,7 @@ export class App {
     }
     const start = chat.start === null || chat.start > chat.blocks.length ? Math.max(0, chat.blocks.length - this.tailBlocks()) : chat.start;
     chat.start = start;
-    const shown = chat.cache.render(chat.blocks.slice(start), { cols, open: this.open, folds: chat.folds });
+    const shown = chat.cache.render(chat.blocks.slice(start), { cols, open: this.open, folds: chat.folds }, chat.blockView);
     chat.items = start > 0 ? [earlierItem(start, cols), ...shown] : shown;
   }
 
@@ -389,6 +395,8 @@ export class App {
     const chat = this.opened;
     const left = (): boolean => this.current?.chat !== chat;
     chat.transcript.refresh();
+    if (chat.views !== null && await chat.views.refresh()) { chat.cache.reset(); chat.stale = true; }
+    if (left()) return;
     this.render();
     const status = await readStatus(id);
     if (left()) return;
@@ -431,7 +439,6 @@ export class App {
     const seen = chat.pluginSet;
     chat.pluginSet = set;
     if (seen === null || seen === set) return;
-    await forgetPluginModules();
     const loaded = await loadUis(id);
     if (this.current?.chat !== chat) return;
     this.plugged(chat, loaded);
@@ -447,10 +454,9 @@ export class App {
     const bubbles = (await bubblesFor(this.conversation.directory)).length;
     const parts = [`${running} agent${running === 1 ? "" : "s"}`, `${bubbles} bubble${bubbles === 1 ? "" : "s"}`];
     const uis = this.uis;
-    for (const bound of uis) for (const count of bound.ui.counts) {
-      const n = await count.count(bound.ctx).catch(() => null);
-      if (count.id === "questions") this.alerts.questions(this.chat(), n);
-      if (n !== null && n > 0) parts.push(count.label(n));
+    for (const count of uis.length === 0 ? [] : await statusCounts(id)) {
+      if (count.id === "questions") this.alerts.questions(this.chat(), count.n);
+      if (count.text !== null) parts.push(count.text);
     }
     if (this.uis === uis) this.counts = parts.join(" │ ");
     await this.refreshHeader();
@@ -519,13 +525,26 @@ export class App {
   }
 
   private host(bound: BoundUi): UiHost {
-    return { ...bound.ctx, note: text => { this.flash(text); },
+    const id = this.conversation.id;
+    const emit: Emit = async (event, payload) => {
+      const sent = await bound.ctx.links.emit(event, payload);
+      if (sent.ok) await this.startDaemon(id);
+      return sent;
+    };
+    const links = { ...bound.ctx.links, emit };
+    return { ...bound.ctx, links, note: text => { this.flash(text); },
       confirm: question => this.ask({ kind: "confirm", question }),
       input: (prompt, initial) => this.ask({ kind: "input", prompt, initial }),
       pick: (title, options, opts) => this.ask({ kind: "pick", title, options, opts }),
       say: async text => { await say(this.conversation.id, text, [], "steer"); await this.startDaemon(this.conversation.id); },
       open: async path => { await this.deps.open(path); },
       attach: async plan => { await this.attach(plan); } };
+  }
+
+  private async deliverQueued(): Promise<void> {
+    const id = this.conversation.id;
+    const queued = (await readdir(paths.events(id)).catch((): string[] => [])).some(name => name.endsWith(".json"));
+    if (queued) await this.startDaemon(id);
   }
 
   private async startDaemon(conversation: string): Promise<boolean> {
@@ -784,12 +803,18 @@ export class App {
     const core = coreCommand(name);
     if (core !== null && core.run !== null) { await this.runCore(core, core.run, rest.filter(a => a.length > 0)); return; }
     const find = () => this.uis.flatMap(bound => bound.ui.commands.map(command => ({ bound, command }))).find(c => c.command.name === name);
+    const scopedTo = () => { const bound = this.uis.find(b => b.name === name); const command = bound?.ui.commands.find(c => c.name === rest[0]); return bound === undefined || command === undefined ? undefined : { bound, command }; };
     const chat = this.opened;
-    if (find() === undefined) await this.loading;
+    if (find() === undefined && scopedTo() === undefined) await this.loading;
     if (this.opened !== chat) { this.flash(`/${name} was not run: the chat changed`); return; }
+    const scoped = scopedTo();
+    if (scoped !== undefined) {
+      try { await scoped.command.run(rest.slice(1).join(" "), this.host(scoped.bound)); await this.deliverQueued(); } catch (error) { this.flash(`/${name} ${scoped.command.name}: ${errorMessage(error)}`, true); }
+      return;
+    }
     const own = find();
     if (own === undefined) { this.flash(`unknown command /${name}`); return; }
-    try { await own.command.run(args, this.host(own.bound)); } catch (error) { this.flash(`/${name}: ${errorMessage(error)}`, true); }
+    try { await own.command.run(args, this.host(own.bound)); await this.deliverQueued(); } catch (error) { this.flash(`/${name}: ${errorMessage(error)}`, true); }
   }
 
   private commandContext(signal: AbortSignal | null, write: (text: string) => void): CommandContext {
@@ -962,9 +987,10 @@ export class App {
     if (tab === undefined) return;
     try {
       if (tab.plugin === null && tab.id === "plugins") {
-        const plugins = await availablePlugins(this.conversation.directory, await trustState(this.conversation.directory) === "trusted");
-        this.pluginsPage = { plugins, enabled: await enabledNames(this.conversation.id) };
-        page.rows = pluginRows(plugins.plugins, plugins.problems, this.pluginsPage.enabled, this.pluginPages());
+        const registry = await hostRegistry(this.conversation.id);
+        if (!registry.ok) throw new Error(registry.error);
+        this.pluginsPage = { plugins: registry.data.plugins, problems: registry.data.problems, enabled: registry.data.enabled };
+        page.rows = pluginRows(this.pluginsPage.plugins, this.pluginsPage.problems, this.pluginsPage.enabled, this.pluginPages());
       } else if (tab.plugin === null && tab.id === "bubbles") {
         this.bubbles = await bubbleEntries(this.conversation.directory);
         page.rows = bubbleRows(this.bubbles, this.conversation.id);
@@ -991,7 +1017,7 @@ export class App {
       return [...archivedSection(await shelfEntry(this.conversation.id, shelfKey(tab.plugin.name, tab.id)), row), ...own];
     }
     if (tab.id === "bubbles") return bubbleDetails(this.bubbles, row);
-    if (tab.id === "plugins") return this.pluginsPage === null ? [] : pluginDetails(this.pluginsPage.plugins.plugins, this.pluginsPage.plugins.problems, this.pluginsPage.enabled, this.pluginPages(), row);
+    if (tab.id === "plugins") return this.pluginsPage === null ? [] : pluginDetails(this.pluginsPage.plugins, this.pluginsPage.problems, this.pluginsPage.enabled, this.pluginPages(), row);
     const run = (await listRuns(this.conversation.id)).find(r => r.agent === row.id);
     if (run === undefined) return [];
     const log = await readFile(run.log, "utf8").catch(() => "");
@@ -1026,7 +1052,7 @@ export class App {
       const pressed = key.name === "enter" ? "enter" : char;
       const action = isHeading(page.rows[page.index]) ? undefined : def?.actions.find(a => a.key === pressed);
       if (action !== undefined) {
-        try { await action.run(page.rows[page.index] ?? null, this.host(tab.plugin)); } catch (error) { page.status = `${action.label}: ${errorMessage(error)}`; }
+        try { await action.run(page.rows[page.index] ?? null, this.host(tab.plugin)); await this.deliverQueued(); } catch (error) { page.status = `${action.label}: ${errorMessage(error)}`; }
       }
     }
     await this.loadPage();
