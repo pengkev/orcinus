@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { ok, fail, paths } from "../../config";
 import { checkAntigravityProfile, forgetAntigravityProfile, readAntigravityProfiles, selectAntigravityProfile } from "./antigravity-profiles";
 
-const signIn = (name: string) => selectAntigravityProfile(name, false, async () => ok(null));
+const signIn = (name: string) => selectAntigravityProfile(name, false, async () => ok(null), null);
 tempHome("google-labels");
 const file = () => join(paths.runtime, "auth", "antigravity-profiles.json");
 beforeEach(async () => { await rm(file(), { force: true }); });
@@ -34,13 +34,13 @@ test("a cancelled native account change clears the active identity and keeps sav
   const result = await selectAntigravityProfile("work", true, async () => {
     expect(await readAntigravityProfiles()).toEqual({ profiles: ["personal", "work"], selected: null });
     return fail("sign-in cancelled");
-  });
+  }, null);
   expect(result).toEqual(fail("sign-in cancelled"));
   expect((await readAntigravityProfiles()).selected).toBeNull();
   let calls = 0;
   const login = async () => { calls++; return ok(null); };
-  expect(await selectAntigravityProfile("personal", true, login)).toEqual(ok("personal"));
-  expect(await selectAntigravityProfile("personal", true, login)).toEqual(ok("personal"));
+  expect(await selectAntigravityProfile("personal", true, login, null)).toEqual(ok("personal"));
+  expect(await selectAntigravityProfile("personal", true, login, null)).toEqual(ok("personal"));
   expect(calls).toBe(1);
 });
 
@@ -66,9 +66,9 @@ test("overlapping alias switches serialize the native account handoff", async ()
     await release.promise;
     order.push("first finished");
     return ok(null);
-  });
+  }, null);
   await started.promise;
-  const second = selectAntigravityProfile("second", false, async name => { order.push(name); return ok(null); });
+  const second = selectAntigravityProfile("second", false, async name => { order.push(name); return ok(null); }, null);
   const activeDuringLogin = (await readAntigravityProfiles()).selected;
   release.resolve();
   expect(await Promise.all([first, second])).toEqual([ok("first"), ok("second")]);
@@ -82,12 +82,12 @@ test("signing out removes only the requested label and calls Google only for the
   await signIn("personal");
   let calls = 0;
   const logout = async () => { calls++; return ok(null); };
-  expect(await forgetAntigravityProfile("bad/name", null, logout)).toEqual(fail("profile must be 1–64 letters, numbers, dots, underscores or hyphens, start with a letter or number, and not be 'env'."));
-  expect(await forgetAntigravityProfile("missing", null, logout)).toEqual(fail("no saved account gemini:missing"));
-  expect(await forgetAntigravityProfile(null, "work", logout)).toEqual(ok("removed saved gemini:work"));
+  expect(await forgetAntigravityProfile("bad/name", null, logout, null)).toEqual(fail("profile must be 1–64 letters, numbers, dots, underscores or hyphens, start with a letter or number, and not be 'env'."));
+  expect(await forgetAntigravityProfile("missing", null, logout, null)).toEqual(fail("no saved account gemini:missing"));
+  expect(await forgetAntigravityProfile(null, "work", logout, null)).toEqual(ok("removed saved gemini:work"));
   expect(await checkAntigravityProfile("personal")).toEqual(ok(null));
   expect(calls).toBe(0);
-  expect(await forgetAntigravityProfile(null, null, logout)).toEqual(ok("signed out of gemini:personal"));
+  expect(await forgetAntigravityProfile(null, null, logout, null)).toEqual(ok("signed out of gemini:personal"));
   expect(calls).toBe(1);
   expect(await readAntigravityProfiles()).toEqual({ profiles: [], selected: null });
   expect(await checkAntigravityProfile("personal")).toEqual(fail("Sign in with /login gemini personal."));
@@ -96,15 +96,15 @@ test("signing out removes only the requested label and calls Google only for the
 test("a failed native logout preserves saved labels and requires an explicit native retry for an unknown identity", async () => {
   await signIn("work");
   await signIn("personal");
-  const failure = await forgetAntigravityProfile("personal", null, async () => fail("native sign-out failed"));
+  const failure = await forgetAntigravityProfile("personal", null, async () => fail("native sign-out failed"), null);
   expect(failure).toEqual(fail("native sign-out failed"));
   expect(await readAntigravityProfiles()).toEqual({ profiles: ["personal", "work"], selected: null });
   expect(await checkAntigravityProfile("personal")).toEqual(fail("Select /accounts gemini:personal."));
   let completed = 0;
   const logout = async () => { completed++; return ok(null); };
-  expect((await forgetAntigravityProfile("work", null, logout)).ok).toBe(false);
+  expect((await forgetAntigravityProfile("work", null, logout, null)).ok).toBe(false);
   expect(completed).toBe(0);
-  expect(await forgetAntigravityProfile(null, "personal", logout)).toEqual(ok("signed out of gemini:personal"));
+  expect(await forgetAntigravityProfile(null, "personal", logout, null)).toEqual(ok("signed out of gemini:personal"));
   expect(completed).toBe(1);
   expect(await readAntigravityProfiles()).toEqual({ profiles: ["work"], selected: null });
 });
@@ -113,9 +113,9 @@ test("switching known aliases requires native sign-out before a new sign-in", as
   await signIn("personal");
   const flags: boolean[] = [];
   const login = async (_name: string, switching: boolean) => { flags.push(switching); return ok(null); };
-  await selectAntigravityProfile("work", false, login);
-  await selectAntigravityProfile("work", false, login);
-  await selectAntigravityProfile("personal", true, login);
+  await selectAntigravityProfile("work", false, login, null);
+  await selectAntigravityProfile("work", false, login, null);
+  await selectAntigravityProfile("personal", true, login, null);
   expect(flags).toEqual([true, false, true]);
 });
 

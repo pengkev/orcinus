@@ -11,11 +11,11 @@ const initialized = z.object({
 const acknowledgement = z.strictObject({ _meta: z.record(z.string(), z.unknown()).optional() });
 const envelope = z.object({ jsonrpc: z.literal("2.0"), id: z.unknown().optional(), method: z.string().optional(), result: z.unknown().optional(), error: z.unknown().optional() });
 
-export function loginAntigravityBrowser(signal: AbortSignal | null, path = process.env.PATH ?? ""): Promise<Result<null>> {
+export function loginAntigravityBrowser(signal: AbortSignal | null, path: string): Promise<Result<null>> {
   return changeAuthentication("authenticate", signal, path);
 }
 
-export function logoutAntigravity(signal: AbortSignal | null, path = process.env.PATH ?? ""): Promise<Result<null>> {
+export function logoutAntigravity(signal: AbortSignal | null, path: string): Promise<Result<null>> {
   return changeAuthentication("logout", signal, path);
 }
 

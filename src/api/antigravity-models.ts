@@ -9,7 +9,7 @@ const modelRow = z.tuple([
 
 export type AntigravityModel = { id: string; label: string };
 
-export async function antigravityModels(signal: AbortSignal | null = null, path = process.env.PATH ?? ""): Promise<Result<AntigravityModel[]>> {
+export async function antigravityModels(signal: AbortSignal | null, path: string): Promise<Result<AntigravityModel[]>> {
   if (signal?.aborted === true) return fail("Gemini model lookup cancelled.");
   const binary = path.length === 0 ? null : Bun.which("agy", { PATH: path });
   if (binary === null) return fail("Gemini model selection requires Google's agy CLI on PATH.");

@@ -25,11 +25,11 @@ export function cliContext(given: string | null, cwd: string, out: Out): Command
     write: text => { out(`${text}\n`); },
     openBrowser: async url => { Bun.spawn(process.platform === "darwin" ? ["open", url] : ["xdg-open", url], { stdout: "ignore", stderr: "ignore" }); },
     handOver: async argv => {
-      if (process.stdin.isTTY !== true || process.stdout.isTTY !== true) throw new Error("Gemini needs an interactive terminal; run this command from your terminal");
+      if (process.stdin.isTTY !== true || process.stdout.isTTY !== true) return fail("Gemini needs an interactive terminal; run this command from your terminal");
       const target = given ?? process.env.ORCA_CONVERSATION ?? null;
       const conversation = target === null ? null : await readConversation(target);
-      if (target !== null && conversation === null) throw new Error(`no conversation ${target}`);
-      return await Bun.spawn(argv, { cwd: conversation?.directory ?? cwd, stdin: "inherit", stdout: "inherit", stderr: "inherit", ...(ctx.signal === null ? {} : { signal: ctx.signal }) }).exited;
+      if (target !== null && conversation === null) return fail(`no conversation ${target}`);
+      return ok(await Bun.spawn(argv, { cwd: conversation?.directory ?? cwd, stdin: "inherit", stdout: "inherit", stderr: "inherit", ...(ctx.signal === null ? {} : { signal: ctx.signal }) }).exited);
     },
     signal: null,
   };

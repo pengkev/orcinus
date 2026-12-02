@@ -22,7 +22,7 @@ export type CommandContext = {
   stopAgents: (conversation: string) => Promise<string[]>;
   write: (text: string) => void;
   openBrowser: (url: string) => Promise<void>;
-  handOver: (argv: string[]) => Promise<number>;
+  handOver: (argv: string[]) => Promise<Result<number>>;
   signal: AbortSignal | null;
 };
 
@@ -80,28 +80,28 @@ async function fastCommand(args: string[], ctx: CommandContext): Promise<Result<
 async function signInSubscription(name: string, existingOnly: boolean, ctx: CommandContext): Promise<Result<string>> {
   const conversation = await ctx.conversation();
   if (conversation.ok) {
-    const ready = await checkAntigravityDaemon(conversation.data.id);
+    const ready = await checkAntigravityDaemon(conversation.data.id, true);
     if (!ready.ok) return ready;
   }
   const selected = await selectAntigravityProfile(name, existingOnly, async (profile, switching) => {
     if (switching) {
       ctx.write(`Choose the Google account for gemini:${profile}.`);
-      const loggedOut = await logoutAntigravity(ctx.signal);
+      const loggedOut = await logoutAntigravity(ctx.signal, process.env.PATH ?? "");
       if (!loggedOut.ok) return loggedOut;
     }
     const remote = [process.env.SSH_CONNECTION, process.env.SSH_TTY].some(value => value !== undefined && value.length > 0);
     if (remote) {
       ctx.write(`Follow Google’s terminal sign-in for gemini:${profile}.`);
-      return runAntigravity("login", ctx.handOver);
+      return runAntigravity("login", ctx.handOver, process.env.PATH ?? "", null);
     }
     ctx.write(`Waiting for Google sign-in for gemini:${profile}. If a browser opens, choose the account you want to use.`);
-    return loginAntigravityBrowser(ctx.signal);
+    return loginAntigravityBrowser(ctx.signal, process.env.PATH ?? "");
   }, ctx.signal);
   if (!selected.ok) return selected;
   const profile = selected.data;
   const id = `gemini:${profile}`;
   if (!conversation.ok) return ok(`saved ${id}. Select /accounts ${id} inside a chat.`);
-  const ready = await checkAntigravityDaemon(conversation.data.id);
+  const ready = await checkAntigravityDaemon(conversation.data.id, true);
   if (!ready.ok) return fail(`${id} is saved. ${ready.error} Then select /accounts ${id}.`);
   const used = await selectSubscription(conversation.data, profile, ctx.signal);
   if (!used.ok) return fail(`${id} is saved. ${used.error}`);
@@ -124,7 +124,7 @@ async function logoutCommand(args: string[], ctx: CommandContext): Promise<Resul
   const [provider, name] = args;
   if (provider !== "gemini" || args.length > 2) return fail("usage: /logout gemini [name]");
   const chat = await ctx.conversation();
-  return forgetAntigravityProfile(name ?? null, chat.ok ? chat.data.antigravity?.profile ?? null : null, () => logoutAntigravity(ctx.signal), ctx.signal);
+  return forgetAntigravityProfile(name ?? null, chat.ok ? chat.data.antigravity?.profile ?? null : null, () => logoutAntigravity(ctx.signal, process.env.PATH ?? ""), ctx.signal);
 }
 
 async function loginCommand(args: string[], ctx: CommandContext): Promise<Result<string>> {

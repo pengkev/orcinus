@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { runAntigravityTurn } from "../api/antigravity-turn";
 import { checkAntigravityProfile } from "../api/auth/antigravity-profiles";
-import { errorCode, errorMessage, paths } from "../config";
+import { errorCode, errorMessage, fail, ok, paths, type Result } from "../config";
 import { writeAtomic, type Conversation } from "./conversations";
 import { withImages } from "./images";
 import { consume, format } from "./inbox";
@@ -18,13 +18,13 @@ const Resume = z.array(z.object({ profile: z.string(), id: z.string().min(1) }))
 const failed = (error: string): RunResult => ({ status: "failed", text: "", error });
 const done = (text: string): RunResult => ({ status: "done", text, error: null });
 
-async function readResume(file: string): Promise<z.infer<typeof Resume>> {
+async function readResume(file: string): Promise<Result<z.infer<typeof Resume>>> {
   let data: unknown;
   try { data = await Bun.file(file).json(); }
-  catch (error) { if (errorCode(error) === "ENOENT") return []; throw error; }
+  catch (error) { return errorCode(error) === "ENOENT" ? ok([]) : fail(errorMessage(error)); }
   const state = Resume.safeParse(data);
-  if (!state.success) throw new Error("Could not read the saved Gemini conversation IDs.");
-  return state.data;
+  if (!state.success) return fail("Could not read the saved Gemini conversation IDs.");
+  return ok(state.data);
 }
 
 export async function runAntigravityChat(input: SessionInput, selected: NonNullable<Conversation["antigravity"]>, directory: string, trusted: boolean,
@@ -61,12 +61,14 @@ export async function runAntigravityChat(input: SessionInput, selected: NonNulla
     const active = await checkAntigravityProfile(selected.profile);
     if (!active.ok) return failed(active.error);
     const file = join(paths.conversation(input.conversation), "antigravity.json");
-    const sessions = await readResume(file);
+    const resumed = await readResume(file);
+    if (!resumed.ok) return stopped() ? cancelled : failed(resumed.error);
+    const sessions = resumed.data;
     const conversationId = sessions.find(session => session.profile === selected.profile)?.id ?? null;
     const reply = await spans.time("model", model, () => runAntigravityTurn({
       prompt: user.map(message => message.text).join("\n\n"), cwd: directory, model: selected.model, conversationId, signal: input.signal,
       onText: text => input.emit({ kind: "text", text }),
-    }), result => result.ok ? {} : { error: result.error });
+    }, process.env.PATH ?? ""), result => result.ok ? {} : { error: result.error });
     if (!reply.ok) return stopped() ? cancelled : failed(reply.error);
     if (reply.data.conversationId !== conversationId) {
       sessions.push({ profile: selected.profile, id: reply.data.conversationId });

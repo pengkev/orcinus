@@ -50,7 +50,7 @@ export function fastChoices(fast: boolean): Choice<boolean>[] {
   return [{ value: false, label: "off", detail: "", current: !fast }, { value: true, label: "on", detail: "", current: fast }];
 }
 
-export async function accountChoices(model: string, subscription: Conversation["antigravity"] = null): Promise<Choice<string>[]> {
+export async function accountChoices(model: string, subscription: Conversation["antigravity"]): Promise<Choice<string>[]> {
   const selected = await selectedAccount(model);
   const modelAccounts = (await accounts(selected)).filter(a => a.ok).map(a => ({ value: a.id, current: subscription === null && a.active, label: a.id.padEnd(22), detail: a.source }));
   const subscriptions = await readAntigravityProfiles();
@@ -63,7 +63,7 @@ export async function accountChoices(model: string, subscription: Conversation["
 export async function subscriptionModels(subscription: NonNullable<Conversation["antigravity"]>): Promise<Result<Choice<string>[]>> {
   const active = await checkAntigravityProfile(subscription.profile);
   if (!active.ok) return active;
-  const offered = await antigravityModels();
+  const offered = await antigravityModels(null, process.env.PATH ?? "");
   if (!offered.ok) return offered;
   return ok([{ value: "default", label: "Gemini default", detail: "", current: subscription.model === null },
     ...offered.data.map(({ id, label }) => ({ value: id, label, detail: id, current: subscription.model === id }))]);
@@ -91,7 +91,7 @@ export async function selectSubscription(conversation: Conversation, profile: st
   let model = conversation.antigravity?.profile === profile ? conversation.antigravity.model : null;
   let note = "";
   if (model !== null) {
-    const catalog = await antigravityModels(signal);
+    const catalog = await antigravityModels(signal, process.env.PATH ?? "");
     if (!catalog.ok) note = ` Could not verify ${model}, so its selection was kept. ${catalog.error}`;
     else if (!catalog.data.some(entry => entry.id === model)) {
       note = ` Google’s model list for this sign-in does not include ${model}. Switched to Gemini default.`;

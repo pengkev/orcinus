@@ -24,7 +24,7 @@ describe("Google subscription conversations", () => {
     await mkdir(directory);
     chat = { ...await createConversation(directory, "native"), antigravity: { profile: "personal", model: null } };
     await saveConversation(chat);
-    await selectAntigravityProfile("personal", false, async () => ({ ok: true, data: null }));
+    await selectAntigravityProfile("personal", false, async () => ({ ok: true, data: null }), null);
     previous = process.env.PATH;
     process.env.PATH = directory + ":" + (previous ?? "");
     await writeFile(join(directory, "agy"), `#!/bin/sh
@@ -76,7 +76,7 @@ printf '%s\\n' '{"event":"result","result":{"conversation_id":"native-id","statu
     expect(await readFile(join(chat.directory, "args"), "utf8")).toContain("--model\nnative-fast\n--conversation\nnative-id");
     expect((await readConversation(chat.id))?.antigravity).toEqual({ profile: "personal", model: "native-fast" });
 
-    await selectAntigravityProfile("work", false, async () => ({ ok: true, data: null }));
+    await selectAntigravityProfile("work", false, async () => ({ ok: true, data: null }), null);
     await expectRefused(headless("three"), "/accounts gemini:personal");
     await saveConversation({ ...chat, antigravity: { profile: "work", model: null } });
     expect((await headless("four")).code).toBe(0);
@@ -103,7 +103,7 @@ printf '%s\\n' '{"event":"result","result":{"conversation_id":"native-id","statu
     const file = join(paths.daemon(chat.id), "status.json");
     try {
       await writeFile(file, JSON.stringify(status));
-      expect((await checkAntigravityDaemon(chat.id)).ok).toBe(false);
+      expect((await checkAntigravityDaemon(chat.id, true)).ok).toBe(false);
       expect(await headless("busy", "native-new")).toMatchObject({ code: 70 });
       expect((await readConversation(chat.id))?.antigravity).toEqual(chat.antigravity);
       await expect(say(chat.id, "blocked", [], "steer")).rejects.toThrow("older Orca");
@@ -111,7 +111,7 @@ printf '%s\\n' '{"event":"result","result":{"conversation_id":"native-id","statu
       expect(await takeCommands(chat.id, status.run)).toEqual([]);
       await put(chat.id, "orchestrator", "worker-one", "queued", { images: [], delivery: "follow" });
       await writeFile(file, JSON.stringify({ ...status, state: "idle" }));
-      const handoff = action === "selection" ? checkAntigravityDaemon(chat.id) : say(chat.id, "new input", [], "steer");
+      const handoff = action === "selection" ? checkAntigravityDaemon(chat.id, true) : say(chat.id, "new input", [], "steer");
       let commanded = false;
       for (let i = 0; i < 100 && !commanded; i++) {
         commanded = (await takeCommands(chat.id, status.run)).some(c => c.kind === "stop" && c.run === status.run);
@@ -132,7 +132,7 @@ printf '%s\\n' '{"event":"result","result":{"conversation_id":"native-id","statu
     try {
       const status = { pid: process.pid, run: "new", build: "development", antigravity: true, antigravityRevision: ANTIGRAVITY_REVISION, state: "turn", since: new Date().toISOString(), turns: 1, error: null, contextTokens: null, phase: null };
       await writeFile(join(paths.daemon(chat.id), "status.json"), JSON.stringify(status));
-      expect((await checkAntigravityDaemon(chat.id)).ok).toBe(false);
+      expect((await checkAntigravityDaemon(chat.id, true)).ok).toBe(false);
       expect((await say(chat.id, "follow-up", [], "steer")).text).toBe("follow-up");
       await request(chat.id, "stop", "old");
       expect(await takeCommands(chat.id, status.run)).toEqual([]);

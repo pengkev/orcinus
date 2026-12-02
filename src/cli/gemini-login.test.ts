@@ -13,8 +13,8 @@ test("CLI logout is limited to the requested Gemini subscription alias", async (
   if (logout === null) throw new Error("missing logout command");
   const chat = await createConversation(home.path(), "logout");
   const config = await loadConfig();
-  await selectAntigravityProfile("work", false, async () => ok(null));
-  await selectAntigravityProfile("personal", false, async () => ok(null));
+  await selectAntigravityProfile("work", false, async () => ok(null), null);
+  await selectAntigravityProfile("personal", false, async () => ok(null), null);
   const messages: string[] = [];
   const write = (s: string) => { messages.push(s); };
   for (const provider of ["anthropic", "openai", "google"]) {

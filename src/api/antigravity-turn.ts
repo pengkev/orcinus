@@ -38,7 +38,7 @@ function failedStatus(status: string, detail: string): string {
   return "Gemini could not finish the turn. Open /gemini to see Google’s diagnostics.";
 }
 
-export async function runAntigravityTurn(turn: Turn, searchPath = process.env.PATH ?? ""): Promise<Result<Reply>> {
+export async function runAntigravityTurn(turn: Turn, searchPath: string): Promise<Result<Reply>> {
   const isAborted = (): boolean => turn.signal.aborted;
   if (isAborted()) return fail(cancelled);
   const binary = searchPath.length === 0 ? null : Bun.which("agy", { PATH: searchPath });

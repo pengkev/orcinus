@@ -595,7 +595,7 @@ export class App {
       stopAgents: conversation => this.deps.stopAgents(conversation),
       write,
       openBrowser: async url => { await this.deps.openUrl(url); },
-      handOver: argv => this.deps.terminal.handOver(argv, fallback.directory),
+      handOver: async argv => ok(await this.deps.terminal.handOver(argv, fallback.directory)),
       signal,
     };
   }

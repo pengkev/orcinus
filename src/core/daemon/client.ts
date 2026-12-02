@@ -9,7 +9,7 @@ import { ANTIGRAVITY_REVISION, daemonPid, readStatus, request } from "./channel"
 
 export const STOP_WAIT_MS = 10_000;
 
-export async function checkAntigravityDaemon(conversation: string, selecting = true): Promise<Result<null>> {
+export async function checkAntigravityDaemon(conversation: string, selecting: boolean): Promise<Result<null>> {
   let retiring: string | null = null;
   const deadline = Date.now() + STOP_WAIT_MS;
   while (Date.now() < deadline) {

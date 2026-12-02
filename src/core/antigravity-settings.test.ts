@@ -40,7 +40,7 @@ console.log("current-model\\tCurrent model");
   await saveConversation(chat);
   try {
     process.env.PATH = bin + ":" + (before ?? "");
-    expect(await selectAntigravityProfile("work", false, async () => ok(null))).toEqual(ok("work"));
+    expect(await selectAntigravityProfile("work", false, async () => ok(null), null)).toEqual(ok("work"));
     const pending = selectSubscription(chat, "work", null);
     for (let i = 0; i < 100 && !existsSync(started); i++) await Bun.sleep(10);
     expect(existsSync(started)).toBe(true);
