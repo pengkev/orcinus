@@ -3,18 +3,20 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { paths, saveConfig } from "../config";
+import type { Account } from "../api/auth/accounts";
+import { selectAntigravityProfile } from "../api/auth/antigravity-profiles";
+import { ok, paths, saveConfig } from "../config";
 import { tempHome } from "../test/home";
 import { ensureBubble, writeNode } from "./bubbles";
 import { cleanStorage } from "./clean";
-import { createConversation, deleteConversation, listConversations, readConversation } from "./conversations";
+import { createConversation, deleteConversation, listConversations, readConversation, saveConversation } from "./conversations";
 import { INPUT_HISTORY_LIMIT, readInputHistory, recordInput, remember } from "./input-history";
 import { removeConversation } from "./lifecycle";
 import { definePlugin, noHooks, registerBuiltins } from "./plugins";
 import { archiveDue, purgeExpired } from "./retention";
 import { isRepository, pruneWorktrees } from "./runner/worktree";
 import { requestSettings } from "./session";
-import { effortChoices, fastChoices, recentModels, setEffort, setFast, setModel } from "./settings";
+import { effortChoices, fastChoices, recentModels, selectedAccount, selectSubscription, setEffort, setFast, setModel, useAccount } from "./settings";
 import { archiveItems, restoreItems, shelfEntry } from "./shelf";
 import { setTrust, trustState } from "./trust";
 
@@ -203,5 +205,56 @@ describe("removing a conversation", () => {
     const removed = await removeConversation(conversation.id, () => {});
     expect(removed).toEqual({ ok: true, data: null });
     expect(await readConversation(conversation.id)).toBeNull();
+  });
+});
+
+describe("Google subscription settings", () => {
+  const home = tempHome("antigravity-settings");
+
+  test("choosing an API account restores the conversation’s previous API model and settings", async () => {
+    const initial = await createConversation(home.path(), "switch back");
+    const apiChat = { ...initial, model: "claude-sonnet-5-5", effort: "high", fast: false };
+    const subscription = { ...apiChat, antigravity: { profile: "work", model: "sample-low" } };
+    await saveConversation(subscription);
+    const account: Account = { provider: "anthropic", profile: "claude-work", id: "anthropic:claude-work", ok: true, active: false, source: "Claude subscription" };
+    const result = await useAccount(subscription, account);
+    expect(result.ok && result.data.conversation).toEqual(apiChat);
+    expect(await readConversation(initial.id)).toEqual(apiChat);
+    expect(await selectedAccount(apiChat.model)).toEqual({ provider: "anthropic", profile: "claude-work" });
+  });
+
+  test("Gemini reconciliation preserves concurrent chat changes and a newer model choice", async () => {
+    const bin = mkdtempSync(join(home.path(), "agy-"));
+    const started = join(bin, "started");
+    const release = join(bin, "release");
+    writeFileSync(join(bin, "agy"), `#!${process.execPath}
+import { existsSync, writeFileSync } from "node:fs";
+if (process.argv[2] !== "models") process.exit(1);
+if (!existsSync(${JSON.stringify(started)})) {
+  writeFileSync(${JSON.stringify(started)}, "");
+  while (!existsSync(${JSON.stringify(release)})) await Bun.sleep(10);
+}
+console.log("current-model\\tCurrent model");
+`, { mode: 0o700 });
+    const before = process.env.PATH;
+    const chat = { ...await createConversation(home.path(), "before"), antigravity: { profile: "work", model: "retired-model" } };
+    await saveConversation(chat);
+    try {
+      process.env.PATH = bin + ":" + (before ?? "");
+      expect(await selectAntigravityProfile("work", false, async () => ok(null), null)).toEqual(ok("work"));
+      const pending = selectSubscription(chat, "work", null);
+      for (let i = 0; i < 100 && !existsSync(started); i++) await Bun.sleep(10);
+      expect(existsSync(started)).toBe(true);
+      await saveConversation({ ...chat, name: "renamed" });
+      const changed = await setModel(chat, "current-model");
+      expect(changed.ok && changed.data.name).toBe("renamed");
+      writeFileSync(release, "");
+      const result = await pending;
+      expect(result.ok ? "unexpected success" : result.error).toContain("Kept the newer selection");
+      expect(await readConversation(chat.id)).toEqual({ ...chat, name: "renamed", antigravity: { profile: "work", model: "current-model" } });
+    } finally {
+      writeFileSync(release, "");
+      if (before === undefined) delete process.env.PATH; else process.env.PATH = before;
+    }
   });
 });

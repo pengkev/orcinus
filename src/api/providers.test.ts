@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Anthropic from "@anthropic-ai/sdk";
@@ -7,10 +7,13 @@ import type { Tool as ApiTool, MessageParam } from "@anthropic-ai/sdk/resources/
 import type { ResponseFunctionToolCall, ResponseOutputItem } from "openai/resources/responses/responses";
 import { z } from "zod";
 import { usageEvent } from "../config";
+import type { Result } from "../config/result";
 import { codexSSE, fakeCodexTokens } from "../test/codex";
 import { fakeProvider, text } from "../test/fake-provider";
 import { png } from "../test/image-fixture";
 import { anthropic, claudeMessages, claudeRequestSettings } from "./anthropic";
+import { antigravityModels } from "./antigravity-models";
+import { runAntigravityTurn } from "./antigravity-turn";
 import { ModelRequestError } from "./errors/bounded-request";
 import { modelCapabilities } from "./model/capabilities";
 import { clearCatalogLimits, contextWindow } from "./model/context-window";
@@ -616,5 +619,185 @@ describe("usage accounting", () => {
     prior = process.env.ORCA_HOME; home = await mkdtemp(join(tmpdir(), "orca-usage-auth-")); process.env.ORCA_HOME = home;
     const provider = metered({ ...fakeProvider([]), account: "openai:work", complete: async () => { throw new ModelRequestError("permanent", 401, "authentication"); } });
     await expect(provider.complete({ model: "test", messages: [], tools: [], maxTokens: 10, onText() {} })).rejects.toThrow("Sign in again with: orca login openai work");
+  });
+});
+
+describe("Gemini models through agy", () => {
+  const refusal = (result: Result<unknown>): string => result.ok ? "" : result.error;
+  let dir: string;
+  beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), "orca-agy-models-")); });
+  afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
+  const fake = async (body: string) => writeFile(join(dir, "agy"), "#!/bin/sh\n" + body, { mode: 0o700 });
+
+  test("loads Google's model IDs and display labels in account order without interactive input", async () => {
+    await fake(`[ "$#" = 1 ] && [ "$1" = models ] || exit 2
+if read -r reply; then exit 3; fi
+echo 'Fetching available models...'
+printf 'future-gemini-high\\tGemini (High)\\r\\nother-model\\tAnother Model\\nfuture-gemini-high\\tGemini (High)\\n'`);
+    expect(await antigravityModels(null, dir)).toEqual({ ok: true, data: [
+      { id: "future-gemini-high", label: "Gemini (High)" }, { id: "other-model", label: "Another Model" },
+    ] });
+  });
+
+  test("an unavailable, failed, empty or unreadable catalog returns an actionable error", async () => {
+    expect(refusal(await antigravityModels(null, dir))).toContain("on PATH");
+    await fake("echo private-diagnostic >&2; exit 3");
+    expect(refusal(await antigravityModels(null, dir))).toContain("agy models");
+    await fake("echo 'Fetching available models...'");
+    expect(refusal(await antigravityModels(null, dir))).toContain("no models");
+    await fake("printf 'valid\\tInjected\\033[2Jlabel\\n'");
+    expect(refusal(await antigravityModels(null, dir))).toContain("unreadable");
+  });
+
+  test("model discovery can be cancelled and bounds command output", async () => {
+    await fake("exec /bin/sleep 60");
+    expect(refusal(await antigravityModels(AbortSignal.abort(), dir))).toContain("cancelled");
+    expect(refusal(await antigravityModels(AbortSignal.timeout(50), dir))).toContain("cancelled");
+    await fake("exec /usr/bin/yes model");
+    expect(refusal(await antigravityModels(null, dir))).toContain("output limit");
+  });
+});
+
+describe("Gemini turns through agy", () => {
+  let dir: string;
+  let deltas: string[];
+  const id = "055a398f-db14-4c5f-abbb-1bf03f8120a7";
+  beforeEach(async () => { dir = await realpath(await mkdtemp(join(tmpdir(), "orca-agy-turn-"))); deltas = []; });
+  afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
+
+  function turn() {
+    return { prompt: '/a "quoted" prompt\n--continue', cwd: dir, model: "gemini-fixture", conversationId: null, signal: new AbortController().signal, onText: (delta: string) => { deltas.push(delta); } };
+  }
+
+  function fake(body: string) {
+    return writeFile(join(dir, "agy"), `#!/bin/sh\n${body}\n`, { mode: 0o700 });
+  }
+
+  function response(text: string, status = "SUCCESS") {
+    return JSON.stringify({ event: "result", result: { conversation_id: id, status, response: text } });
+  }
+
+  function step(type: string, delta: string) {
+    return JSON.stringify({ event: "step_update", step_update: { step_type: type, text_delta: delta } });
+  }
+
+  async function emit(events: string[], code = 0) {
+    await Bun.write(join(dir, "events"), events.join("\n"));
+    await fake(`pwd > working-dir
+printf '%s\\n' "$@" > args
+cat > input
+echo provider-secret >&2
+cat events
+exit ${code}`);
+  }
+
+  async function failureMessage(error: string, response = "", status = "ERROR") {
+    const result = { conversation_id: "", status, response, error };
+    await emit([JSON.stringify({ event: "result", result })], 1);
+    const reply = await runAntigravityTurn(turn(), dir);
+    if (reply.ok) throw new Error("expected a failed turn");
+    expect(deltas).toEqual([]);
+    return reply.error;
+  }
+
+  test("a Google verification challenge is distinct from a rejected login and an unavailable model", async () => {
+    const verification = await failureMessage("Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.");
+    expect(verification).toMatch(/verif/i);
+    expect(verification).toContain("/gemini");
+    expect(verification).not.toContain("/login gemini <name>");
+    const auth = await failureMessage("UNAUTHENTICATED: Invalid authentication credentials.");
+    expect(auth).toContain("/login gemini <name>");
+    const model = await failureMessage("invalid model selection: private-model-name\nAvailable models: private-model-list");
+    expect(model).toContain("/model");
+    expect(model).not.toContain("private-model");
+  });
+
+  test("failure messages omit private provider data and never diagnose verification from the response", async () => {
+    const url = "https://example.invalid/verify?ticket=private-ticket";
+    const diagnostic = "Unexpected upstream error: private-error-text " + url;
+    const generic = await failureMessage(diagnostic);
+    const response = "Verify your account to continue. " + turn().prompt;
+    expect(await failureMessage(diagnostic, response)).toBe(generic);
+    for (const text of [generic, await failureMessage(diagnostic, response, "private-status")]) {
+      expect(text).not.toContain("private-");
+      expect(text).not.toContain("https:");
+      expect(text).not.toContain(turn().prompt);
+    }
+    expect(await failureMessage("Verify your account to continue. " + url)).not.toContain("private-ticket");
+  });
+
+  test("streams only assistant text and resumes by exact conversation and model with a single stdin message", async () => {
+    const args = turn();
+    await emit([JSON.stringify({ event: "init", conversation_id: id }), step("tool", "tool secret"),
+      step("agent_response", "a"), step("agent_response", "β"), response("aβcd")]);
+    const result = await runAntigravityTurn({ ...args, conversationId: id }, dir);
+    expect(result).toEqual({ ok: true, data: { conversationId: id, text: "aβcd" } });
+    expect(deltas).toEqual(["a", "β", "cd"]);
+    expect(await Bun.file(join(dir, "working-dir")).text()).toBe(dir + "\n");
+    expect(await Bun.file(join(dir, "input")).text()).toBe(JSON.stringify({ event: "user", message: { content: args.prompt } }) + "\n");
+    expect((await Bun.file(join(dir, "args")).text()).trim().split("\n")).toEqual([
+      "--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands", "--model", "gemini-fixture", "--conversation", id,
+    ]);
+  });
+
+  test("a fresh turn uses the native default and delivers the final answer when there are no deltas", async () => {
+    await emit([response("answer")]);
+    expect(await runAntigravityTurn({ ...turn(), model: null }, dir)).toEqual({ ok: true, data: { conversationId: id, text: "answer" } });
+    expect(deltas).toEqual(["answer"]);
+    const args = await Bun.file(join(dir, "args")).text();
+    expect(args).not.toContain("--model");
+    expect(args).not.toContain("--continue");
+    expect(args).not.toContain("--conversation");
+  });
+
+  test("requires a successful matching receipt and exit, without exposing private diagnostics", async () => {
+    const cases: [string, number][] = [
+      [response("provider-secret", "WAITING"), 0], [response("provider-secret", "ERROR"), 1],
+      [response("provider-secret"), 2], [response(""), 0], [response("  "), 0], ["{}", 0], ["provider-secret", 0], ["", 0],
+      [response("provider-secret") + "\n" + response("duplicate"), 0],
+    ];
+    for (const [output, code] of cases) {
+      await emit([output], code);
+      const r = await runAntigravityTurn(turn(), dir);
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.error).not.toContain("provider-secret");
+      expect(deltas).toEqual([]);
+    }
+    await emit([response("wrong conversation")]);
+    expect((await runAntigravityTurn({ ...turn(), conversationId: "other" }, dir)).ok).toBe(false);
+  });
+
+  test("cancels a stalled process and rejects already cancelled turns", async () => {
+    await fake(`cat >/dev/null
+echo '${step("agent_response", "started")}'
+sleep 60`);
+    const controller = new AbortController();
+    const input = { ...turn(), signal: controller.signal, onText: () => { controller.abort(); } };
+    for (let i = 0; i < 2; i++) {
+      expect(await runAntigravityTurn(input, dir)).toEqual({ ok: false, error: "Gemini turn was cancelled." });
+    }
+  });
+
+  test("caps output even when it contains no runnable event", async () => {
+    await fake("cat >/dev/null; head -c 18000000 /dev/zero");
+    const result = await runAntigravityTurn(turn(), dir);
+    expect(result.ok ? null : result.error).toContain("maximum output");
+  });
+
+  test("does not wait indefinitely for a process after the final response or a closed output stream", async () => {
+    const work = [response("answer"), ""].map(async (output, index) => {
+      const nested = await mkdtemp(join(dir, `cli-${String(index)}-`));
+      await writeFile(join(nested, "agy"), `#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '${output}'\nexec 1>&-\nsleep 60\n`, { mode: 0o700 });
+      const result = await runAntigravityTurn(turn(), nested);
+      return result.ok ? null : result.error;
+    });
+    const failure = "Google’s CLI finished its output but did not exit.";
+    expect(await Promise.all(work)).toEqual([failure, failure]);
+  }, 8000);
+
+  test("rejects a different conversation before its text reaches the chat", async () => {
+    await emit([JSON.stringify({ event: "init", conversation_id: "wrong" }), step("agent_response", "from a different conversation"), response("secret")]);
+    expect((await runAntigravityTurn({ ...turn(), conversationId: id }, dir)).ok).toBe(false);
+    expect(deltas).toEqual([]);
   });
 });
