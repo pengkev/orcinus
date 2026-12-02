@@ -38,4 +38,5 @@ export type ScreenAction =
   | { kind: "link"; url: string }
   | { kind: "copy"; text: string }
   | { kind: "input"; phase: "down" | "drag" | "up"; row: number; col: number }
-  | { kind: "wheel"; dir: -1 | 1; row: number };
+  | { kind: "wheel"; dir: -1 | 1; row: number }
+  | { kind: "earlier"; all: boolean };

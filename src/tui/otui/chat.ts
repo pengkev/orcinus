@@ -72,6 +72,7 @@ type Built = { item: screens.ScreenItem; node: BoxRenderable };
 const sameRows = (a: string[], b: string[]): boolean => a === b || (a.length === b.length && a.every((row, i) => row === b[i]));
 
 function sameItem(a: screens.ScreenItem, b: screens.ScreenItem): boolean {
+  if (a === b) return true;
   if (a.kind !== b.kind || a.key !== b.key || a.gap !== b.gap || !sameRows(a.rows, b.rows)) return false;
   if (a.kind === "user" && b.kind === "user") return a.fill === b.fill && a.open === b.open && a.more === b.more;
   if (a.kind === "block" && b.kind === "block") return a.title === b.title;
@@ -99,6 +100,8 @@ export class ChatView {
   private pressed: { x: number; y: number } | null = null;
   private scrolledAt = Number.NEGATIVE_INFINITY;
   private tailSig = "";
+  private anchors = true;
+  private settled = false;
 
   constructor(private readonly ctx: RenderContext, private readonly events: ChatEvents) {
     this.root = new BoxRenderable(ctx, { flexDirection: "column", width: "100%", height: "100%" });
@@ -116,7 +119,10 @@ export class ChatView {
       contentOptions: { flexDirection: "column" },
       verticalScrollbarOptions: { visible: false },
     });
-    this.body.onMouseScroll = () => { this.hold(); };
+    this.body.onMouseScroll = (event: MouseEvent) => {
+      this.hold();
+      if (event.scroll?.direction === "up") this.nearTop();
+    };
     this.tail = new TextRenderable(ctx, { content: "", wrapMode: "none", selectable: true });
     this.welcome = new BoxRenderable(ctx, { flexGrow: 1, justifyContent: "center", alignItems: "center", visible: false });
     this.welcomeArt = new TextRenderable(ctx, { content: "", wrapMode: "none", fg: COLOURS.muted });
@@ -148,6 +154,7 @@ export class ChatView {
     this.footerHeight = Math.max(1, screen.footer.length);
     this.footer.height = this.footerHeight;
     this.body.marginBottom = this.ctx.height >= 8 ? 1 : 0;
+    this.nearTop();
   }
 
   private footerMouse(phase: "down" | "drag" | "up", event: MouseEvent): void {
@@ -162,9 +169,18 @@ export class ChatView {
   scroll(by: "up" | "down" | "page-up" | "page-down" | "home" | "end"): void {
     const page = Math.max(1, this.body.height - 1);
     if (by === "end") { this.scrolledAt = Number.NEGATIVE_INFINITY; this.body.stickyScroll = true; } else this.hold();
-    if (by === "home") this.body.scrollTo(0);
-    else if (by === "end") this.body.scrollTo(this.body.scrollHeight);
+    if (by === "home") {
+      this.anchors = false;
+      this.events.action({ kind: "earlier", all: true });
+      this.anchors = true;
+      this.body.scrollTo(0);
+    } else if (by === "end") this.body.scrollTo(this.body.scrollHeight);
     else this.body.scrollBy(by === "up" ? -1 : by === "down" ? 1 : by === "page-up" ? -page : page);
+    if (by === "up" || by === "page-up") this.nearTop();
+  }
+
+  private nearTop(): void {
+    if (this.settled && this.body.scrollTop <= this.body.height) this.events.action({ kind: "earlier", all: false });
   }
 
   private hold(): void {
@@ -205,16 +221,18 @@ export class ChatView {
   private showItems(items: screens.ScreenItem[], tail: string[]): void {
     const next: { key: string; item: Built }[] = [];
     const previous = new Map(this.built.map(entry => [entry.key, entry.item]));
+    const kept = new Set<Built>();
     for (const item of items) {
       const old = previous.get(item.key);
-      if (old !== undefined && sameItem(old.item, item)) { next.push({ key: item.key, item: old }); previous.delete(item.key); continue; }
+      if (old !== undefined && sameItem(old.item, item)) { next.push({ key: item.key, item: old }); kept.add(old); previous.delete(item.key); continue; }
       next.push({ key: item.key, item: { item, node: this.build(item) } });
     }
     for (const stale of previous.values()) stale.node.destroyRecursively();
     const same = next.length === this.built.length && next.every((entry, i) => this.built[i]?.item === entry.item);
     if (!same) {
-      for (const child of this.body.getChildren()) if (child !== this.tail) this.body.remove(child);
-      for (const entry of next) this.body.insertBefore(entry.item.node, this.tail);
+      const release = this.place(next, kept);
+      this.settled = false;
+      this.body.afterLayout(() => { release(); this.settled = true; });
     }
     this.built = next;
     const tailSig = tail.join("\n");
@@ -225,6 +243,25 @@ export class ChatView {
     this.tailSig = tailSig;
     this.tail.content = styledRows(tail);
     this.tail.visible = tail.length > 0;
+  }
+
+  private place(next: { key: string; item: Built }[], kept: Set<Built>): () => void {
+    const before = this.built.map(entry => entry.item).filter(built => kept.has(built));
+    const after = next.map(entry => entry.item).filter(built => kept.has(built));
+    if (!before.every((built, i) => built === after[i])) {
+      for (const child of this.body.getChildren()) if (child !== this.tail) this.body.remove(child);
+      for (const entry of next) this.body.insertBefore(entry.item.node, this.tail);
+      return () => {};
+    }
+    const first = after[0];
+    const pushed = first !== undefined && next.findIndex(entry => entry.item === first) > this.built.findIndex(entry => entry.item === first);
+    const release = pushed && this.anchors ? this.body.anchor(first.node) : () => {};
+    let following: BoxRenderable | TextRenderable = this.tail;
+    for (const entry of next.toReversed()) {
+      if (!kept.has(entry.item)) this.body.insertBefore(entry.item.node, following);
+      following = entry.item.node;
+    }
+    return release;
   }
 
   private build(item: screens.ScreenItem): BoxRenderable {
