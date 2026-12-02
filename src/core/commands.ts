@@ -7,7 +7,7 @@ import { z } from "zod";
 import { fail, loadConfig, ok, paths, saveConfig, type Result } from "../config";
 import { writeAtomic, type Conversation } from "./conversations";
 import { readStatus } from "./daemon/channel";
-import { cancel, checkAntigravityDaemon, compactNow } from "./daemon/client";
+import { cancel, checkAntigravityDaemon, compactNow, reloadDaemon } from "./daemon/client";
 import { renameConversation } from "./lifecycle";
 import { enabledUis } from "./plugins/uis";
 import { chooseRunner, runnerNames } from "./runner/runtime";
@@ -257,6 +257,8 @@ export const COMMANDS: CoreCommand[] = [
       await cancel(conversation.id);
       return ok("cancelling…");
     })(ctx) },
+  { name: "reload", args: "", description: "reload the chat's plugins: its daemon finishes the current turn, then restarts with the installed plugin code, watchers and tabs; inbox, memory and agents stay", scoped: true, ask: null,
+    run: async (_args, ctx) => withConversation(async (conversation, c) => reloadDaemon(conversation.id, c.ensureDaemon))(ctx) },
   { name: "kill", args: "", description: "stop the chat's turn and every agent it runs (the TUI's second Ctrl+C: it does it for every open chat, then quits)", scoped: true, ask: null,
     run: async (_args, ctx) => withConversation(async (conversation, c) => {
       if (await turning(conversation.id)) await cancel(conversation.id).catch(() => undefined);
