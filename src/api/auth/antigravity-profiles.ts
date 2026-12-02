@@ -37,13 +37,13 @@ export async function checkAntigravityProfile(profile: string): Promise<Result<n
 
 export async function selectAntigravityProfile(name: string | null, existingOnly: boolean, login: (profile: string, switching: boolean) => Promise<Result<null>>, signal: AbortSignal | null): Promise<Result<string>> {
   const path = file();
-  const unreadable = (message: string): Result<string> =>
+  const failed = (message: string): Result<string> =>
     fail(signal?.aborted === true ? "Google sign-in was cancelled." : `Could not select the Google subscription profile: ${message}`);
   try {
     return await withCredentialLock(path, async () => {
-      signal?.throwIfAborted();
+      if (signal?.aborted === true) return fail("Google sign-in was cancelled.");
       const registered = await read(path);
-      if (!registered.ok) return unreadable(registered.error);
+      if (!registered.ok) return failed(registered.error);
       const current = registered.data;
       const profile = name ?? current.selected ?? "default";
       const parsed = parseProfile(profile);
@@ -58,7 +58,7 @@ export async function selectAntigravityProfile(name: string | null, existingOnly
       return ok(profile);
     }, signal);
   } catch (error) {
-    return unreadable(errorMessage(error));
+    return failed(errorMessage(error));
   }
 }
 
@@ -68,13 +68,13 @@ export async function forgetAntigravityProfile(name: string | null, chatProfile:
     if (!parsed.ok) return parsed;
   }
   const path = file();
-  const unreadable = (message: string): Result<string> =>
+  const failed = (message: string): Result<string> =>
     fail(signal?.aborted === true ? "Google sign-out was cancelled." : `Could not sign out of Gemini: ${message}`);
   try {
     return await withCredentialLock(path, async () => {
-      signal?.throwIfAborted();
+      if (signal?.aborted === true) return fail("Google sign-out was cancelled.");
       const registered = await read(path);
-      if (!registered.ok) return unreadable(registered.error);
+      if (!registered.ok) return failed(registered.error);
       const current = registered.data;
       const profile = name ?? chatProfile ?? current.selected;
       if (profile !== null && !current.profiles.includes(profile) && (name !== null || current.selected !== null))
@@ -94,6 +94,6 @@ export async function forgetAntigravityProfile(name: string | null, chatProfile:
       return ok(native ? `signed out of gemini:${profile}` : `removed saved gemini:${profile}`);
     }, signal);
   } catch (error) {
-    return unreadable(errorMessage(error));
+    return failed(errorMessage(error));
   }
 }
