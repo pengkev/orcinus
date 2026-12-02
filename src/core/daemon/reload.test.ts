@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fail, paths, saveConfig } from "../../config";
@@ -17,8 +17,13 @@ describe("orca reload", () => {
   const conversations: string[] = [];
   const children: { kill: () => void }[] = [];
   const main = resolve(import.meta.dir, "../../cli/main.ts");
-  afterAll(async () => {
-    for (const conversation of conversations) await stopDaemon(conversation);
+  afterEach(async () => {
+    for (const conversation of conversations.splice(0)) {
+      await stopDaemon(conversation);
+      await until(async () => await daemonPid(conversation) === null, `the daemon of ${conversation} to be gone`);
+    }
+  });
+  afterAll(() => {
     for (const child of children) child.kill();
     delete process.env.ORCA_SCRIPTED;
     delete process.env.ORCA_SELF;

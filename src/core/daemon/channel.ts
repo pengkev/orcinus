@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { parseJson, paths } from "../../config";
 import { writeAtomic } from "../conversations";
 import { z } from "zod";
-import { lockOwner, pidAlive } from "../lock";
+import { lockHeld, lockOwner, pidAlive, tryStorageLock } from "../lock";
 import { OpenSpanRecord } from "../spans";
 import type { OpenSpan } from "../types";
 
@@ -42,6 +42,15 @@ export async function daemonPid(conversation: string): Promise<number | null> {
   const owner = await lockOwner(lockPath(conversation));
   return owner !== null && pidAlive(owner.pid) ? owner.pid : null;
 }
+
+const startPath = (conversation: string): string => join(dir(conversation), "starting");
+
+export async function claimStart(conversation: string): Promise<(() => Promise<void>) | null> {
+  await mkdir(dir(conversation), { recursive: true, mode: 0o700 });
+  return tryStorageLock(startPath(conversation), conversation);
+}
+
+export const startInFlight = (conversation: string): Promise<boolean> => lockHeld(startPath(conversation));
 
 let sequence = 0;
 export async function request(conversation: string, kind: Command["kind"], run: string | null = null): Promise<Command> {

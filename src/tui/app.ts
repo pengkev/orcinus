@@ -133,6 +133,9 @@ export class App {
   private timer: ReturnType<typeof setInterval> | null = null;
   private frame: ReturnType<typeof setInterval> | null = null;
   private lastSlow = 0;
+  private polling: Promise<void> | null = null;
+  private repoll: Promise<void> | null = null;
+  private readonly waking = new Set<string>();
   private lastCtrlC = Number.NEGATIVE_INFINITY;
   private quitting = false;
   private noBubble = false;
@@ -200,7 +203,7 @@ export class App {
     this.deps.terminal.onResize(() => { this.draw(); });
     this.deps.terminal.onAction(action => { this.action(action); });
     this.deps.terminal.open();
-    this.timer = setInterval(() => { this.poll().catch((error: unknown) => { this.failed(error); }); }, POLL_MS);
+    this.timer = setInterval(() => { if (this.polling === null) this.poll().catch((error: unknown) => { this.failed(error); }); }, POLL_MS);
     this.frame = setInterval(() => { if (this.animating()) this.draw(); }, FRAME_MS);
     await this.poll();
     await this.settling;
@@ -238,6 +241,13 @@ export class App {
   private async ensureDaemon(id: string): Promise<Result<number>> {
     if (await this.doomed(id)) return fail(`${id} is being deleted`);
     return this.deps.ensureDaemon(id).catch((error: unknown) => fail(errorMessage(error)));
+  }
+
+  private wake(id: string): void {
+    if (this.waking.has(id)) return;
+    this.waking.add(id);
+    const done = (): void => { this.waking.delete(id); };
+    this.ensureDaemon(id).then(done, done);
   }
 
   private closed(conversation: Conversation): string | null {
@@ -363,7 +373,17 @@ export class App {
     this.draw();
   }
 
-  async poll(): Promise<void> {
+  poll(): Promise<void> {
+    if (this.polling === null) {
+      const run = this.pollOnce().finally(() => { this.polling = null; });
+      this.polling = run;
+      return run;
+    }
+    this.repoll ??= this.polling.then(() => undefined, () => undefined).then(() => { this.repoll = null; return this.poll(); });
+    return this.repoll;
+  }
+
+  private async pollOnce(): Promise<void> {
     if (this.quitting) return;
     const id = this.conversation.id;
     const chat = this.opened;
@@ -421,7 +441,7 @@ export class App {
 
   private async slow(pid: number | null): Promise<void> {
     const id = this.conversation.id;
-    if (pid === null && this.queued.length > 0) await this.ensureDaemon(id);
+    if (pid === null && this.queued.length > 0) this.wake(id);
     const runs = await listRuns(id);
     const running = runs.filter(r => r.agent !== "orchestrator" && live(r)).length;
     const bubbles = (await bubblesFor(this.conversation.directory)).length;
