@@ -344,8 +344,9 @@ export async function manifestPlugin(dir: string, manifest: Manifest, source: Pl
       startTimers();
     },
     async lifecycle(which) {
-      if (activation === null) return;
-      await answers(which === "stop" ? "core/host.stopping" : "core/conversation.removing", { conversation: env.conversation }, "core").catch((error: unknown) => { env.log(`${name} ${which}: ${errorMessage(error)}\n`); });
+      const event = which === "stop" ? "core/host.stopping" : "core/conversation.removing";
+      if (activation === null && !c.hears.includes(event)) return;
+      await answers(event, { conversation: env.conversation }, "core");
     },
     async dispose() {
       for (const disposable of [...disposables].reverse()) { try { disposable.dispose(); } catch (error) { env.log(`${name} dispose: ${errorMessage(error)}\n`); } }

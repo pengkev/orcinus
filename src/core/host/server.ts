@@ -404,9 +404,13 @@ export class PluginHost {
     return { delivered, boxes };
   }
 
-  async lifecycle(which: "stop" | "remove"): Promise<null> {
-    for (const plugin of await this.enabled()) await plugin.lifecycle(which, this.background(plugin.name)).catch((error: unknown) => { this.log(`${plugin.name} ${which}: ${errorMessage(error)}\n`); });
-    return null;
+  async lifecycle(which: "stop" | "remove"): Promise<string[]> {
+    const notes: string[] = [];
+    for (const plugin of await this.enabled()) {
+      try { await plugin.lifecycle(which, this.background(plugin.name)); }
+      catch (error) { notes.push(`${plugin.name} ${which}: ${errorMessage(error)}`); }
+    }
+    return notes;
   }
 
   async dispose(): Promise<void> {

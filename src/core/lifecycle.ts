@@ -12,8 +12,9 @@ import { errorMessage, fail, ok, type Result } from "../config";
 
 export async function runBackgroundHooks(conversation: string, which: "stop" | "remove", log: (text: string) => void): Promise<void> {
   if (await readConversation(conversation) === null) return;
-  const done = await hostCall(conversation, "lifecycle", { which }, z.unknown());
-  if (!done.ok) log(`plugins ${which}: ${done.error}\n`);
+  const done = await hostCall(conversation, "lifecycle", { which }, z.array(z.string()));
+  if (!done.ok) { log(`plugins ${which}: ${done.error}\n`); return; }
+  for (const note of done.data) log(`${note}\n`);
 }
 
 export const NAME_MAX = 60;
