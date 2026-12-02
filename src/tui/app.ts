@@ -17,7 +17,7 @@ import { readInputHistory, recordInput, remember } from "../core/input-history";
 import { pending } from "../core/inbox";
 import type { PluginProblem } from "../core/plugins/loader";
 import type { RegistryPlugin } from "../core/host/plugin";
-import { hostRegistry, statusCounts } from "../core/host/remote";
+import { hostRegistry, pluginCounts } from "../core/host/remote";
 import type { Attach, Emit, Fold, PickOptions, PluginUi, Row, Section, Tab, UiHost } from "../core/plugins/types";
 import { bubblesFor, createBubble, ensureBubble, joinBubble, leaveBubbles, readBubble, setBubblePlugin } from "../core/bubbles";
 import { runners, stopAgent, stopAgents } from "../core/runner/runtime";
@@ -87,6 +87,8 @@ const NOTE_ROWS = 4;
 const SIGN_IN_ROWS = 8;
 const errorText = (line: string): string => noColour() ? line : `\x1b[${pastel.red}m${line}\x1b[0m`;
 const SLOW_MS = 2000;
+const PLUGIN_WAIT_MS = 1000;
+const HOST_SILENT = "plugins not answering";
 const AGAIN_MS = 2000;
 const PICK_ROWS = 8;
 const HEADER_ROWS = 7;
@@ -136,6 +138,9 @@ export class App {
   private timer: ReturnType<typeof setInterval> | null = null;
   private frame: ReturnType<typeof setInterval> | null = null;
   private lastSlow = 0;
+  private pluginCounts: string[] = [];
+  private counting: Promise<void> | null = null;
+  private paging: Promise<void> | null = null;
   private polling: Promise<void> | null = null;
   private repoll: Promise<void> | null = null;
   private readonly waking = new Set<string>();
@@ -275,6 +280,7 @@ export class App {
     this.input = draft?.input ?? this.composerInput();
     this.history = history;
     this.lastSlow = Number.NEGATIVE_INFINITY;
+    this.pluginCounts = [];
     this.noBubble = conversation.noBubble;
     this.bubbleName = null;
     const known = this.openTabs.find(tab => tab.id === conversation.id);
@@ -454,11 +460,9 @@ export class App {
     const bubbles = (await bubblesFor(this.conversation.directory)).length;
     const parts = [`${running} agent${running === 1 ? "" : "s"}`, `${bubbles} bubble${bubbles === 1 ? "" : "s"}`];
     const uis = this.uis;
-    for (const count of uis.length === 0 ? [] : await statusCounts(id)) {
-      if (count.id === "questions") this.alerts.questions(this.chat(), count.n);
-      if (count.text !== null) parts.push(count.text);
-    }
-    if (this.uis === uis) this.counts = parts.join(" │ ");
+    if (uis.length === 0) this.pluginCounts = [];
+    else await this.background("counting", () => this.countPlugins(id, uis));
+    if (this.uis === uis) this.counts = [...parts, ...this.pluginCounts].join(" │ ");
     await this.refreshHeader();
     for (const tab of this.openTabs) {
       if (tab.id === id) { tab.busy = this.busy; continue; }
@@ -466,7 +470,27 @@ export class App {
       tab.busy = status !== null && status.state === "turn" && await daemonPid(tab.id) !== null;
       this.alerts.turn({ id: tab.id, name: tab.name, busy: tab.busy, error: status?.error ?? null, gist: "" });
     }
-    if (this.page !== null) await this.loadPage();
+    if (this.page !== null) await this.background("paging", () => this.loadPage());
+  }
+
+  private async background(slot: "counting" | "paging", work: () => Promise<void>): Promise<void> {
+    if (this[slot] !== null) return;
+    const poll = { left: false };
+    const run = work().catch((error: unknown) => { this.failed(error); }).finally(() => {
+      this[slot] = null;
+      if (poll.left) this.lastSlow = Number.NEGATIVE_INFINITY;
+    });
+    this[slot] = run;
+    await Promise.race([run, Bun.sleep(PLUGIN_WAIT_MS)]);
+    poll.left = true;
+  }
+
+  private async countPlugins(id: string, uis: BoundUi[]): Promise<void> {
+    const counted = await pluginCounts(id);
+    if (this.conversation.id !== id || this.uis !== uis) return;
+    if (!counted.ok) { this.pluginCounts = [HOST_SILENT]; return; }
+    for (const count of counted.data) if (count.id === "questions") this.alerts.questions(this.chat(), count.n);
+    this.pluginCounts = counted.data.flatMap(count => count.text === null ? [] : [count.text]);
   }
 
   private async refreshHeader(): Promise<void> {

@@ -42,7 +42,7 @@ const ActivateModule = z.object({ activate: z.custom<(host: Host<Contract>) => P
 const TIMEOUT_MS = 30_000;
 const clip = (text: string | null, max: number): string | null => text === null ? null : text.length > max ? `${text.slice(0, max - 1)}…` : text;
 
-async function withTimeout<T>(what: string, work: Promise<T>, ms = TIMEOUT_MS): Promise<T> {
+export async function withTimeout<T>(what: string, work: Promise<T>, ms = TIMEOUT_MS): Promise<T> {
   const clock: { timer: ReturnType<typeof setTimeout> | undefined } = { timer: undefined };
   const timeout = new Promise<never>((_resolve, reject) => { clock.timer = setTimeout(() => { reject(new Error(`${what} timed out after ${String(ms / 1000)}s`)); }, ms); });
   try { return await Promise.race([work, timeout]); }

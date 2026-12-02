@@ -23,6 +23,7 @@ import { flushSpans, phaseTracker, spanRecorder } from "../spans";
 export const POLL_MS = 1000;
 const WATCH_MS = 2000;
 const ARCHIVE_MS = 3_600_000;
+const RESTART_NOTE_MS = 60_000;
 
 export type DaemonOptions = { conversation: string; run: string; exitWhenIdle: boolean; model: string | null; log: (text: string) => void };
 
@@ -110,10 +111,13 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
       }
     }
   };
-  let lastWatch = 0, lastArchive = 0, archiving = false;
-  const events = async (): Promise<void> => {
-    await drainEvents(conversation, transcript).catch((error: unknown) => { options.log(`events: ${String(error)}\n`); });
+  let lastWatch = 0, lastArchive = 0, archiving = false, restartNoted = 0;
+  let draining: Promise<void> | null = null;
+  const events = (): Promise<void> => {
+    draining ??= drainEvents(conversation, transcript).then(() => undefined, (error: unknown) => { options.log(`events: ${String(error)}\n`); }).finally(() => { draining = null; });
+    return draining;
   };
+  const lastEvents = async (): Promise<void> => { await draining; await events(); };
   const maintenance = async (): Promise<void> => {
     await events();
     if (Date.now() - lastWatch < WATCH_MS) return;
@@ -128,7 +132,10 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
     await pluginSwitches(conversation).catch((error: unknown) => { options.log(`plugins: ${String(error)}\n`); });
     await drainUser(conversation, transcript, userSeen).catch(() => {});
     const host = await pluginHashes(conversation, options.log);
-    if (host.pid !== null && hostPid !== null && host.pid !== hostPid) await transcript.append({ type: "replies", messages: [{ from: "orca", text: `plugin host restarted (pid ${String(host.pid)}); plugin calls in flight were answered with a retry` }] });
+    if (host.pid !== null && hostPid !== null && host.pid !== hostPid && Date.now() - restartNoted > RESTART_NOTE_MS) {
+      restartNoted = Date.now();
+      await transcript.append({ type: "replies", messages: [{ from: "orca", text: `plugin host restarted (pid ${String(host.pid)}); plugin calls in flight were answered with a retry` }] });
+    }
     if (host.pid !== null) hostPid = host.pid;
   };
 
@@ -199,7 +206,7 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
     idle.close();
     await flushSpans();
     rolling?.dispose();
-    await events();
+    await lastEvents();
     await runBackgroundHooks(conversation, "stop", options.log);
     await setStatus({ state: "stopped", phase: null });
     await updateRun(conversation, "orchestrator", { state: "stopped", endedAt: new Date().toISOString() });

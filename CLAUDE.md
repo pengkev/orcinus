@@ -82,7 +82,12 @@ What the core is:
   (`updateOwnRun`). A daemon start holds `daemon/starting` (`ensureDaemon`): other callers wait for it instead of
   launching, a dead owner's marker is taken over, and a live owner gives its start up after 120 s. A plugin host start is
   claimed the same way (`host/starting`): one caller spawns `orca host`, the others wait for its socket; the host
-  itself serves only while it holds `host/lock`, and writes `host/sock.path` atomically after it listens.
+  itself serves only while it holds `host/lock`, and writes `host/sock.path` atomically after it listens. A start
+  waits while the host process lives (120 s at most, then it is killed) and a failed start is not repeated for 3 s.
+  Host calls have deadlines (`HOST_LIMITS` in `src/core/host/client.ts`: 45 s for hooks and reads, none for tools
+  and commands); a host that answers nothing for 30 s while a call waits is killed and the next call starts a new
+  one; a host of another build is stopped only by a client that started after it; hooks other than `tool.after`
+  and reads are asked again when the host restarted mid-call; the host exits when its `meta.json` is gone.
 - Memory: workers compact in the foreground at 90% of the window; the orchestrator keeps background rolling memory
   from 25% (~50k verbatim tail). Everything compaction replaces is archived in `archive.sqlite`; `memory search`
   finds it. Bubbles share memory nodes, notebook pages, behavior lines and plugin switches.

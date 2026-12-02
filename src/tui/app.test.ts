@@ -1036,6 +1036,39 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       }
     });
 
+    test("a plugin count that does not come back holds neither the start nor the next poll and is not asked again meanwhile; the footer shows it once it answers", async () => {
+      const before = builtinPlugins();
+      const gate = Promise.withResolvers<null>();
+      const asked = { times: 0 };
+      registerBuiltins([{ ...EXAMPLE, ui: async () => ({ default: defineUi({ tabs: [], commands: [], toolLines: {}, folds: {}, counts: [{ id: "slow", label: n => `${n} slow`,
+        count: async () => { asked.times++; await gate.promise; return 2; } }] }) }) }]);
+      await saveConfig({ plugins: ["example"] });
+      const clock = { now: 0 };
+      const t = fakeTerminal();
+      const a = new App({ terminal: t.terminal, directory: mkdtempSync(join(tmpdir(), "orca-tui-silent-")), now: () => clock.now, ensureDaemon: async () => ({ ok: true, data: 0 }),
+        clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }),
+        openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {} });
+      const within = (work: Promise<void>, ms: number): Promise<string> => Promise.race([work.then(() => "done"), Bun.sleep(ms).then(() => "held")]);
+      try {
+        expect(await within(a.start(), 8000)).toBe("done");
+        await t.dismiss();
+        for (let waited = 0; waited < 5000 && asked.times === 0; waited += 10) await Bun.sleep(10);
+        clock.now += 2001;
+        expect(await within(a.poll(), 4000)).toBe("done");
+        clock.now += 2001;
+        expect(await within(a.poll(), 4000)).toBe("done");
+        expect(asked.times).toBe(1);
+        expect(t.text()).not.toContain("2 slow");
+        gate.resolve(null);
+        expect(await t.shows("2 slow", 8000)).toContain("2 slow");
+      } finally {
+        gate.resolve(null);
+        a.stop();
+        registerBuiltins(before);
+        await saveConfig({ plugins: [] });
+      }
+    });
+
     test("plugin pages and commands load after the paint: keys work meanwhile, a command waits for its plugin, and what loaded for a chat the user left is dropped", async () => {
       const before = builtinPlugins();
       const gates: PromiseWithResolvers<void>[] = [];
