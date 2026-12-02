@@ -1,6 +1,6 @@
-import { mkdir, readdir, rename, rm } from "node:fs/promises";
+import { mkdir, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { z } from "zod";
-import { fail, ok, paths, type Result } from "../config";
+import { errorMessage, fail, ok, paths, type Result } from "../config";
 
 export type Conversation = {
   id: string;
@@ -56,7 +56,7 @@ export async function createConversation(directory: string, name: string | null)
 
 export async function listConversations(): Promise<Conversation[]> {
   const names = await readdir(paths.conversations).catch((): string[] => []);
-  const found = await Promise.all(names.filter(validId).map(readConversation));
+  const found = await Promise.all(names.filter(validId).map(async id => await deleting(id) ? null : readConversation(id)));
   return found.filter((c): c is Conversation => c !== null).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
@@ -65,9 +65,42 @@ export async function conversationFor(directory: string): Promise<Conversation> 
   return existing ?? createConversation(directory, null);
 }
 
+export async function deleting(id: string): Promise<boolean> {
+  return validId(id) && await Bun.file(paths.deleting(id)).exists();
+}
+
+export async function markDeleting(id: string): Promise<Result<null>> {
+  if (!validId(id)) return fail(`invalid conversation id ${JSON.stringify(id)}`);
+  try { await writeFile(paths.deleting(id), new Date().toISOString(), { mode: 0o600 }); }
+  catch (error) { return fail(errorMessage(error)); }
+  return ok(null);
+}
+
+export async function conversationRemains(id: string): Promise<string[]> {
+  if (!validId(id)) return [];
+  const left = [{ what: "chat folder", path: paths.conversation(id) }, { what: "worktrees", path: paths.worktrees(id) }];
+  const found = await Promise.all(left.map(async item => await stat(item.path).then(() => true, () => false) ? [item.what] : []));
+  return found.flat();
+}
+
+const REMOVE_TRIES = 3;
+
+async function removeTree(path: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try { await rm(path, { recursive: true, force: true }); return; }
+    catch (error) {
+      if (attempt === REMOVE_TRIES) throw error;
+      await Bun.sleep(100);
+    }
+  }
+}
+
 export async function deleteConversation(id: string): Promise<Result<null>> {
   if (!validId(id)) return fail(`invalid conversation id ${JSON.stringify(id)}`);
-  await rm(paths.conversation(id), { recursive: true, force: true });
-  await rm(paths.worktrees(id), { recursive: true, force: true });
+  try {
+    await removeTree(paths.worktrees(id));
+    await rm(paths.meta(id), { force: true });
+    await removeTree(paths.conversation(id));
+  } catch (error) { return fail(errorMessage(error)); }
   return ok(null);
 }

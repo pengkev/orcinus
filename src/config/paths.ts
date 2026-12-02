@@ -21,6 +21,7 @@ export const paths = {
   get conversations(): string { return join(root(), "conversations"); },
   conversation,
   meta: (id: string): string => join(conversation(id), "meta.json"),
+  deleting: (id: string): string => join(conversation(id), "deleting"),
   transcript: (id: string, agent: string): string => join(conversation(id), "transcript", `${agent}.jsonl`),
   inbox: (id: string, agent: string): string => join(conversation(id), "inbox", agent),
   inboxes: (id: string): string => join(conversation(id), "inbox"),

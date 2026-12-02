@@ -2,7 +2,7 @@ import { watch, type FSWatcher } from "node:fs";
 import { archiveDue } from "../retention";
 import { mkdir } from "node:fs/promises";
 import { BUILD_ID, errorMessage, paths } from "../../config";
-import { readConversation } from "../conversations";
+import { deleting, readConversation } from "../conversations";
 import { consume, pending, put } from "../inbox";
 import { tryStorageLock } from "../lock";
 import type { RollingCompactor } from "../loop/rolling";
@@ -63,6 +63,7 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
   const { conversation } = options;
   const meta = await readConversation(conversation);
   if (meta === null) { options.log(`no conversation ${conversation}\n`); return 1; }
+  if (await deleting(conversation)) { options.log(`conversation ${conversation} is being deleted\n`); return 1; }
   await mkdir(paths.daemon(conversation), { recursive: true, mode: 0o700 });
   const release = await tryStorageLock(lockPath(conversation), conversation);
   if (release === null) { options.log("another daemon holds this conversation\n"); return 70; }

@@ -5,7 +5,7 @@ import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../confi
 import { readAntigravityProfiles } from "../api/auth/antigravity-profiles";
 import { contextWindow } from "../api/model";
 import { answerConfirm, pendingConfirms, type Confirm } from "../core/confirm";
-import { createConversation, listConversations, readConversation, type Conversation } from "../core/conversations";
+import { createConversation, deleting, listConversations, markDeleting, readConversation, type Conversation } from "../core/conversations";
 import { daemonPid, readStatus, type DaemonStatus } from "../core/daemon/channel";
 import { removeConversation } from "../core/lifecycle";
 import { ensureDaemon, say, unsay } from "../core/daemon/client";
@@ -186,6 +186,7 @@ export class App {
   }
 
   private async switchTo(conversation: Conversation): Promise<void> {
+    if (await deleting(conversation.id)) { this.flash(`${conversation.name} is being deleted`, true); return; }
     await saveViewer(conversation.id, viewerHere(process.env, process.pid)).catch(() => undefined);
     if (this.current !== null) this.drafts.set(this.current.conversation.id, { input: this.input, history: this.history });
     const draft = this.drafts.get(conversation.id);
@@ -252,7 +253,7 @@ export class App {
 
   private async slow(pid: number | null): Promise<void> {
     const id = this.conversation.id;
-    if (pid === null && this.queued.length > 0) await this.deps.ensureDaemon(id).catch((error: unknown) => fail(errorMessage(error)));
+    if (pid === null && this.queued.length > 0 && !await deleting(id)) await this.deps.ensureDaemon(id).catch((error: unknown) => fail(errorMessage(error)));
     const runs = await listRuns(id);
     const running = runs.filter(r => r.agent !== "orchestrator" && live(r)).length;
     const bubbles = (await bubblesFor(this.conversation.directory)).length;
@@ -340,6 +341,7 @@ export class App {
   }
 
   private async startDaemon(conversation: string): Promise<boolean> {
+    if (await deleting(conversation)) return false;
     const started = await this.deps.ensureDaemon(conversation).catch((error: unknown) => fail(errorMessage(error)));
     if (!started.ok) this.flash(`daemon: ${started.error}`, true);
     return started.ok;
@@ -555,10 +557,14 @@ export class App {
     if (meta === null) return;
     const yes = await this.ask({ kind: "confirm", question: `delete chat ${meta.name}? its transcript, agents, worktrees and data go (the bubble stays)` });
     if (!yes) return;
-    const notes: string[] = [];
-    const removed = await removeConversation(meta.id, text => { notes.push(text.trim()); });
-    if (!removed.ok) { this.flash(`delete: ${removed.error}`, true); return; }
+    const marked = await markDeleting(meta.id);
+    if (!marked.ok) { this.flash(`delete: ${marked.error}`, true); return; }
     this.openTabs = this.openTabs.filter(tab => tab.id !== meta.id);
+    if (this.page !== null) this.page.rows = this.page.rows.filter(shown => shown.id !== row?.id);
+    this.flash(`deleting ${meta.name}…`);
+    this.finishDelete(meta).catch((error: unknown) => { this.failed(error); });
+    await this.loadPage();
+    this.draw();
     if (meta.id === this.conversation.id) {
       const page = this.page;
       const next = this.openTabs[0];
@@ -567,6 +573,12 @@ export class App {
       this.page = page;
     }
     this.drafts.delete(meta.id);
+  }
+
+  private async finishDelete(meta: Conversation): Promise<void> {
+    const notes: string[] = [];
+    const removed = await removeConversation(meta.id, text => { notes.push(text.trim()); }).catch((error: unknown) => fail(errorMessage(error)));
+    if (!removed.ok) { this.flash(`delete ${meta.name} failed: ${removed.error}`, true); return; }
     this.flash(`deleted ${meta.name}${notes.length > 0 ? ` (${notes.join("; ")})` : ""}`);
   }
 
