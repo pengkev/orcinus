@@ -1,18 +1,19 @@
 import { describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { main } from "../cli/main";
-import { loadConfig, paths, saveConfig } from "../config";
+import { loadConfig, paths, saveConfig, type Result } from "../config";
 import { ensureBubble, readBubble } from "../core/bubbles";
 import { COMMANDS, type Run } from "../core/commands";
 import { askUser, pendingConfirms } from "../core/confirm";
-import { createConversation, readConversation } from "../core/conversations";
+import { createConversation, markDeleting, readConversation } from "../core/conversations";
 import { pending } from "../core/inbox";
-import { defineBackground, definePlugin, noHooks, registerBuiltins, type BuiltinPlugin } from "../core/plugins";
+import { builtinPlugins, defineBackground, definePlugin, noHooks, registerBuiltins, type BuiltinPlugin } from "../core/plugins";
 import { setTrust } from "../core/trust";
 import { tempHome } from "../test/home";
 import { EXAMPLE, runnerPlugin } from "../test/plugins";
+import type { NewEntry } from "../core/types";
 import { App } from "./app";
 import { type Key, type screens, selectionMarks, type Terminal } from "./components";
 import { pickHint, pickKey, pickRows, pickStart, type PickState } from "./pick";
@@ -87,6 +88,18 @@ for await (const line of console) {
     await t.dismiss();
     return { ...t, app: a, started, stopped, exits };
   }
+
+  const said = (text: string): NewEntry => ({ type: "message", inbox: [], message: { role: "assistant", content: text } });
+  const reported = (from: string, text: string): NewEntry => ({ type: "replies", messages: [{ from, text }] });
+
+  function writeHistory(conversation: string, entries: NewEntry[]): void {
+    const file = paths.transcript(conversation, "orchestrator");
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, entries.map((entry, i) => JSON.stringify({ ...entry, uuid: `e-${i}`, parent: i === 0 ? null : `e-${i - 1}`, ts: new Date(i).toISOString() })).join("\n") + "\n");
+  }
+
+  const shownItems = (screen: screens.Screen | null): screens.ScreenItem[] => screen?.kind === "chat" ? screen.items : [];
+  const itemLines = (list: screens.ScreenItem[]): string[] => list.map(item => Bun.stripANSI(item.kind === "fold" ? item.title : item.rows.join(" ")).trim());
 
   describe("tui", () => {
     test("Enter sends input to the orchestrator, shown at once in the chat while nothing runs; Tab queues it for after the work; Esc takes the newest back", async () => {
@@ -606,12 +619,16 @@ for await (const line of console) {
       return check();
     }
 
-    async function deleteFromBubbles(t: Awaited<ReturnType<typeof app>>, chat: { id: string; name: string }): Promise<void> {
+    async function selectInBubbles(t: Awaited<ReturnType<typeof app>>, chat: { id: string }): Promise<void> {
       const row = (): number => t.app["page"]?.rows.findIndex(shown => shown.id === `conversation:${chat.id}`) ?? -1;
       await t.press({ name: "b", ctrl: true });
       expect(await until(() => t.text().includes("[Bubbles]") && row() !== -1)).toBe(true);
       await t.press(...Array.from({ length: row() }, (): Key => ({ name: "char", text: "j" })));
       expect(await until(() => t.text().includes(`id ${chat.id}`))).toBe(true);
+    }
+
+    async function deleteFromBubbles(t: Awaited<ReturnType<typeof app>>, chat: { id: string; name: string }): Promise<void> {
+      await selectInBubbles(t, chat);
       await t.press({ name: "char", text: "d" });
       expect(await t.shows(`delete chat ${chat.name}?`, 5000)).toContain(`delete chat ${chat.name}?`);
       await t.press({ name: "char", text: "y" });
@@ -619,6 +636,7 @@ for await (const line of console) {
 
     test("d on the open chat closes its tab and row at once and says deleting; keys keep working during a slow cleanup, the chat is never restarted, and deleted is shown with the plugins' notes when it ends", async () => {
       const cleanup = Promise.withResolvers<null>();
+      const builtins = builtinPlugins();
       registerBuiltins([removalPlugin("closer", async () => { await cleanup.promise; throw new Error("its window stayed open"); })]);
       await saveConfig({ plugins: ["closer"] });
       const dir = mkdtempSync(join(tmpdir(), "orca-tui-delete-"));
@@ -628,7 +646,7 @@ for await (const line of console) {
       const t = await app(dir);
       expect(t.app.conversationId()).toBe(doomed.id);
       const startsOf = (id: string): number => t.started.filter(c => c === id).length;
-      const before = startsOf(doomed.id);
+      expect(await until(() => startsOf(doomed.id) === 1)).toBe(true);
 
       await deleteFromBubbles(t, doomed);
       expect(await t.shows("deleting doomed…", 5000)).toContain("deleting doomed…");
@@ -644,15 +662,35 @@ for await (const line of console) {
       await t.press({ name: "enter" });
       expect(await until(async () => (await pending(kept.id, "orchestrator")).some(i => i.message.text === "still here"))).toBe(true);
       await t.app.refresh();
-      expect(startsOf(doomed.id)).toBe(before);
+      expect(startsOf(doomed.id)).toBe(1);
       expect(existsSync(paths.meta(doomed.id))).toBe(true);
 
       cleanup.resolve(null);
       expect(await t.shows("deleted doomed", 5000)).toContain("deleted doomed (closer remove: its window stayed open)");
       await t.app.refresh();
       expect(existsSync(paths.conversation(doomed.id))).toBe(false);
-      expect(startsOf(doomed.id)).toBe(before);
+      expect(startsOf(doomed.id)).toBe(1);
       await saveConfig({ plugins: [] });
+      registerBuiltins(builtins);
+      t.app.stop();
+    }, 30_000);
+
+    test("a chat that another process is deleting is not opened from its stale Bubbles row or its tab, and its daemon is not started", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-elsewhere-"));
+      const leaving = await createConversation(dir, "leaving");
+      await Bun.sleep(5);
+      const kept = await createConversation(dir, "kept");
+      const t = await app(dir);
+      expect(t.app.conversationId()).toBe(kept.id);
+      await selectInBubbles(t, leaving);
+      expect(await markDeleting(leaving.id)).toEqual({ ok: true, data: null });
+
+      await t.press({ name: "enter" });
+      expect(await t.shows("leaving is being deleted", 5000)).toContain("leaving is being deleted");
+      await t.press({ name: "escape" }, { name: "l", ctrl: true });
+      await t.app.refresh();
+      expect(t.app.conversationId()).toBe(kept.id);
+      expect(t.started).not.toContain(leaving.id);
       t.app.stop();
     }, 30_000);
 
@@ -685,6 +723,190 @@ for await (const line of console) {
       expect(existsSync(paths.conversation(stuck.id))).toBe(false);
       t.app.stop();
     }, 30_000);
+
+    test("a long chat opens showing only its last messages; scrolling up loads the earlier ones in chunks under the same keys, and all of them and their folds stay reachable", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-long-"));
+      const chat = await createConversation(dir, null);
+      writeHistory(chat.id, Array.from({ length: 200 }, (_, i) => i === 3 ? reported("worker-a", "early report") : said(`message ${i}`)));
+      const t = await app(dir);
+      const items = (): screens.ScreenItem[] => shownItems(t.screen());
+      const tail = items();
+      expect(itemLines(tail).slice(0, 2)).toEqual(["↑ 140 earlier items · scroll up to load them", "message 140"]);
+      expect(itemLines(tail).at(-1)).toBe("message 199");
+      expect(tail.length).toBe(61);
+
+      await t.act({ kind: "earlier", all: false });
+      expect(itemLines(items()).slice(0, 2)).toEqual(["↑ 80 earlier items · scroll up to load them", "message 80"]);
+      expect(items().slice(-60).map((item, i) => item === tail[i + 1])).toEqual(tail.slice(1).map(() => true));
+
+      await t.act({ kind: "earlier", all: true });
+      expect(itemLines(items()).slice(0, 4)).toEqual(["message 0", "message 1", "message 2", "✉ from agent worker-a"]);
+      expect(items().map(item => item.key)).toEqual(Array.from({ length: 200 }, (_, i) => `p-${i}`));
+      await t.act({ kind: "toggle", key: "p-3" });
+      const report = items()[3];
+      expect(report?.kind === "fold" ? [report.open, report.rows.map(row => Bun.stripANSI(row).trim())] : null).toEqual([true, ["early report"]]);
+      await t.act({ kind: "earlier", all: false });
+      expect(items().length).toBe(200);
+      t.app.stop();
+    });
+
+    test("what is rendered is kept: a new entry, a fold toggle and switching away and back re-render only what changed; a new width re-renders it all", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-kept-"));
+      const [one, two] = [await createConversation(dir, null), await createConversation(dir, null)];
+      writeHistory(one.id, [reported("worker-a", "a report"), ...Array.from({ length: 20 }, (_, i) => said(`one ${i}`))]);
+      writeHistory(two.id, [said("two 0")]);
+      const t = await app(dir);
+      if (t.app.conversationId() !== one.id) await t.press({ name: "l", ctrl: true });
+      await t.app.refresh();
+      const items = (): screens.ScreenItem[] => shownItems(t.screen());
+      const same = (now: screens.ScreenItem[], before: screens.ScreenItem[]): boolean[] => before.map((item, i) => now[i] === item);
+      const transcript = t.app["transcript"];
+      const first = items();
+      expect(itemLines(first).at(-1)).toBe("one 19");
+
+      await transcript.append(said("one more"));
+      await t.app.poll();
+      const grown = items();
+      expect(itemLines(grown).at(-1)).toBe("one more");
+      expect(grown.length).toBe(first.length + 1);
+      expect(same(grown, first)).toEqual(first.map(() => true));
+
+      await t.act({ kind: "toggle", key: "p-0" });
+      const opened = items();
+      expect(opened[0]?.kind === "fold" ? opened[0].open : null).toBe(true);
+      expect(same(opened, grown)).toEqual(grown.map((_, i) => i > 0));
+
+      await t.press({ name: "l", ctrl: true });
+      expect(t.app.conversationId()).toBe(two.id);
+      expect(itemLines(items())).toEqual(["two 0"]);
+      await t.press({ name: "h", ctrl: true });
+      await t.app.refresh();
+      expect(t.app.conversationId()).toBe(one.id);
+      expect(t.app["transcript"]).toBe(transcript);
+      expect(same(items(), opened)).toEqual(opened.map(() => true));
+
+      t.terminal.cols = 60;
+      await t.app.poll();
+      expect(itemLines(items())).toEqual(itemLines(opened));
+      expect(same(items(), opened)).toEqual(opened.map(() => false));
+      t.app.stop();
+    });
+
+    test("a chat is painted before its daemon has started; a failed start still flashes, but not for a chat the user has already left", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-paint-"));
+      const [one, two] = [await createConversation(dir, null), await createConversation(dir, null)];
+      writeHistory(one.id, [said(`${one.id} says hi`)]);
+      writeHistory(two.id, [said(`${two.id} says hi`)]);
+      const starts = new Map<string, PromiseWithResolvers<Result<number>>[]>();
+      const t = fakeTerminal();
+      const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }),
+        pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {},
+        ensureDaemon: conversation => {
+          const start = Promise.withResolvers<Result<number>>();
+          starts.set(conversation, [...(starts.get(conversation) ?? []), start]);
+          return start.promise;
+        } });
+      const asked = async (conversation: string, times: number): Promise<number> => {
+        for (let waited = 0; waited < 2000 && (starts.get(conversation)?.length ?? 0) < times; waited += 10) await Bun.sleep(10);
+        return starts.get(conversation)?.length ?? 0;
+      };
+      await a.start();
+      const first = a.conversationId(), second = first === one.id ? two.id : one.id;
+      const tabs = (): string[] => { const screen = t.screen(); return screen?.kind === "chat" && screen.header !== null ? screen.header.tabs.filter(tab => tab.active).map(tab => tab.label) : []; };
+      expect(await asked(first, 1)).toBe(1);
+      expect(itemLines(shownItems(t.screen()))).toEqual([`${first} says hi`]);
+      expect(tabs()).toEqual([first]);
+
+      await t.press({ name: "l", ctrl: true });
+      expect(itemLines(shownItems(t.screen()))).toEqual([`${second} says hi`]);
+      expect(tabs()).toEqual([second]);
+      expect(await asked(second, 1)).toBe(1);
+      await t.type("draft");
+      expect(t.text()).toContain("› draft");
+
+      await t.press({ name: "h", ctrl: true });
+      expect(await asked(first, 2)).toBe(2);
+      for (const start of starts.get(second) ?? []) start.resolve({ ok: false, error: "the second is broken" });
+      await Bun.sleep(40);
+      expect(t.text()).not.toContain("the second is broken");
+      expect(itemLines(shownItems(t.screen()))).toEqual([`${first} says hi`]);
+      for (const start of starts.get(first) ?? []) start.resolve({ ok: false, error: "the first is broken" });
+      expect(await t.shows("daemon: the first is broken")).toContain("daemon: the first is broken");
+      a.stop();
+    });
+
+    test("plugin pages and commands load after the paint: keys work meanwhile, a command waits for its plugin, and what loaded for a chat the user left is dropped", async () => {
+      const before = builtinPlugins();
+      const gates: PromiseWithResolvers<void>[] = [];
+      const loadUi = EXAMPLE.ui;
+      registerBuiltins([{ ...EXAMPLE, ui: async () => {
+        const gate = Promise.withResolvers<void>();
+        gates.push(gate);
+        await gate.promise;
+        if (loadUi === null) throw new Error("the example plugin has a ui");
+        return loadUi();
+      } }]);
+      await saveConfig({ plugins: ["example"] });
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-plugged-"));
+      const [one, two] = [await createConversation(dir, null), await createConversation(dir, null)];
+      writeHistory(one.id, [said(`${one.id} says hi`)]);
+      writeHistory(two.id, [said(`${two.id} says hi`)]);
+      const t = fakeTerminal();
+      const started: string[] = [];
+      const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, ensureDaemon: async conversation => { started.push(conversation); return { ok: true, data: 0 }; },
+        clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }),
+        openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {} });
+      const loading = async (count: number): Promise<number> => {
+        for (let waited = 0; waited < 2000 && gates.length < count; waited += 10) await Bun.sleep(10);
+        return gates.length;
+      };
+      const footer = (): string => { const screen = t.screen(); return screen?.kind === "chat" ? Bun.stripANSI(screen.footer.join("\n")) : ""; };
+      const bound = (): string[] => a["uis"].map(ui => ui.ctx.conversation);
+      try {
+        const starting = a.start();
+        expect(await loading(1)).toBe(1);
+        const first = a.conversationId(), second = first === one.id ? two.id : one.id;
+        expect(itemLines(shownItems(t.screen()))).toEqual([`${first} says hi`]);
+        expect(footer()).toContain(" plugins · Ctrl+P");
+        expect(footer()).not.toContain("0 plugins");
+        gates[0]?.resolve();
+        await starting;
+        expect(footer()).toContain("1 plugin · Ctrl+P");
+        expect(bound()).toEqual([first]);
+        expect(started).toEqual([first]);
+
+        await t.press({ name: "l", ctrl: true });
+        expect(await loading(2)).toBe(2);
+        expect(itemLines(shownItems(t.screen()))).toEqual([`${second} says hi`]);
+        expect(bound()).toEqual([]);
+        await t.press({ name: "h", ctrl: true });
+        expect(await loading(3)).toBe(3);
+        expect(bound()).toEqual([first]);
+        gates[1]?.resolve();
+        await Bun.sleep(40);
+        expect(bound()).toEqual([first]);
+        gates[2]?.resolve();
+        await a.refresh();
+        expect(bound()).toEqual([first]);
+        expect(started.toSorted()).toEqual([first, first, second].toSorted());
+
+        await t.press({ name: "l", ctrl: true });
+        expect(await loading(4)).toBe(4);
+        await t.command("/pin buy milk");
+        expect(t.text()).not.toContain("unknown command");
+        expect(t.text()).not.toContain("pinned");
+        gates[3]?.resolve();
+        expect(await t.shows("pinned")).not.toContain("unknown command");
+        expect(bound()).toEqual([second]);
+        await a.refresh();
+        expect(await t.shows("1 pin")).toContain("1 pin");
+      } finally {
+        for (const gate of gates) gate.resolve();
+        a.stop();
+        await saveConfig({ plugins: [] });
+        registerBuiltins(before);
+      }
+    });
   });
 });
 

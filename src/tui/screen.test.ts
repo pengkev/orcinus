@@ -179,6 +179,75 @@ describe("drawing the chat", () => {
     expect(row("new 2")).toBeGreaterThan(0);
     await setup.dispose();
   });
+
+  test("scrolling up to the top asks for the earlier messages; loading them leaves the view where it was, and the keys and the wheel reach them, and a view with room left loads them by itself", async () => {
+    const all = Array.from({ length: 80 }, (_, i): screens.ScreenItem => ({ kind: "rows", key: `p-${i}`, gap: false, rows: [`line ${i}`] }));
+    const open = async (loads: boolean, first = 60) => {
+      const setup = await createTestRenderer({ width: 40, height: 12 });
+      const asked: boolean[] = [];
+      let from = first;
+      const show = (): void => { display.show({ ...chat([]), items: all.slice(from) }); };
+      const display = new Display(setup.renderer, action => {
+        if (action.kind !== "earlier") return;
+        asked.push(action.all);
+        if (!loads) return;
+        from = action.all ? 0 : Math.max(0, from - 20);
+        show();
+      }, () => {}, () => 0);
+      show();
+      await setup.renderOnce();
+      return { setup, display, asked, show, frame: (): string => setup.captureCharFrame() };
+    };
+    const short = await open(true, 77);
+    expect(short.asked).toEqual([]);
+    short.show();
+    await short.setup.renderOnce();
+    expect(short.asked).toEqual([false]);
+    expect(short.frame()).toContain("line 72");
+    expect(short.frame()).toContain("line 79");
+    short.show();
+    await short.setup.renderOnce();
+    short.show();
+    expect(short.asked).toEqual([false]);
+    await short.setup.dispose();
+
+    const loading = await open(true), fixed = await open(false);
+    expect(loading.frame()).toContain("line 79");
+    expect(loading.frame()).not.toContain("line 59");
+
+    for (const view of [loading, fixed]) {
+      view.display.scroll("page-up");
+      await view.setup.renderOnce();
+      await view.setup.renderOnce();
+    }
+    expect(loading.asked).toEqual([false]);
+    expect(loading.frame()).toBe(fixed.frame());
+    expect(loading.frame()).toContain("line 62");
+
+    loading.display.scroll("page-up");
+    await loading.setup.renderOnce();
+    loading.display.scroll("page-up");
+    await loading.setup.renderOnce();
+    expect(loading.frame()).toContain("line 45");
+
+    for (let i = 0; i < 12; i++) await loading.setup.mockMouse.scroll(5, 3, "up");
+    await loading.setup.renderOnce();
+    await loading.setup.renderOnce();
+    expect(loading.asked).toEqual([false, false]);
+    const wheeled = loading.frame();
+    loading.display.scroll("down");
+    loading.display.scroll("up");
+    await loading.setup.renderOnce();
+    expect(loading.frame()).toBe(wheeled);
+
+    loading.display.scroll("home");
+    await loading.setup.renderOnce();
+    await loading.setup.renderOnce();
+    expect(loading.asked.at(-1)).toBe(true);
+    expect(loading.frame().split("\n")[0]).toContain("line 0");
+    await loading.setup.dispose();
+    await fixed.setup.dispose();
+  });
 });
 
 describe("the header", () => {
