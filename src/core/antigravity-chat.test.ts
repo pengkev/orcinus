@@ -14,7 +14,7 @@ import { tryStorageLock } from "./lock";
 import { openTranscript } from "./transcript";
 import { setTrust } from "./trust";
 
-describe("Antigravity conversations", () => {
+describe("Google subscription conversations", () => {
   const home = tempHome("native-chat");
   let previous: string | undefined;
   let chat: Conversation;

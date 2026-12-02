@@ -17,7 +17,7 @@ export async function cliConversation(given: string | null, cwd: string): Promis
 }
 
 export function cliContext(given: string | null, cwd: string, out: Out): CommandContext {
-  return {
+  const ctx: CommandContext = {
     conversation: () => cliConversation(given, cwd),
     directory: cwd,
     ensureDaemon: conversation => ensureDaemon(conversation, null),
@@ -29,10 +29,11 @@ export function cliContext(given: string | null, cwd: string, out: Out): Command
       const target = given ?? process.env.ORCA_CONVERSATION ?? null;
       const conversation = target === null ? null : await readConversation(target);
       if (target !== null && conversation === null) throw new Error(`no conversation ${target}`);
-      return await Bun.spawn(argv, { cwd: conversation?.directory ?? cwd, stdin: "inherit", stdout: "inherit", stderr: "inherit" }).exited;
+      return await Bun.spawn(argv, { cwd: conversation?.directory ?? cwd, stdin: "inherit", stdout: "inherit", stderr: "inherit", ...(ctx.signal === null ? {} : { signal: ctx.signal }) }).exited;
     },
     signal: null,
   };
+  return ctx;
 }
 
 export function splitArgs(args: string[]): { positional: string[]; conversation: string | null } {
@@ -62,15 +63,16 @@ export async function runCommand(c: CoreCommand, args: string[], out: Out, err: 
     }
     return 0;
   }
-  const googleAuth = (c.name === "login" || c.name === "logout") && (positional[0] === "gemini" || positional[0] === "antigravity")
+  const googleAuth = (c.name === "login" || c.name === "logout") && positional[0] === "gemini"
     || c.name === "accounts" && positional[0]?.startsWith("gemini:") === true;
   const controller = new AbortController();
   const cancel = (): void => { controller.abort(); };
   if (googleAuth) {
+    ctx.signal = controller.signal;
     process.once("SIGINT", cancel);
     process.once("SIGTERM", cancel);
   }
-  const done = await run(positional, googleAuth ? { ...ctx, signal: controller.signal } : ctx).finally(() => {
+  const done = await run(positional, ctx).finally(() => {
     if (googleAuth) {
       process.off("SIGINT", cancel);
       process.off("SIGTERM", cancel);

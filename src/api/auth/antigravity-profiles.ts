@@ -19,7 +19,7 @@ async function read(path: string): Promise<Profiles> {
   }
   const json = parseJson(text);
   const parsed = json.ok ? registry.safeParse(json.data) : null;
-  if (parsed === null || !parsed.success) throw new Error(`Invalid Gemini subscription profiles file: ${path}`);
+  if (parsed === null || !parsed.success) throw new Error(`Invalid Google subscription profiles file: ${path}`);
   return { profiles: parsed.data.profiles.sort(), selected: parsed.data.selected };
 }
 
@@ -52,7 +52,7 @@ export async function selectAntigravityProfile(name: string | null, existingOnly
       return ok(profile);
     }, signal);
   } catch (error) {
-    return fail(signal?.aborted === true ? "Gemini sign-in was cancelled." : `Could not select the Gemini subscription profile: ${errorMessage(error)}`);
+    return fail(signal?.aborted === true ? "Google sign-in was cancelled." : `Could not select the Google subscription profile: ${errorMessage(error)}`);
   }
 }
 
@@ -70,7 +70,7 @@ export async function forgetAntigravityProfile(name: string | null, chatProfile:
       if (profile !== null && !current.profiles.includes(profile) && (name !== null || current.selected !== null))
         return fail(`no saved account gemini:${profile}`);
       if (current.selected === null && name !== null)
-        return fail("Orca cannot identify the active Google account. Use /logout gemini without a name to sign out of Antigravity.");
+        return fail("Orca cannot identify the active Google account. Use /logout gemini without a name to sign out of Google.");
       const native = current.selected === null || current.selected === profile;
       if (native) {
         if (current.selected !== null) await writeTokens(path, { profiles: current.profiles, selected: null });
@@ -80,10 +80,10 @@ export async function forgetAntigravityProfile(name: string | null, chatProfile:
       const profiles = current.profiles.filter(p => p !== profile);
       if (profiles.length !== current.profiles.length)
         await writeTokens(path, { profiles, selected: native ? null : current.selected });
-      if (profile === null || !current.profiles.includes(profile)) return ok("signed out of Antigravity");
+      if (profile === null || !current.profiles.includes(profile)) return ok("signed out of Google");
       return ok(native ? `signed out of gemini:${profile}` : `removed saved gemini:${profile}`);
     }, signal);
   } catch (error) {
-    return fail(signal?.aborted === true ? "Gemini sign-out was cancelled." : `Could not sign out of Gemini: ${errorMessage(error)}`);
+    return fail(signal?.aborted === true ? "Google sign-out was cancelled." : `Could not sign out of Gemini: ${errorMessage(error)}`);
   }
 }

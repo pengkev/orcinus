@@ -77,13 +77,13 @@ test("cancelling a browser sign-in ends its CLI and accepts no late approval", a
     await waitForAuth();
     const pid = Number(await readFile(join(dir, "waiting"), "utf8"));
     controller.abort();
-    expect(await result).toEqual({ ok: false, error: "Gemini sign-in was cancelled." });
+    expect(await result).toEqual({ ok: false, error: "Google sign-in was cancelled." });
     expect(() => process.kill(pid, 0)).toThrow();
     expect(await loginAntigravityBrowser(controller.signal, dir)).toEqual(await result);
   } finally { controller.abort(); await result; }
 });
 
-test("Gemini sign-out requires an advertised capability and its own empty acknowledgement", async () => {
+test("Google sign-out requires an advertised capability and its own empty acknowledgement", async () => {
   const consent = 'send(r.id, { protocolVersion: 1, agentCapabilities: { auth: { logout: {} } } });';
   const verify = 'if (r.method !== "logout" || Object.keys(r.params).length !== 0) process.exit(19);';
   await setup(`if (r.method === "initialize") { ${consent} } else { ${verify} send(r.id, {}); }`);

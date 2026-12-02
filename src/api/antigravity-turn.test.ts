@@ -26,14 +26,19 @@ function step(type: string, delta: string) {
   return JSON.stringify({ event: "step_update", step_update: { step_type: type, text_delta: delta } });
 }
 
+async function emit(events: string[], code = 0) {
+  await Bun.write(join(dir, "events"), events.join("\n"));
+  await fake(`pwd > working-dir
+printf '%s\\n' "$@" > args
+cat > input
+echo provider-secret >&2
+cat events
+exit ${code}`);
+}
+
 async function failureMessage(error: string, response = "", status = "ERROR") {
   const result = { conversation_id: "", status, response, error };
-  const event = JSON.stringify({ event: "result", result });
-  await fake(`cat >/dev/null
-cat <<'EVENTS'
-${event}
-EVENTS
-exit 1`);
+  await emit([JSON.stringify({ event: "result", result })], 1);
   const reply = await runAntigravityTurn(turn(), dir);
   if (reply.ok) throw new Error("expected a failed turn");
   expect(deltas).toEqual([]);
@@ -43,10 +48,10 @@ exit 1`);
 test("a Google verification challenge is distinct from a rejected login and an unavailable model", async () => {
   const verification = await failureMessage("Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.");
   expect(verification).toMatch(/verif/i);
-  expect(verification).toContain("/antigravity");
-  expect(verification).not.toContain("/login gemini");
+  expect(verification).toContain("/gemini");
+  expect(verification).not.toContain("/login gemini <name>");
   const auth = await failureMessage("UNAUTHENTICATED: Invalid authentication credentials.");
-  expect(auth).toContain("/login gemini");
+  expect(auth).toContain("/login gemini <name>");
   const model = await failureMessage("invalid model selection: private-model-name\nAvailable models: private-model-list");
   expect(model).toContain("/model");
   expect(model).not.toContain("private-model");
@@ -68,16 +73,8 @@ test("failure messages omit private provider data and never diagnose verificatio
 
 test("streams only assistant text and resumes by exact conversation and model with a single stdin message", async () => {
   const args = turn();
-  await fake(`pwd > working-dir
-printf '%s\\n' "$@" > args
-cat > input
-cat <<'EVENTS'
-{"event":"init","conversation_id":"${id}"}
-${step("tool", "tool secret")}
-${step("agent_response", "a")}
-${step("agent_response", "β")}
-${response("aβcd")}
-EVENTS`);
+  await emit([JSON.stringify({ event: "init", conversation_id: id }), step("tool", "tool secret"),
+    step("agent_response", "a"), step("agent_response", "β"), response("aβcd")]);
   const result = await runAntigravityTurn({ ...args, conversationId: id }, dir);
   expect(result).toEqual({ ok: true, data: { conversationId: id, text: "aβcd" } });
   expect(deltas).toEqual(["a", "β", "cd"]);
@@ -89,9 +86,7 @@ EVENTS`);
 });
 
 test("a fresh turn uses the native default and delivers the final answer when there are no deltas", async () => {
-  await fake(`cat >/dev/null
-printf '%s\\n' "$@" > args
-printf '%s' '${response("answer")}'`);
+  await emit([response("answer")]);
   expect(await runAntigravityTurn({ ...turn(), model: null }, dir)).toEqual({ ok: true, data: { conversationId: id, text: "answer" } });
   expect(deltas).toEqual(["answer"]);
   const args = await Bun.file(join(dir, "args")).text();
@@ -101,23 +96,19 @@ printf '%s' '${response("answer")}'`);
 });
 
 test("requires a successful matching receipt and exit, without exposing private diagnostics", async () => {
-  for (const [output, code] of [
+  const cases: [string, number][] = [
     [response("provider-secret", "WAITING"), 0], [response("provider-secret", "ERROR"), 1],
     [response("provider-secret"), 2], [response(""), 0], [response("  "), 0], ["{}", 0], ["provider-secret", 0], ["", 0],
     [response("provider-secret") + "\n" + response("duplicate"), 0],
-  ]) {
-    await fake(`cat >/dev/null
-echo provider-secret >&2
-cat <<'EVENTS'
-${output}
-EVENTS
-exit ${code}`);
+  ];
+  for (const [output, code] of cases) {
+    await emit([output], code);
     const r = await runAntigravityTurn(turn(), dir);
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.error).not.toContain("provider-secret");
     expect(deltas).toEqual([]);
   }
-  await fake(`cat >/dev/null; echo '${response("wrong conversation")}'`);
+  await emit([response("wrong conversation")]);
   expect((await runAntigravityTurn({ ...turn(), conversationId: "other" }, dir)).ok).toBe(false);
 });
 
@@ -145,17 +136,12 @@ test("does not wait indefinitely for a process after the final response or a clo
     const result = await runAntigravityTurn(turn(), nested);
     return result.ok ? null : result.error;
   });
-  const failure = "Antigravity finished its output but did not exit.";
+  const failure = "Google’s CLI finished its output but did not exit.";
   expect(await Promise.all(work)).toEqual([failure, failure]);
 }, 8000);
 
 test("rejects a different conversation before its text reaches the chat", async () => {
-  await fake(`cat >/dev/null
-cat <<'EVENTS'
-{"event":"init","conversation_id":"wrong"}
-${step("agent_response", "from a different conversation")}
-${response("secret")}
-EVENTS`);
+  await emit([JSON.stringify({ event: "init", conversation_id: "wrong" }), step("agent_response", "from a different conversation"), response("secret")]);
   expect((await runAntigravityTurn({ ...turn(), conversationId: id }, dir)).ok).toBe(false);
   expect(deltas).toEqual([]);
 });

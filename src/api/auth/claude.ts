@@ -38,7 +38,7 @@ const credentialFile = z.object({ claudeAiOauth: z.unknown().optional(), oauth: 
 
 function parseTokens(value: unknown): Result<ClaudeTokens> {
   const parsed = storedTokens.safeParse(value);
-  if (!parsed.success) return fail("claude oauth credentials are invalid; run /login anthropic again.");
+  if (!parsed.success) return fail("claude oauth credentials are invalid; run /login anthropic <name> again.");
   return ok(parsed.data);
 }
 
@@ -80,7 +80,7 @@ async function requestTokens(body: Record<string, string>, fetcher: Fetch, fallb
   } catch {
     return fail(new CredentialError("oauth-connection", "claude oauth request failed or timed out; try again."));
   }
-  if (!response.ok) return fail(new CredentialError("oauth-http", `claude oauth failed (http ${response.status}); run /login anthropic again.`, response.status));
+  if (!response.ok) return fail(new CredentialError("oauth-http", `claude oauth failed (http ${response.status}); run /login anthropic <name> again.`, response.status));
   const invalid = new CredentialError("oauth-response", "claude oauth returned invalid credentials; try logging in again.");
   const json: unknown = await response.json().catch(() => undefined);
   const data = tokenResponse.safeParse(json);
@@ -138,13 +138,13 @@ export async function importClaudeCode(profile: string): Promise<Result<null>> {
     const file = Bun.file(join(dir, name));
     if (await file.exists()) {
       const read: Result<unknown> = await file.json().then((data: unknown) => ok(data), () => fail("unreadable"));
-      if (!read.ok) return fail("claude code credentials could not be read; use /login anthropic.");
+      if (!read.ok) return fail(`Claude Code credentials could not be read. Run /login anthropic ${profile}.`);
       value = read.data;
       break;
     }
   }
   if (value === undefined && process.platform === "darwin" && (configured === undefined || configured === "")) value = keychainCredentials();
-  if (absent(value)) return fail("no claude code login found; use /login anthropic to sign in with your claude subscription.");
+  if (absent(value)) return fail(`no claude code login found. Run /login anthropic ${profile} to sign in.`);
   const wrapped = credentialFile.safeParse(value);
   const inner = wrapped.success ? wrapped.data.claudeAiOauth ?? wrapped.data.oauth ?? value : value;
   const tokens = parseTokens(inner);

@@ -1,23 +1,14 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { beforeEach, expect, test } from "bun:test";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tempHome } from "../../test/home";
 import { dirname, join } from "node:path";
 import { ok, fail, paths } from "../../config";
 import { checkAntigravityProfile, forgetAntigravityProfile, readAntigravityProfiles, selectAntigravityProfile } from "./antigravity-profiles";
 
 const signIn = (name: string) => selectAntigravityProfile(name, false, async () => ok(null));
-let home: string;
-let previous: string | undefined;
+tempHome("google-labels");
 const file = () => join(paths.runtime, "auth", "antigravity-profiles.json");
-beforeEach(async () => {
-  previous = process.env.ORCA_HOME;
-  home = await mkdtemp(join(tmpdir(), "orca-gemini-labels-"));
-  process.env.ORCA_HOME = home;
-});
-afterEach(async () => {
-  if (previous === undefined) delete process.env.ORCA_HOME; else process.env.ORCA_HOME = previous;
-  await rm(home, { recursive: true, force: true });
-});
+beforeEach(async () => { await rm(file(), { force: true }); });
 
 test("missing subscription profiles are empty and invalid names leave the registry absent", async () => {
   expect(await readAntigravityProfiles()).toEqual({ profiles: [], selected: null });
@@ -60,7 +51,7 @@ test("cancellation after the native handover prevents saving the requested ident
     abort.abort();
     return ok(null);
   }, abort.signal);
-  expect(result).toEqual(fail("Gemini sign-in was cancelled."));
+  expect(result).toEqual(fail("Google sign-in was cancelled."));
   expect(await readAntigravityProfiles()).toEqual({ profiles: ["work"], selected: null });
 });
 
@@ -135,9 +126,9 @@ test("a damaged subscription registry is reported and preserved", async () => {
     JSON.stringify({ profiles: ["bad/name"], selected: null }), JSON.stringify({ profiles: ["work", "work"], selected: "work" }),
   ]) {
     await writeFile(file(), invalid);
-    await expect(readAntigravityProfiles()).rejects.toThrow("Invalid Gemini subscription profiles file");
+    await expect(readAntigravityProfiles()).rejects.toThrow("Invalid Google subscription profiles file");
     const saved = await signIn("work");
-    expect(saved.ok ? "" : saved.error).toContain("Invalid Gemini subscription profiles file");
+    expect(saved.ok ? "" : saved.error).toContain("Invalid Google subscription profiles file");
     expect(await readFile(file(), "utf8")).toBe(invalid);
   }
 });

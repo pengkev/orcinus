@@ -20,21 +20,18 @@ curl -fsSL https://raw.githubusercontent.com/wabarurse/orca/main/install.sh | sh
 ## Log in
 
 ```sh
-orca login anthropic
-orca login openai
+orca login gemini personal
+orca login openai personal
+orca login anthropic personal
 ```
 
-**Gemini with a Google subscription.** Install Google’s Antigravity CLI (`agy`), then run `/login gemini personal`
-inside an Orca chat. Choose your Google account in the browser. Once Google confirms sign-in, the chat header shows
-`gemini:personal`. Run `/model` to see the models Google offers for that sign-in. Over SSH, follow the sign-in
-instructions in the terminal. [Install Antigravity](https://antigravity.google/docs/install/)
+For Google subscriptions, install [Google’s Antigravity CLI](https://antigravity.google/docs/install/) (`agy`).
+In an Orca chat, run `/login gemini personal` and choose your Google account. The header then shows
+`gemini:personal`. Use `/model` to choose a Gemini model.
 
-Orca saves names like `personal` and `work` as local labels. Antigravity keeps one Google account signed in per OS
-user. Use `/accounts gemini:work` to switch to a saved label and choose its Google account when prompted.
-`/logout gemini personal` forgets that label and signs it out if active. Your Orca chat transcript is preserved.
-
-Gemini handles text turns in the project folder using Antigravity’s own tools and conversation history. If Google
-requests account verification, open `/antigravity`, follow Google’s verification link, then resend your message.
+Names like `personal` and `work` are local labels. Google’s CLI keeps one account signed in per OS user.
+Use `/accounts gemini:work` to switch labels or `/logout gemini work` to forget one.
+Gemini handles text turns with its own tools and history. Open `/gemini` if Google asks you to verify your account.
 
 ## Then
 

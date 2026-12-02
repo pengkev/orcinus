@@ -32,7 +32,7 @@ export async function runHeadless(options: HeadlessOptions): Promise<number> {
   if (options.conversation !== null && existing === null) { options.out(`no conversation ${options.conversation}\n`); return 1; }
   const conversation = existing ?? await createConversation(options.cwd, "headless");
   if (conversation.antigravity !== null && options.bundle !== "orchestrator") {
-    options.out("Gemini subscription chats use Antigravity's own agent. Choose an Orca-managed account to run an Orca worker bundle.\n");
+    options.out("Google subscription chats run through Gemini. Choose an Orca-managed account to run an Orca worker bundle.\n");
     return 1;
   }
   await mkdir(paths.daemon(conversation.id), { recursive: true });

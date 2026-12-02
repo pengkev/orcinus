@@ -293,7 +293,7 @@ export class App {
       if (tab !== undefined && tab.name !== meta.name) { tab.name = meta.name; this.deps.terminal.setTitle?.(`orca · ${meta.name}`); }
     }
     this.alerts.configure(config.notifications, config.notificationChannel);
-    this.model = subscription === null ? meta?.model ?? config.model : subscription.model ?? "Antigravity default";
+    this.model = subscription === null ? meta?.model ?? config.model : subscription.model ?? "Gemini default";
     if (subscription === null) this.learn(this.model);
     this.settings = subscription === null ? settingsLabel(meta) : "";
     this.bubbleName = bubbleName;
@@ -614,6 +614,11 @@ export class App {
         const picked = await this.choose(listed.data.title, listed.data.choices);
         if (picked === null) return;
         args = [picked];
+        if (c.name === "login") {
+          const name = await this.ask({ kind: "input", prompt: `Account name for ${picked}: `, initial: "" });
+          if (name === null) return;
+          args.push(name.trim());
+        }
       }
     }
     const authenticating = c.name === "login" || c.name === "logout" || (c.name === "accounts" && args[0]?.startsWith("gemini:") === true);

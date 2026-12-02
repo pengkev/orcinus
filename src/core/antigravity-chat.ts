@@ -1,9 +1,8 @@
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { runAntigravityTurn } from "../api/antigravity-turn";
 import { checkAntigravityProfile } from "../api/auth/antigravity-profiles";
-import { errorCode, errorMessage, parseJson, paths } from "../config";
+import { errorCode, errorMessage, paths } from "../config";
 import { writeAtomic, type Conversation } from "./conversations";
 import { withImages } from "./images";
 import { consume, format } from "./inbox";
@@ -20,12 +19,11 @@ const failed = (error: string): RunResult => ({ status: "failed", text: "", erro
 const done = (text: string): RunResult => ({ status: "done", text, error: null });
 
 async function readResume(file: string): Promise<z.infer<typeof Resume>> {
-  let text: string;
-  try { text = await readFile(file, "utf8"); }
+  let data: unknown;
+  try { data = await Bun.file(file).json(); }
   catch (error) { if (errorCode(error) === "ENOENT") return []; throw error; }
-  const parsed = parseJson(text);
-  const state = parsed.ok ? Resume.safeParse(parsed.data) : null;
-  if (state === null || !state.success) throw new Error("Could not read the saved Antigravity conversation IDs.");
+  const state = Resume.safeParse(data);
+  if (!state.success) throw new Error("Could not read the saved Gemini conversation IDs.");
   return state.data;
 }
 
@@ -33,7 +31,7 @@ export async function runAntigravityChat(input: SessionInput, selected: NonNulla
   transcript: Transcript, assembled: Assembled, spans: Spans): Promise<RunResult> {
   const stopped = () => input.signal.aborted;
   const cancelled: RunResult = { status: "cancelled", text: "", error: null };
-  const model = selected.model ?? "Antigravity default";
+  const model = selected.model ?? "Gemini default";
   const user: Message[] = [];
   try {
     const last = transcript.all().findLast(entry => entry.type === "meta");
@@ -55,11 +53,11 @@ export async function runAntigravityChat(input: SessionInput, selected: NonNulla
       if (kept.length > 0) input.emit({ kind: "input", messages: kept });
     });
     if (stopped()) return cancelled;
-    if (user.length === 0) return input.compactRequested() ? failed("Antigravity manages context for this chat.") : done("");
-    if (!trusted) return failed("Antigravity needs a trusted conversation folder. Review the folder before using /trust.");
-    if (user.some(message => message.images.length > 0)) return failed("Antigravity chat accepts text only. Your message and images are saved in Orca; resend the text or select an image-capable account.");
+    if (user.length === 0) return input.compactRequested() ? failed("Gemini manages context for this chat.") : done("");
+    if (!trusted) return failed("Gemini needs a trusted conversation folder. Review the folder before using /trust.");
+    if (user.some(message => message.images.length > 0)) return failed("Gemini in Orca accepts text only. Your message and images are saved. Resend the text or choose an account that accepts images.");
     if (assembled.guard.length > 0 || assembled.hooks.beforeTool.length > 0 || assembled.hooks.beforeRequest.length > 0)
-      return failed("An enabled Orca plugin has tool or request hooks that Antigravity cannot enforce. Use an Orca-managed model for this chat.");
+      return failed("An enabled Orca plugin has tool or request hooks that Gemini cannot enforce. Use an Orca-managed model for this chat.");
     const active = await checkAntigravityProfile(selected.profile);
     if (!active.ok) return failed(active.error);
     const file = join(paths.conversation(input.conversation), "antigravity.json");

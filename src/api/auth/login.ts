@@ -4,26 +4,18 @@ import { importCodex, loginCodex } from "./codex";
 import { parseProfile, type LoginOptions } from "./oauth";
 import type { ProviderName } from "./accounts";
 
-export const LOGIN_USAGE = "usage: login gemini [name], or login anthropic|openai [profile] [--import]";
+export const LOGIN_USAGE = "usage: login gemini <name> | login openai|anthropic <name> [--import]";
 
 type ProfileLogin = { provider: ProviderName; profile: string; imported: boolean };
-export type LoginRequest = ProfileLogin | { provider: "antigravity"; name: string | null };
+export type LoginRequest = ProfileLogin | { provider: "gemini"; profile: string };
 
 export function parseLogin(args: string[]): Result<LoginRequest> {
-  const [alias = "", ...rest] = args;
-  if (alias === "gemini" || alias === "antigravity") {
-    const name = rest[0] ?? null;
-    if (rest.length > 1 || (name !== null && !parseProfile(name).ok)) {
-      return fail("usage: /login gemini [name] (for example, /login gemini work)");
-    }
-    return ok({ provider: "antigravity", name });
-  }
-  const provider = alias === "claude" ? "anthropic" : alias === "codex" ? "openai" : alias;
-  if (provider !== "anthropic" && provider !== "openai") return fail(LOGIN_USAGE);
-  const flags = rest.filter(a => a.startsWith("--"));
-  const names = rest.filter(a => !a.startsWith("--"));
-  if (names.length > 1 || flags.length > 1 || flags.some(f => f !== "--import" && f !== "--from-claude-code" && f !== "--from-codex")) return fail(LOGIN_USAGE);
-  return ok({ provider, profile: names.at(0) ?? "default", imported: flags.length > 0 });
+  const [provider, name, flag] = args;
+  if (provider !== "gemini" && provider !== "openai" && provider !== "anthropic") return fail(LOGIN_USAGE);
+  if (name === undefined || args.length > 3 || (flag !== undefined && (provider === "gemini" || flag !== "--import"))) return fail(LOGIN_USAGE);
+  const profile = parseProfile(name);
+  if (!profile.ok) return profile;
+  return provider === "gemini" ? ok({ provider, profile: name }) : ok({ provider, profile: name, imported: flag === "--import" });
 }
 
 export async function signIn(request: ProfileLogin, options: LoginOptions): Promise<Result<null>> {

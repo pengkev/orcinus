@@ -57,7 +57,7 @@ async function effortCommand(args: string[], ctx: CommandContext): Promise<Resul
   const level = one(args);
   if (level.length === 0) return fail("usage: effort <level|default>");
   return withConversation(async conversation => {
-    if (conversation.antigravity !== null) return fail("Antigravity manages reasoning effort for this chat. Use /model to choose a model.");
+    if (conversation.antigravity !== null) return fail("Google manages reasoning effort for this chat. Use /model to choose a model.");
     const model = await modelOf(conversation);
     await learnModel(model);
     const saved = await setEffort(conversation, level);
@@ -69,7 +69,7 @@ async function fastCommand(args: string[], ctx: CommandContext): Promise<Result<
   const arg = one(args);
   if (arg !== "on" && arg !== "off") return fail("usage: fast on|off");
   return withConversation(async conversation => {
-    if (conversation.antigravity !== null) return fail("Antigravity manages speed for this chat. Use /model to choose a model.");
+    if (conversation.antigravity !== null) return fail("Google manages speed for this chat. Use /model to choose a model.");
     const model = await modelOf(conversation);
     await learnModel(model);
     const saved = await setFast(conversation, arg === "on");
@@ -77,21 +77,21 @@ async function fastCommand(args: string[], ctx: CommandContext): Promise<Result<
   })(ctx);
 }
 
-async function signInSubscription(name: string | null, existingOnly: boolean, ctx: CommandContext): Promise<Result<string>> {
+async function signInSubscription(name: string, existingOnly: boolean, ctx: CommandContext): Promise<Result<string>> {
   const conversation = await ctx.conversation();
   if (conversation.ok) {
     const ready = await checkAntigravityDaemon(conversation.data.id);
     if (!ready.ok) return ready;
   }
-  const selected = await selectAntigravityProfile(name ?? (conversation.ok ? conversation.data.antigravity?.profile ?? null : null), existingOnly, async (profile, switching) => {
+  const selected = await selectAntigravityProfile(name, existingOnly, async (profile, switching) => {
     if (switching) {
-      ctx.write(`Signing out of Antigravity so you can choose the Google account for gemini:${profile}.`);
+      ctx.write(`Choose the Google account for gemini:${profile}.`);
       const loggedOut = await logoutAntigravity(ctx.signal);
       if (!loggedOut.ok) return loggedOut;
     }
     const remote = [process.env.SSH_CONNECTION, process.env.SSH_TTY].some(value => value !== undefined && value.length > 0);
     if (remote) {
-      ctx.write(`Follow Antigravity’s terminal sign-in for gemini:${profile}.`);
+      ctx.write(`Follow Google’s terminal sign-in for gemini:${profile}.`);
       return runAntigravity("login", ctx.handOver);
     }
     ctx.write(`Waiting for Google sign-in for gemini:${profile}. If a browser opens, choose the account you want to use.`);
@@ -105,7 +105,7 @@ async function signInSubscription(name: string | null, existingOnly: boolean, ct
   if (!ready.ok) return fail(`${id} is saved. ${ready.error} Then select /accounts ${id}.`);
   const used = await selectSubscription(conversation.data, profile, ctx.signal);
   if (!used.ok) return fail(`${id} is saved. ${used.error}`);
-  return ok(`${existingOnly ? "using" : "signed in to Gemini; saved"} ${id} for this chat.${used.data} /model lists available models.`);
+  return ok(`${existingOnly ? "using" : "signed in to Google and saved"} ${id} for this chat.${used.data} /model lists available models.`);
 }
 
 async function accountsCommand(args: string[], ctx: CommandContext): Promise<Result<string>> {
@@ -130,7 +130,7 @@ async function logoutCommand(args: string[], ctx: CommandContext): Promise<Resul
 async function loginCommand(args: string[], ctx: CommandContext): Promise<Result<string>> {
   const request = parseLogin(args);
   if (!request.ok) return request;
-  if (request.data.provider === "antigravity") return signInSubscription(request.data.name, false, ctx);
+  if (request.data.provider === "gemini") return signInSubscription(request.data.profile, false, ctx);
   const { provider, profile } = request.data;
   const id = `${provider}:${profile}`;
   const signed = await signIn(request.data, { write: ctx.write, openBrowser: ctx.openBrowser, ...(ctx.signal === null ? {} : { signal: ctx.signal }) });
@@ -174,14 +174,14 @@ export const COMMANDS: CoreCommand[] = [
     })) },
   { name: "effort", args: "[level|default]", description: "set the reasoning effort for the chat's model", scoped: true, run: effortCommand,
     ask: pick(withConversation(async conversation => {
-      if (conversation.antigravity !== null) return fail("Antigravity manages reasoning effort for this chat. Use /model to choose a model.");
+      if (conversation.antigravity !== null) return fail("Google manages reasoning effort for this chat. Use /model to choose a model.");
       const model = await modelOf(conversation);
       await learnModel(model);
       return ok({ title: `effort for ${model}   (/effort <level|default> sets directly)`, choices: effortChoices(model, conversation.effort) });
     })) },
   { name: "fast", args: "[on|off]", description: "turn fast mode on or off for the chat's model", scoped: true, run: fastCommand,
     ask: pick(withConversation(async conversation => {
-      if (conversation.antigravity !== null) return fail("Antigravity manages speed for this chat. Use /model to choose a model.");
+      if (conversation.antigravity !== null) return fail("Google manages speed for this chat. Use /model to choose a model.");
       const model = await modelOf(conversation);
       await learnModel(model);
       return ok({ title: `fast mode for ${model}   (/fast on|off sets directly)`, choices: fastChoices(conversation.fast).map(c => ({ ...c, value: c.value ? "on" : "off" })) });
@@ -193,14 +193,14 @@ export const COMMANDS: CoreCommand[] = [
       if (listed.length === 0) return fail("no accounts; login signs in");
       return ok({ title: "accounts: enter selects an account", choices: listed });
     }) },
-  { name: "login", args: "gemini [name] | anthropic|openai [profile] [--import]", description: "sign in to Claude, Codex or Gemini", scoped: true, run: loginCommand,
-    ask: pick(async () => ok({ title: "sign in   (/login <provider> [profile] [--import] sets directly)", choices: [
+  { name: "login", args: "gemini <name> | openai|anthropic <name> [--import]", description: "sign in to Anthropic, OpenAI or Google", scoped: true, run: loginCommand,
+    ask: pick(async () => ok({ title: "sign in   (/login <provider> <name>)", choices: [
       { value: "anthropic", label: "anthropic ", detail: "claude subscription", current: false },
       { value: "openai", label: "openai    ", detail: "chatgpt / codex subscription", current: false },
-      { value: "gemini", label: "gemini    ", detail: "personal Google account (Antigravity agent)", current: false },
+      { value: "gemini", label: "gemini    ", detail: "Google account for Gemini", current: false },
     ] })) },
-  { name: "logout", args: "gemini [name]", description: "sign out of Gemini, or remove an inactive Gemini account name", scoped: true, ask: null, run: logoutCommand },
-  { name: "antigravity", args: "", description: "open Google's Antigravity agent in the current project", scoped: true, ask: null,
+  { name: "logout", args: "gemini [name]", description: "sign out of Google or forget a saved Google account label", scoped: true, ask: null, run: logoutCommand },
+  { name: "gemini", args: "", description: "open Google’s CLI in the current project", scoped: true, ask: null,
     run: async (_args, ctx) => {
       const chat = await ctx.conversation();
       const subscription = chat.ok ? chat.data.antigravity : null;
@@ -239,7 +239,7 @@ export const COMMANDS: CoreCommand[] = [
     }) },
   { name: "compact", args: "", description: "compact the chat's context now", scoped: true, ask: null,
     run: async (_args, ctx) => withConversation(async (conversation, c) => {
-      if (conversation.antigravity !== null) return fail("Antigravity manages this chat’s native context.");
+      if (conversation.antigravity !== null) return fail("Google manages this chat’s native context.");
       await compactNow(conversation.id);
       const started = await c.ensureDaemon(conversation.id);
       return started.ok ? ok("compacting…") : fail(`daemon: ${started.error}`);

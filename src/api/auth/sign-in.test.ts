@@ -18,17 +18,17 @@ import { breakStaleLock, withCredentialLock } from "./oauth";
 
 describe("/login arguments", () => {
   const accepted: [string[], LoginRequest][] = [
-    [["gemini"], { provider: "antigravity", name: null }],
-    [["gemini", "work"], { provider: "antigravity", name: "work" }],
-    [["antigravity"], { provider: "antigravity", name: null }],
-    [["antigravity", "work"], { provider: "antigravity", name: "work" }],
-    [["anthropic"], { provider: "anthropic", profile: "default", imported: false }],
-    [["codex", "work", "--import"], { provider: "openai", profile: "work", imported: true }],
-    [["claude", "--from-claude-code"], { provider: "anthropic", profile: "default", imported: true }],
+    [["gemini", "work"], { provider: "gemini", profile: "work" }],
+    [["openai", "work"], { provider: "openai", profile: "work", imported: false }],
+    [["anthropic", "personal"], { provider: "anthropic", profile: "personal", imported: false }],
+    [["openai", "work", "--import"], { provider: "openai", profile: "work", imported: true }],
+    [["anthropic", "work", "--import"], { provider: "anthropic", profile: "work", imported: true }],
   ];
-  const refused: string[][] = [[], ["google"], ["unknown"], ["antigravity", "--import"], ["gemini", "--force"], ["gemini", "--import"], ["gemini", "work", "personal"], ["antigravity", "../work"], ["openai", "a", "b"], ["openai", "--force"], ["openai", "--import", "--import"]];
+  const refused = [[], ["google", "work"], ["openai"], ["anthropic"],
+    ["gemini"], ["gemini", "work", "--import"], ["antigravity", "work"], ["claude", "work"], ["codex", "work"],
+    ["openai", "--import"], ["anthropic", "work", "--from-claude-code"], ["openai", "a", "b"], ["gemini", "../work"]];
 
-  test.each(accepted)("parseLogin takes a provider (or its alias), an optional profile and one import flag: %p", (args, data) => {
+  test.each(accepted)("parseLogin accepts a named account: %p", (args, data) => {
     expect(parseLogin(args)).toEqual({ ok: true, data });
   });
 

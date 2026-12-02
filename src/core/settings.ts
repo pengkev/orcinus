@@ -56,7 +56,7 @@ export async function accountChoices(model: string, subscription: Conversation["
   const subscriptions = await readAntigravityProfiles();
   return [...modelAccounts, ...subscriptions.profiles.map(profile => {
     const id = `gemini:${profile}`;
-    return { value: id, current: subscription?.profile === profile && subscriptions.selected === profile, label: id.padEnd(22), detail: subscriptions.selected === profile ? "signed in to Antigravity" : "Google subscription · Antigravity" };
+    return { value: id, current: subscription?.profile === profile && subscriptions.selected === profile, label: id.padEnd(22), detail: subscriptions.selected === profile ? "signed in to Google" : "Google subscription" };
   })];
 }
 
@@ -65,7 +65,7 @@ export async function subscriptionModels(subscription: NonNullable<Conversation[
   if (!active.ok) return active;
   const offered = await antigravityModels();
   if (!offered.ok) return offered;
-  return ok([{ value: "default", label: "Antigravity default", detail: "", current: subscription.model === null },
+  return ok([{ value: "default", label: "Gemini default", detail: "", current: subscription.model === null },
     ...offered.data.map(({ id, label }) => ({ value: id, label, detail: id, current: subscription.model === id }))]);
 }
 
@@ -76,7 +76,7 @@ async function saveSubscription(previous: Conversation, selection: Subscription,
     const active = await checkAntigravityProfile(selection.profile);
     if (!active.ok) return active;
     const current = await readConversation(previous.id);
-    if (signal?.aborted === true) return fail("Gemini selection was cancelled.");
+    if (signal?.aborted === true) return fail("Google account or model selection was cancelled.");
     if (current === null) return fail("The original chat was removed.");
     if (current.antigravity?.profile !== previous.antigravity?.profile || current.antigravity?.model !== previous.antigravity?.model)
       return fail("The chat’s account or model changed during this operation. Kept the newer selection.");
@@ -94,7 +94,7 @@ export async function selectSubscription(conversation: Conversation, profile: st
     const catalog = await antigravityModels(signal);
     if (!catalog.ok) note = ` Could not verify ${model}, so its selection was kept. ${catalog.error}`;
     else if (!catalog.data.some(entry => entry.id === model)) {
-      note = ` Antigravity’s current model list for this Google sign-in does not include ${model}. Switched to Antigravity default.`;
+      note = ` Google’s model list for this sign-in does not include ${model}. Switched to Gemini default.`;
       model = null;
     }
   }
