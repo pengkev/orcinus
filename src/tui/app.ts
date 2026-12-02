@@ -16,7 +16,7 @@ import { readInputHistory, recordInput, remember } from "../core/input-history";
 import { pending } from "../core/inbox";
 import { enabledNames } from "../core/plugins/enable";
 import { availablePlugins, forgetPluginModules } from "../core/plugins/loader";
-import type { Attach, Fold, PickOptions, Row, Section, Tab, UiHost } from "../core/plugins/types";
+import type { Attach, Fold, PickOptions, PluginUi, Row, Section, Tab, UiHost } from "../core/plugins/types";
 import { bubblesFor, createBubble, ensureBubble, joinBubble, leaveBubbles, readBubble, setBubblePlugin } from "../core/bubbles";
 import { runners, stopAgent, stopAgents } from "../core/runner/runtime";
 import { listRuns, live } from "../core/runner/runs";
@@ -29,7 +29,7 @@ import { archivedSection, isHeading, shelved } from "./archive";
 import { isProblem, pluginDetails, pluginRows } from "./plugins-page";
 import { archiveItems, restoreItems, shelfEntry, shelfKey } from "../core/shelf";
 import { loadUis, type BoundUi } from "./plugins";
-import { composerRows, items, pieces, tail, userItem, type ComposerBox } from "./view";
+import { blocks, composerRows, CORE_FOLDS, earlierItem, ItemCache, pieces, tail, userItem, type Block, type ComposerBox } from "./view";
 import { browsing, newer, older, onRecalled, sinceClear, type Browse, type Step } from "./history";
 import { renderWork, type WorkTab } from "./work";
 import { pickHint, pickKey, pickRows, pickStart, type PickState } from "./pick";
@@ -42,6 +42,26 @@ type Modal =
   | { kind: "pick"; state: PickState; resolve: (index: number | null) => void };
 
 type Page = { tab: number; index: number; detailTop: number; rows: Row[]; details: Section[]; error: string | null; status: string; archiveOpen: boolean };
+
+type Loaded = Awaited<ReturnType<typeof loadUis>>;
+
+type Opened = {
+  transcript: Transcript;
+  cache: ItemCache;
+  stale: boolean;
+  head: string | null;
+  cleared: string | null;
+  blocks: Block[];
+  start: number | null;
+  items: screens.ScreenItem[];
+  lastText: string;
+  recalled: boolean;
+  status: DaemonStatus | null;
+  plugins: { uis: BoundUi[]; active: string[] } | null;
+  folds: Map<string, Fold>;
+  foldsFrom: PluginUi[];
+  pluginSet: string | null;
+};
 
 export type AppDeps = {
   terminal: Terminal;
@@ -66,13 +86,16 @@ const SLOW_MS = 2000;
 const AGAIN_MS = 2000;
 const PICK_ROWS = 8;
 const HEADER_ROWS = 7;
+const TAIL_BLOCKS = 60;
+const KEPT_CHATS = 8;
 const EDITING_CHORDS = new Set(["d", "e", "j", "k", "u", "w", "y", "z"]);
 
 export class App {
-  private current: { conversation: Conversation; transcript: Transcript } | null = null;
-  private head: string | null = "unset";
-  private cached: screens.ScreenItem[] = [];
-  private lastText = "";
+  private current: { conversation: Conversation; chat: Opened } | null = null;
+  private readonly chats = new Map<string, Opened>();
+  private loading: Promise<void> = Promise.resolve();
+  private settling: Promise<void> = Promise.resolve();
+  private switches = 0;
   private events: AgentEvent[] = [];
   private liveTurn = -1;
   private liveOffset = 0;
@@ -97,7 +120,8 @@ export class App {
   private modal: Modal | null = null;
   private page: Page | null = null;
   private uis: BoundUi[] = [];
-  private folds = new Map<string, Fold>();
+  private folds = new Map<string, Fold>(CORE_FOLDS);
+  private foldsFrom: PluginUi[] = [];
   private counts = "";
   private account = "";
   private bubbleName: string | null = null;
@@ -111,7 +135,6 @@ export class App {
   private quitting = false;
   private noBubble = false;
   private activePlugins: string[] = [];
-  private pluginSet: string | null = null;
   private pluginsPage: { plugins: Awaited<ReturnType<typeof availablePlugins>>; enabled: string[] } | null = null;
   private openTabs: { id: string; name: string; busy: boolean }[] = [];
   private bubbles: Awaited<ReturnType<typeof bubbleEntries>> = { entries: [], loose: [] };
@@ -146,10 +169,12 @@ export class App {
     return this.current.conversation;
   }
 
-  private get transcript(): Transcript {
-    if (this.current === null) throw new Error("the TUI used its transcript before start()");
-    return this.current.transcript;
+  private get opened(): Opened {
+    if (this.current === null) throw new Error("the TUI used its chat before start()");
+    return this.current.chat;
   }
+
+  private get transcript(): Transcript { return this.opened.transcript; }
 
   conversationId(): string { return this.conversation.id; }
 
@@ -157,6 +182,7 @@ export class App {
 
   async refresh(): Promise<void> {
     this.lastSlow = Number.NEGATIVE_INFINITY;
+    await this.loading;
     await this.poll();
   }
 
@@ -166,15 +192,16 @@ export class App {
     const here = (await listConversations()).filter(c => c.directory === this.deps.directory);
     const existing = here.at(0);
     this.openTabs = [...here].reverse().map(c => ({ id: c.id, name: c.name, busy: false }));
-    await this.switchTo(existing ?? await createConversation(this.deps.directory, null));
+    this.switchTo(existing ?? await createConversation(this.deps.directory, null), "close");
     const fresh = existing === undefined;
     this.deps.terminal.onKey(key => { this.key(key).catch((error: unknown) => { this.failed(error); }); });
-    this.deps.terminal.onResize(() => { this.head = "unset"; this.draw(); });
+    this.deps.terminal.onResize(() => { this.draw(); });
     this.deps.terminal.onAction(action => { this.action(action); });
     this.deps.terminal.open();
     this.timer = setInterval(() => { this.poll().catch((error: unknown) => { this.failed(error); }); }, POLL_MS);
     this.frame = setInterval(() => { if (this.animating()) this.draw(); }, FRAME_MS);
     await this.poll();
+    await this.settling;
     if (fresh) this.offerBubble().catch((error: unknown) => { this.failed(error); });
   }
 
@@ -186,65 +213,169 @@ export class App {
     this.deps.terminal.close();
   }
 
-  private async switchTo(conversation: Conversation): Promise<void> {
-    await saveViewer(conversation.id, viewerHere(process.env, process.pid)).catch(() => undefined);
-    if (this.current !== null) this.drafts.set(this.current.conversation.id, { input: this.input, history: this.history });
+  private chatFor(id: string): Opened {
+    const chat = this.chats.get(id) ?? { transcript: openTranscript(paths.transcript(id, "orchestrator")), cache: new ItemCache(), stale: true, head: null, cleared: null, blocks: [], start: null, items: [],
+      lastText: "", recalled: false, status: null, plugins: null, folds: this.folds, foldsFrom: this.foldsFrom, pluginSet: null };
+    this.chats.delete(id);
+    this.chats.set(id, chat);
+    for (const oldest of this.chats.keys()) {
+      if (this.chats.size <= KEPT_CHATS) break;
+      this.chats.delete(oldest);
+    }
+    return chat;
+  }
+
+  private shownTab(): string | null { return this.page === null ? null : this.tabs()[this.page.tab]?.id ?? null; }
+
+  private showTab(page: Page | null, id: string | null): void {
+    if (page !== null && id !== null) page.tab = Math.max(0, this.tabs().findIndex(tab => tab.id === id));
+  }
+
+  private switchTo(conversation: Conversation, pages: "close" | "keep"): void {
+    const page = pages === "keep" ? this.page : null;
+    const shown = this.shownTab();
+    if (this.current !== null) {
+      this.drafts.set(this.current.conversation.id, { input: this.input, history: this.history });
+      this.current.chat.status = this.status;
+    }
     const draft = this.drafts.get(conversation.id);
+    const history = draft?.history ?? browsing([]);
     this.input = draft?.input ?? this.composerInput();
+    this.history = history;
     this.lastSlow = Number.NEGATIVE_INFINITY;
     this.noBubble = conversation.noBubble;
     this.bubbleName = null;
     const known = this.openTabs.find(tab => tab.id === conversation.id);
     if (known === undefined) this.openTabs.push({ id: conversation.id, name: conversation.name, busy: false });
     else known.name = conversation.name;
-    this.current = { conversation, transcript: openTranscript(paths.transcript(conversation.id, "orchestrator")) };
-    this.head = "unset";
-    this.pluginSet = null;
+    const chat = this.chatFor(conversation.id);
+    chat.start = null;
+    this.current = { conversation, chat };
+    this.uis = chat.plugins?.uis ?? [];
+    this.activePlugins = chat.plugins?.active ?? [];
+    this.folds = chat.folds;
+    this.foldsFrom = chat.foldsFrom;
+    this.status = chat.status;
+    this.busy = known?.busy ?? false;
+    this.waiting = null;
+    this.queued = [];
     this.events = [];
     this.liveTurn = -1;
-    this.page = null;
-    this.history = draft?.history ?? browsing(await readInputHistory(conversation.id).catch((): string[] => []));
-    const loaded = await loadUis(conversation.id);
-    this.uis = loaded.uis;
-    this.folds = loaded.folds;
-    this.activePlugins = loaded.active;
-    if (loaded.problems.length > 0) this.flash(loaded.problems.join("; "));
+    this.showTab(page, shown);
+    this.page = page;
+    this.render();
     this.deps.terminal.setTitle?.(`orca · ${conversation.name}`);
     this.alerts.focus({ id: conversation.id, name: conversation.name });
-    await this.startDaemon(conversation.id);
+    this.deps.terminal.scroll("end");
+    this.draw();
+    const turn = this.switches + 1;
+    this.switches = turn;
+    const fresh = (): boolean => this.switches === turn;
+    this.loading = this.plug(conversation.id, chat, fresh, chat.recalled ? null : history).catch((error: unknown) => { this.failed(error); });
+    this.settling = this.loading.then(() => fresh() ? this.poll() : undefined).catch((error: unknown) => { this.failed(error); });
+    this.loading.then(() => this.deps.ensureDaemon(conversation.id)).catch((error: unknown) => fail(errorMessage(error)))
+      .then(started => { if (!started.ok && fresh()) this.flash(`daemon: ${started.error}`, true); }, () => undefined);
+  }
+
+  private async plug(id: string, chat: Opened, fresh: () => boolean, history: Browse | null): Promise<void> {
+    await saveViewer(id, viewerHere(process.env, process.pid)).catch(() => undefined);
+    if (history !== null) {
+      const entries = await readInputHistory(id).catch((): string[] => []);
+      if (fresh() && this.history === history) { this.history = browsing(entries); chat.recalled = true; }
+    }
+    if (!fresh()) return;
+    const loaded = await loadUis(id);
+    if (!fresh()) return;
+    this.plugged(chat, loaded);
+    if (loaded.problems.length > 0) this.flash(loaded.problems.join("; "));
+    this.render();
+    this.draw();
+  }
+
+  private plugged(chat: Opened, loaded: Loaded): void {
+    const shown = this.shownTab();
+    const from = loaded.uis.map(bound => bound.ui);
+    if (from.length !== chat.foldsFrom.length || !from.every((ui, i) => ui === chat.foldsFrom[i])) {
+      chat.folds = loaded.folds;
+      chat.foldsFrom = from;
+    }
+    chat.plugins = { uis: loaded.uis, active: loaded.active };
+    chat.stale = true;
+    this.uis = loaded.uis;
+    this.activePlugins = loaded.active;
+    this.folds = chat.folds;
+    this.foldsFrom = chat.foldsFrom;
+    this.showTab(this.page, shown);
+    if (this.page !== null || loaded.uis.some(bound => bound.ui.counts.length > 0)) this.lastSlow = Number.NEGATIVE_INFINITY;
+  }
+
+  private tailBlocks(): number { return Math.max(TAIL_BLOCKS, this.deps.terminal.rows); }
+
+  private render(): void {
+    const chat = this.opened;
+    const cols = this.deps.terminal.cols;
+    const head = chat.transcript.head();
+    const cleared = this.cleared.get(this.conversation.id) ?? null;
+    if (chat.stale || head !== chat.head || cleared !== chat.cleared) {
+      const all = sinceClear(chat.transcript.all(), cleared);
+      const list = pieces(all);
+      const next = blocks(list);
+      if (cleared !== chat.cleared) { chat.start = null; chat.cache.prune(next); }
+      const last = list.findLast(piece => piece.kind === "text");
+      chat.lastText = last?.kind === "text" ? last.text : "";
+      chat.blocks = next;
+      chat.head = head;
+      chat.cleared = cleared;
+      chat.stale = false;
+      if (chat.plugins !== null) this.alerts.notices(this.chat(), pluginNotices(all, chat.plugins.active));
+    }
+    const start = chat.start === null || chat.start > chat.blocks.length ? Math.max(0, chat.blocks.length - this.tailBlocks()) : chat.start;
+    chat.start = start;
+    const shown = chat.cache.render(chat.blocks.slice(start), { cols, open: this.open, folds: chat.folds });
+    chat.items = start > 0 ? [earlierItem(start, cols), ...shown] : shown;
+  }
+
+  private earlier(all: boolean): void {
+    const chat = this.opened;
+    if (chat.start === null || chat.start === 0) return;
+    chat.start = all ? 0 : Math.max(0, chat.start - this.tailBlocks());
+    this.render();
+    this.draw();
   }
 
   async poll(): Promise<void> {
     if (this.quitting) return;
     const id = this.conversation.id;
-    this.transcript.refresh();
-    if (this.transcript.head() !== this.head) {
-      this.head = this.transcript.head();
-      const all = sinceClear(this.transcript.all(), this.cleared.get(id) ?? null);
-      const list = pieces(all);
-      this.cached = items(list, { cols: this.deps.terminal.cols, open: this.open, folds: this.folds });
-      const last = [...list].reverse().find(p => p.kind === "text");
-      this.lastText = last?.kind === "text" ? last.text : "";
-      this.alerts.notices(this.chat(), pluginNotices(all, this.activePlugins));
-    }
-    this.status = await readStatus(id);
-    await this.followPlugins(id);
+    const chat = this.opened;
+    const left = (): boolean => this.current?.chat !== chat;
+    chat.transcript.refresh();
+    this.render();
+    const status = await readStatus(id);
+    if (left()) return;
+    this.status = status;
+    await this.followPlugins(id, chat);
+    if (left()) return;
     const turnError = this.status?.error ?? null;
     if (turnError !== null && turnError !== this.shownError) this.flash(`last turn failed: ${turnError}`, true);
     this.shownError = turnError;
     const pid = await daemonPid(id);
+    if (left()) return;
     this.busy = this.status !== null && this.status.state === "turn" && pid !== null;
     this.waiting = pid !== null && this.status !== null && this.status.state === "idle" ? this.status.phase : null;
-    this.alerts.turn({ ...this.chat(), busy: this.busy, error: turnError, gist: gistOf(this.lastText) });
+    this.alerts.turn({ ...this.chat(), busy: this.busy, error: turnError, gist: gistOf(chat.lastText) });
     if (this.busy && this.status !== null) {
       if (this.status.turns !== this.liveTurn) { this.liveTurn = this.status.turns; this.liveOffset = 0; this.events = []; }
       const read = await readLive(id, this.liveTurn, this.liveOffset);
+      if (left()) return;
       this.liveOffset = read.offset;
       this.events.push(...read.events);
       for (const event of read.events) if (event.kind === "notice") this.flash(event.text);
     } else this.events = [];
-    this.queued = (await pending(id, "orchestrator")).map(item => item.message).filter(m => m.from === "user");
-    this.confirms = await pendingConfirms(id);
+    const queued = (await pending(id, "orchestrator")).map(item => item.message).filter(m => m.from === "user");
+    const confirms = await pendingConfirms(id);
+    if (left()) return;
+    this.queued = queued;
+    this.confirms = confirms;
     if (this.confirms.length > 0 && this.modal === null) this.answerConfirms().catch((error: unknown) => { this.failed(error); });
     if (this.deps.now() - this.lastSlow > SLOW_MS) {
       this.lastSlow = this.deps.now();
@@ -253,20 +384,18 @@ export class App {
     this.draw();
   }
 
-  private async followPlugins(id: string): Promise<void> {
+  private async followPlugins(id: string, chat: Opened): Promise<void> {
     const status = this.status;
     if (status === null || status.state === "stopped") return;
     const set = JSON.stringify(Object.entries(status.plugins).sort(([a], [b]) => a.localeCompare(b)));
-    const seen = this.pluginSet;
-    this.pluginSet = set;
+    const seen = chat.pluginSet;
+    chat.pluginSet = set;
     if (seen === null || seen === set) return;
     await forgetPluginModules();
     const loaded = await loadUis(id);
-    if (this.conversation.id !== id) return;
-    this.uis = loaded.uis;
-    this.folds = loaded.folds;
-    this.activePlugins = loaded.active;
-    this.head = "unset";
+    if (this.current?.chat !== chat) return;
+    this.plugged(chat, loaded);
+    this.render();
     this.flash(loaded.problems.length > 0 ? `plugins reloaded; ${loaded.problems.join("; ")}` : "plugins reloaded");
   }
 
@@ -277,12 +406,13 @@ export class App {
     const running = runs.filter(r => r.agent !== "orchestrator" && live(r)).length;
     const bubbles = (await bubblesFor(this.conversation.directory)).length;
     const parts = [`${running} agent${running === 1 ? "" : "s"}`, `${bubbles} bubble${bubbles === 1 ? "" : "s"}`];
-    for (const bound of this.uis) for (const count of bound.ui.counts) {
+    const uis = this.uis;
+    for (const bound of uis) for (const count of bound.ui.counts) {
       const n = await count.count(bound.ctx).catch(() => null);
       if (count.id === "questions") this.alerts.questions(this.chat(), n);
       if (n !== null && n > 0) parts.push(count.label(n));
     }
-    this.counts = parts.join(" │ ");
+    if (this.uis === uis) this.counts = parts.join(" │ ");
     await this.refreshHeader();
     for (const tab of this.openTabs) {
       if (tab.id === id) { tab.busy = this.busy; continue; }
@@ -305,10 +435,9 @@ export class App {
     if (viewClear !== null && viewClear.at > (this.viewClears.get(id) ?? this.openedAt)) {
       this.viewClears.set(id, viewClear.at);
       this.cleared.set(id, viewClear.head);
-      this.head = "unset";
     }
     if (meta !== null) {
-      this.current = { conversation: meta, transcript: this.transcript };
+      this.current = { conversation: meta, chat: this.opened };
       const tab = this.openTabs.find(t => t.id === id);
       if (tab !== undefined && tab.name !== meta.name) { tab.name = meta.name; this.deps.terminal.setTitle?.(`orca · ${meta.name}`); }
     }
@@ -404,7 +533,10 @@ export class App {
     if (key.name === "n") { await this.newConversation(); return true; }
     if (key.name === "h" || key.name === "l") { await this.cycle(key.name === "h" ? -1 : 1); return true; }
     if (key.name === "v") { await this.pasteImage(); return true; }
-    const tab = this.tabs().findIndex(t => t.chord === key.name);
+    const chat = this.opened;
+    const chord = (): number => this.tabs().findIndex(t => t.chord === key.name);
+    if (chord() === -1 && chat.plugins === null) await this.loading;
+    const tab = this.opened === chat ? chord() : -1;
     if (tab === -1) return false;
     await this.openPage(tab);
     return true;
@@ -519,7 +651,7 @@ export class App {
     const at = this.openTabs.findIndex(tab => tab.id === this.conversation.id);
     const next = this.openTabs[(at + step + this.openTabs.length) % this.openTabs.length];
     const conversation = next === undefined || next.id === this.conversation.id ? null : await readConversation(next.id);
-    if (conversation !== null) await this.switchTo(conversation);
+    if (conversation !== null) this.switchTo(conversation, "close");
     this.draw();
   }
 
@@ -527,7 +659,7 @@ export class App {
     if (this.openTabs.length < 2) { this.flash("the last open chat stays open"); return; }
     const at = this.openTabs.findIndex(tab => tab.id === this.conversation.id);
     await this.cycle(at === this.openTabs.length - 1 ? -1 : 1);
-    this.openTabs.splice(at, 1);
+    for (const closed of this.openTabs.splice(at, 1)) if (closed.id !== this.conversation.id) this.chats.delete(closed.id);
     this.draw();
   }
 
@@ -538,7 +670,7 @@ export class App {
     const applied = await this.applyBubble(created.id, choice);
     if (!applied) return;
     this.page = null;
-    await this.switchTo((await readConversation(created.id)) ?? created);
+    this.switchTo((await readConversation(created.id)) ?? created, "close");
   }
 
   private async chooseBubble(title: string): Promise<BubbleChoice | null> {
@@ -563,7 +695,7 @@ export class App {
     const id = this.conversation.id;
     if (!await this.applyBubble(id, choice)) return;
     const conversation = await readConversation(id);
-    if (conversation !== null && this.conversation.id === id) await this.switchTo(conversation);
+    if (conversation !== null && this.conversation.id === id) this.switchTo(conversation, "close");
     this.lastSlow = Number.NEGATIVE_INFINITY;
     await this.poll();
   }
@@ -579,12 +711,11 @@ export class App {
     const removed = await removeConversation(meta.id, text => { notes.push(text.trim()); });
     if (!removed.ok) { this.flash(`delete: ${removed.error}`, true); return; }
     this.openTabs = this.openTabs.filter(tab => tab.id !== meta.id);
+    this.chats.delete(meta.id);
     if (meta.id === this.conversation.id) {
-      const page = this.page;
       const next = this.openTabs[0];
       const other = next === undefined ? null : await readConversation(next.id);
-      await this.switchTo(other ?? await createConversation(this.deps.directory, null));
-      this.page = page;
+      this.switchTo(other ?? await createConversation(this.deps.directory, null), "keep");
     }
     this.drafts.delete(meta.id);
     this.flash(`deleted ${meta.name}${notes.length > 0 ? ` (${notes.join("; ")})` : ""}`);
@@ -600,7 +731,11 @@ export class App {
     if (name === "plugins") { await this.openPage(this.tabs().findIndex(t => t.id === "plugins")); return; }
     const core = coreCommand(name);
     if (core !== null && core.run !== null) { await this.runCore(core, core.run, rest.filter(a => a.length > 0)); return; }
-    const own = this.uis.flatMap(bound => bound.ui.commands.map(command => ({ bound, command }))).find(c => c.command.name === name);
+    const find = () => this.uis.flatMap(bound => bound.ui.commands.map(command => ({ bound, command }))).find(c => c.command.name === name);
+    const chat = this.opened;
+    if (find() === undefined) await this.loading;
+    if (this.opened !== chat) { this.flash(`/${name} was not run: the chat changed`); return; }
+    const own = find();
     if (own === undefined) { this.flash(`unknown command /${name}`); return; }
     try { await own.command.run(args, this.host(own.bound)); } catch (error) { this.flash(`/${name}: ${errorMessage(error)}`, true); }
   }
@@ -692,7 +827,8 @@ export class App {
     const switched = await setBubblePlugin(bubble, name, on ? "off" : "on");
     if (!switched.ok) { this.flash(switched.error, true); return; }
     const index = this.page?.index ?? 0;
-    await this.switchTo((await readConversation(this.conversation.id)) ?? this.conversation);
+    this.switchTo((await readConversation(this.conversation.id)) ?? this.conversation, "keep");
+    await this.loading;
     await this.openPage(this.tabs().findIndex(t => t.id === "plugins"));
     if (this.page !== null) { this.page.index = index; this.page.status = `${name} ${on ? "off" : "on"} for this bubble (agents pick it up from their next turn)`; await this.loadPage(); }
     this.draw();
@@ -732,8 +868,10 @@ export class App {
   private action(action: screens.ScreenAction): void {
     if (action.kind === "toggle") {
       if (this.open.has(action.key)) this.open.delete(action.key); else this.open.add(action.key);
-      this.head = "unset";
-      this.poll().catch((error: unknown) => { this.failed(error); });
+      this.render();
+      this.draw();
+    } else if (action.kind === "earlier") {
+      this.earlier(action.all);
     } else if (action.kind === "open") {
       const tab = this.tabs().findIndex(t => t.id === action.tab);
       if (tab !== -1) this.openPage(tab).catch((error: unknown) => { this.failed(error); });
@@ -871,7 +1009,7 @@ export class App {
   private async attach(plan: Attach): Promise<void> {
     if (plan.kind === "shown") { this.flash(plan.note); return; }
     const code = await this.deps.terminal.handOver(plan.argv, process.cwd());
-    this.head = "unset";
+    this.render();
     this.flash(code === 0 ? "back from the window" : `the window exited ${code}`);
   }
 
@@ -893,7 +1031,7 @@ export class App {
     const conversation = await readConversation(target.id);
     if (conversation === null) return;
     this.page = null;
-    if (conversation.id !== this.conversation.id) await this.switchTo(conversation);
+    if (conversation.id !== this.conversation.id) this.switchTo(conversation, "close");
     this.draw();
   }
 
@@ -923,16 +1061,17 @@ export class App {
       if (this.modal.kind === "pick") footer.push(...pickRows(this.modal.state, cols, PICK_ROWS + 1));
     }
     const composing = this.modal?.kind === "input" ? { prompt: this.modal.prompt, input: this.modal.input } : { prompt: "› ", input: this.input };
-    const plugins = `${this.activePlugins.length} plugin${this.activePlugins.length === 1 ? "" : "s"} · Ctrl+P`;
+    const chat = this.opened;
+    const plugins = chat.plugins === null ? "plugins · Ctrl+P" : `${this.activePlugins.length} plugin${this.activePlugins.length === 1 ? "" : "s"} · Ctrl+P`;
     const box = composerRows(composing, this.counts, plugins, cols, Math.max(1, Math.floor(t.rows / 3)));
     this.box = { top: footer.length, box };
     cursor = box.cursor ? { row: footer.length + box.row, col: box.col } : null;
     footer.push(...box.rows);
-    const fin = this.cached.length === 0 && this.queued.length === 0 && !this.busy ? null : { time: this.deps.now(), active: this.busy };
+    const fin = chat.items.length === 0 && this.queued.length === 0 && !this.busy ? null : { time: this.deps.now(), active: this.busy };
     const header: screens.ScreenHeader = { tabs: this.openTabs.map(tab => ({ label: tab.name, active: tab.id === this.conversation.id, busy: tab.id === this.conversation.id ? this.busy : tab.busy })), bubble: this.noBubble ? "no bubble" : this.bubbleName === null ? null : `bubble ${this.bubbleName}`,
       account: this.account.length > 0 ? `${this.account} · ${this.model}${this.settings}${this.conversation.antigravity === null ? contextLine(this.status?.contextTokens ?? null, this.model) : ""}` : null, details: [this.conversation.directory], fin };
     const sent = this.busy ? [] : this.queued.map(m => userItem(m.text, `sent-${m.id}`, { cols, open: this.open }));
-    t.show({ kind: "chat", header, items: [...this.cached, ...sent], tail: tail(this.events, this.lastText, cols, this.deps.now(), this.busy, this.waiting),
+    t.show({ kind: "chat", header, items: [...chat.items, ...sent], tail: tail(this.events, chat.lastText, cols, this.deps.now(), this.busy, this.waiting),
       welcome: whaleRows(cols, t.rows - HEADER_ROWS - footer.length), footer, cursor });
   }
 
