@@ -1,30 +1,39 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { z } from "zod";
+import { fail, ok, paths, type Result } from "../../config";
 import { fakeCodexTokens } from "../../test/codex";
+import { tempHome } from "../../test/home";
 import { provider as loadProvider } from "../account";
 import { CLAUDE_BETAS } from "../anthropic";
 import { clearCatalogEfforts, modelCapabilities } from "../model/capabilities";
 import type { CompleteRequest, Provider } from "../provider";
-import { accounts, type ProviderName } from "./accounts";
+import { accounts } from "./accounts";
+import { runAntigravity } from "./antigravity";
+import { loginAntigravityBrowser, logoutAntigravity } from "./antigravity-browser";
+import { checkAntigravityProfile, forgetAntigravityProfile, readAntigravityProfiles, selectAntigravityProfile } from "./antigravity-profiles";
 import { CLAUDE_CLIENT_ID, CLAUDE_TOKEN_URL, claudeCredentials, claudeCredentialsPath, claudeProfiles, importClaudeCode, loginClaude, readClaudeTokens, saveClaudeTokens } from "./claude";
 import { CODEX_CLIENT_ID, CODEX_TOKEN_URL, codexCredentials, codexCredentialsPath, importCodex, loginCodex, readCodexTokens, saveCodexTokens } from "./codex";
-import { parseLogin } from "./login";
+import { parseLogin, type LoginRequest } from "./login";
 import { breakStaleLock, withCredentialLock } from "./oauth";
 
 describe("/login arguments", () => {
-  const accepted: [string[], { provider: ProviderName; profile: string; imported: boolean }][] = [
-    [["anthropic"], { provider: "anthropic", profile: "default", imported: false }],
-    [["codex", "work", "--import"], { provider: "openai", profile: "work", imported: true }],
-    [["claude", "--from-claude-code"], { provider: "anthropic", profile: "default", imported: true }],
+  const accepted: [string[], LoginRequest][] = [
+    [["gemini", "work"], { provider: "gemini", profile: "work" }],
+    [["openai", "work"], { provider: "openai", profile: "work", imported: false }],
+    [["anthropic", "personal"], { provider: "anthropic", profile: "personal", imported: false }],
+    [["openai", "work", "--import"], { provider: "openai", profile: "work", imported: true }],
+    [["anthropic", "work", "--import"], { provider: "anthropic", profile: "work", imported: true }],
   ];
-  const refused: string[][] = [[], ["gemini"], ["openai", "a", "b"], ["openai", "--force"], ["openai", "--import", "--import"]];
+  const refused = [[], ["google", "work"], ["openai"], ["anthropic"],
+    ["gemini"], ["gemini", "work", "--import"], ["antigravity", "work"], ["claude", "work"], ["codex", "work"],
+    ["openai", "--import"], ["anthropic", "work", "--from-claude-code"], ["openai", "a", "b"], ["gemini", "../work"]];
 
-  test.each(accepted)("parseLogin takes a provider (or its alias), an optional profile and one import flag: %p", (args, data) => {
+  test.each(accepted)("parseLogin accepts a named account: %p", (args, data) => {
     expect(parseLogin(args)).toEqual({ ok: true, data });
   });
 
@@ -767,5 +776,274 @@ describe("accounts and the provider they select", () => {
     expect(await refusal("anthropic", { profile: "legacy" })).toContain("not signed in");
     expect((await accounts({ provider: "anthropic", profile: "legacy" })).find((a) => a.id === "anthropic:legacy")).toBeUndefined();
     expect(used).toHaveLength(2);
+  });
+});
+
+describe("Google browser sign-in through agy", () => {
+  let dir: string;
+  beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), "orca-browser-signin-")); });
+  afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
+
+  async function setup(body: string) {
+    await writeFile(join(dir, "agy"), `#!/usr/bin/env bun
+import { join } from "node:path";
+const file = name => join(import.meta.dir, name);
+const send = (id, result) => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+const init = { protocolVersion: 1, authMethods: [{ id: "oauth-personal", name: "Google" }] };
+if (process.argv.slice(2).join(" ") !== "acp") process.exit(16);
+for await (const line of console) {
+  const r = JSON.parse(line);
+  if (r.method === "initialize" && (r.params.protocolVersion !== 1 || Object.keys(r.params.clientCapabilities).length !== 0)) process.exit(17);
+  if (r.method === "authenticate" && r.params.methodId !== "oauth-personal") process.exit(18);
+  ${body}
+}
+`, { mode: 0o700 });
+  }
+
+  async function waitForAuth(): Promise<void> {
+    for (let i = 0; i < 200; i++) {
+      if (await Bun.file(join(dir, "waiting")).exists()) return;
+      await Bun.sleep(10);
+    }
+    throw new Error("test CLI did not receive browser sign-in request");
+  }
+
+  const waitForBrowser = `
+if (r.method === "initialize") send(r.id, init);
+else if (r.method === "authenticate") {
+  await Bun.write(file("waiting"), String(process.pid));
+  while (!await Bun.file(file("approved")).exists()) await Bun.sleep(10);
+  send(r.id, {});
+} else process.exit(19);`;
+
+  test("only Google's matching successful browser callback completes login", async () => {
+    await setup(waitForBrowser);
+    const controller = new AbortController();
+    const result = loginAntigravityBrowser(controller.signal, dir);
+    try {
+      await waitForAuth();
+      expect(await Promise.race([result.then(() => "premature"), Bun.sleep(30).then(() => "waiting")])).toBe("waiting");
+      await Bun.write(join(dir, "approved"), "yes");
+      expect(await result).toEqual({ ok: true, data: null });
+    } finally { controller.abort(); await result; }
+  });
+
+  test("a rejected, missing, or unrelated receipt cannot sign in or reveal private diagnostics", async () => {
+    for (const body of [
+      'send(r.id, { protocolVersion: 1, authMethods: [] });',
+      'send(r.id, { protocolVersion: 1, authMethods: [{ id: "oauth-personal", type: "terminal" }] });',
+      'if (r.method === "initialize") send(r.id, init); else process.exit(0);',
+      'if (r.method === "initialize") send(r.id, init); else send(99, {});',
+      'if (r.method === "initialize") send(r.id, init); else send(r.id, { terms: "private-code" });',
+      'if (r.method === "initialize") send(r.id, init); else console.log(JSON.stringify({ jsonrpc: "2.0", id: r.id, error: { code: -32000, message: "private-code" } }));',
+      'console.log("x".repeat(270000));',
+    ]) {
+      await setup(body);
+      const result = await loginAntigravityBrowser(null, dir);
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.error).not.toContain("private-code");
+    }
+  });
+
+  test("cancelling a browser sign-in ends its CLI and accepts no late approval", async () => {
+    await setup(waitForBrowser);
+    const controller = new AbortController();
+    const result = loginAntigravityBrowser(controller.signal, dir);
+    try {
+      await waitForAuth();
+      const pid = Number(await readFile(join(dir, "waiting"), "utf8"));
+      controller.abort();
+      expect(await result).toEqual({ ok: false, error: "Google sign-in was cancelled." });
+      expect(() => process.kill(pid, 0)).toThrow();
+      expect(await loginAntigravityBrowser(controller.signal, dir)).toEqual(await result);
+    } finally { controller.abort(); await result; }
+  });
+
+  test("Google sign-out requires an advertised capability and its own empty acknowledgement", async () => {
+    const consent = 'send(r.id, { protocolVersion: 1, agentCapabilities: { auth: { logout: {} } } });';
+    const verify = 'if (r.method !== "logout" || Object.keys(r.params).length !== 0) process.exit(19);';
+    await setup(`if (r.method === "initialize") { ${consent} } else { ${verify} send(r.id, {}); }`);
+    expect(await logoutAntigravity(null, dir)).toEqual({ ok: true, data: null });
+    for (const receipt of [
+      'send(99, {});',
+      'send(r.id, "private-token");',
+      'console.log(JSON.stringify({jsonrpc:"2.0",id:r.id,error:{code:-32000,message:"private-token"}}));',
+      'process.exit(0);',
+    ]) {
+      await setup(`if (r.method === "initialize") { ${consent} } else { ${verify} ${receipt} }`);
+      const result = await logoutAntigravity(null, dir);
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.error).not.toContain("private-token");
+    }
+  });
+
+  test("a CLI without the logout capability receives no logout request", async () => {
+    await setup('if (r.method === "initialize") send(r.id, init); else { await Bun.write(file("unexpected"), r.method); send(r.id, {}); }');
+    expect((await logoutAntigravity(null, dir)).ok).toBe(false);
+    expect(await Bun.file(join(dir, "unexpected")).exists()).toBe(false);
+  });
+});
+
+describe("Google sign-in and chat in agy's terminal", () => {
+  let dir: string;
+  const refusal = (result: Result<null>): string => result.ok ? "" : result.error;
+  beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), "orca-gemini-login-")); });
+  afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
+
+  test("sign-in and chat hand the terminal to the installed Antigravity CLI", async () => {
+    const binary = join(dir, "agy");
+    await writeFile(binary, "", { mode: 0o700 });
+    const calls: string[][] = [];
+    const handOver = async (argv: string[]) => { calls.push(argv); return ok(0); };
+    expect(await runAntigravity("login", handOver, dir, null)).toEqual({ ok: true, data: null });
+    expect(await runAntigravity("chat", handOver, dir, null)).toEqual({ ok: true, data: null });
+    expect(calls).toEqual([[binary, "acp", "--login"], [binary]]);
+  });
+
+  test("a missing executable gives installation instructions before taking over the terminal", async () => {
+    const calls: string[][] = [];
+    const handOver = async (argv: string[]) => { calls.push(argv); return ok(0); };
+    for (const path of ["", dir]) {
+      expect(refusal(await runAntigravity("login", handOver, path, null))).toContain("https://antigravity.google/");
+    }
+    expect(calls).toEqual([]);
+  });
+
+  test("sign-in surfaces cancellation, CLI failure and a terminal that cannot start the CLI", async () => {
+    await writeFile(join(dir, "agy"), "", { mode: 0o700 });
+    expect(refusal(await runAntigravity("login", async () => ok(130), dir, null))).toContain("cancelled");
+    expect(refusal(await runAntigravity("chat", async () => ok(1), dir, null))).toContain("code 1");
+    expect(refusal(await runAntigravity("login", async () => { throw new Error("terminal unavailable"); }, dir, null))).toContain("terminal unavailable");
+    expect(refusal(await runAntigravity("chat", async () => fail("no interactive terminal"), dir, null))).toBe("Could not start Gemini chat: no interactive terminal");
+  });
+});
+
+describe("Google subscription accounts", () => {
+  const signIn = (name: string) => selectAntigravityProfile(name, false, async () => ok(null), null);
+  tempHome("google-labels");
+  const file = () => join(paths.runtime, "auth", "antigravity-profiles.json");
+  beforeEach(async () => { await rm(file(), { force: true }); });
+
+  test("missing subscription profiles are empty and invalid names leave the registry absent", async () => {
+    expect(await readAntigravityProfiles()).toEqual({ profiles: [], selected: null });
+    for (const name of ["", "../work", "env"]) expect((await signIn(name)).ok).toBe(false);
+    expect(await Bun.file(file()).exists()).toBe(false);
+  });
+
+  test("concurrent subscription logins preserve every profile and reselect an existing name", async () => {
+    const names = ["work", "personal", "default", "work"];
+    const saved = await Promise.all(names.map(signIn));
+    expect(saved.every(result => result.ok)).toBe(true);
+    expect((await readAntigravityProfiles()).profiles).toEqual(["default", "personal", "work"]);
+    expect((await signIn("personal")).ok).toBe(true);
+    const expected = { profiles: ["default", "personal", "work"], selected: "personal" };
+    expect(await readAntigravityProfiles()).toEqual(expected);
+    expect(await Bun.file(file()).json()).toEqual(expected);
+    expect((await stat(file())).mode & 0o777).toBe(0o600);
+  });
+
+  test("a cancelled native account change clears the active identity and keeps saved accounts available", async () => {
+    await signIn("work");
+    await signIn("personal");
+    const result = await selectAntigravityProfile("work", true, async () => {
+      expect(await readAntigravityProfiles()).toEqual({ profiles: ["personal", "work"], selected: null });
+      return fail("sign-in cancelled");
+    }, null);
+    expect(result).toEqual(fail("sign-in cancelled"));
+    expect((await readAntigravityProfiles()).selected).toBeNull();
+    let calls = 0;
+    const login = async () => { calls++; return ok(null); };
+    expect(await selectAntigravityProfile("personal", true, login, null)).toEqual(ok("personal"));
+    expect(await selectAntigravityProfile("personal", true, login, null)).toEqual(ok("personal"));
+    expect(calls).toBe(1);
+  });
+
+  test("cancellation after the native handover prevents saving the requested identity", async () => {
+    await signIn("work");
+    const abort = new AbortController();
+    const result = await selectAntigravityProfile("personal", false, async () => {
+      abort.abort();
+      return ok(null);
+    }, abort.signal);
+    expect(result).toEqual(fail("Google sign-in was cancelled."));
+    expect(await readAntigravityProfiles()).toEqual({ profiles: ["work"], selected: null });
+  });
+
+  test("overlapping alias switches serialize the native account handoff", async () => {
+    await signIn("old");
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const order: string[] = [];
+    const first = selectAntigravityProfile("first", false, async name => {
+      order.push(name);
+      started.resolve();
+      await release.promise;
+      order.push("first finished");
+      return ok(null);
+    }, null);
+    await started.promise;
+    const second = selectAntigravityProfile("second", false, async name => { order.push(name); return ok(null); }, null);
+    const activeDuringLogin = (await readAntigravityProfiles()).selected;
+    release.resolve();
+    expect(await Promise.all([first, second])).toEqual([ok("first"), ok("second")]);
+    expect(activeDuringLogin).toBeNull();
+    expect(order).toEqual(["first", "first finished", "second"]);
+    expect(await readAntigravityProfiles()).toEqual({ profiles: ["first", "old", "second"], selected: "second" });
+  });
+
+  test("signing out removes only the requested label and calls Google only for the active account", async () => {
+    await signIn("work");
+    await signIn("personal");
+    let calls = 0;
+    const logout = async () => { calls++; return ok(null); };
+    expect(await forgetAntigravityProfile("bad/name", null, logout, null)).toEqual(fail("profile must be 1–64 letters, numbers, dots, underscores or hyphens, start with a letter or number, and not be 'env'."));
+    expect(await forgetAntigravityProfile("missing", null, logout, null)).toEqual(fail("no saved account gemini:missing"));
+    expect(await forgetAntigravityProfile(null, "work", logout, null)).toEqual(ok("removed saved gemini:work"));
+    expect(await checkAntigravityProfile("personal")).toEqual(ok(null));
+    expect(calls).toBe(0);
+    expect(await forgetAntigravityProfile(null, null, logout, null)).toEqual(ok("signed out of gemini:personal"));
+    expect(calls).toBe(1);
+    expect(await readAntigravityProfiles()).toEqual({ profiles: [], selected: null });
+    expect(await checkAntigravityProfile("personal")).toEqual(fail("Sign in with /login gemini personal."));
+  });
+
+  test("a failed native logout preserves saved labels and requires an explicit native retry for an unknown identity", async () => {
+    await signIn("work");
+    await signIn("personal");
+    const failure = await forgetAntigravityProfile("personal", null, async () => fail("native sign-out failed"), null);
+    expect(failure).toEqual(fail("native sign-out failed"));
+    expect(await readAntigravityProfiles()).toEqual({ profiles: ["personal", "work"], selected: null });
+    expect(await checkAntigravityProfile("personal")).toEqual(fail("Select /accounts gemini:personal."));
+    let completed = 0;
+    const logout = async () => { completed++; return ok(null); };
+    expect((await forgetAntigravityProfile("work", null, logout, null)).ok).toBe(false);
+    expect(completed).toBe(0);
+    expect(await forgetAntigravityProfile(null, "personal", logout, null)).toEqual(ok("signed out of gemini:personal"));
+    expect(completed).toBe(1);
+    expect(await readAntigravityProfiles()).toEqual({ profiles: ["work"], selected: null });
+  });
+
+  test("switching known aliases requires native sign-out before a new sign-in", async () => {
+    await signIn("personal");
+    const flags: boolean[] = [];
+    const login = async (_name: string, switching: boolean) => { flags.push(switching); return ok(null); };
+    await selectAntigravityProfile("work", false, login, null);
+    await selectAntigravityProfile("work", false, login, null);
+    await selectAntigravityProfile("personal", true, login, null);
+    expect(flags).toEqual([true, false, true]);
+  });
+
+  test("a damaged subscription registry is reported and preserved", async () => {
+    await mkdir(dirname(file()), { recursive: true });
+    for (const invalid of [
+      "{", JSON.stringify({ profiles: ["work"], selected: "other" }),
+      JSON.stringify({ profiles: ["bad/name"], selected: null }), JSON.stringify({ profiles: ["work", "work"], selected: "work" }),
+    ]) {
+      await writeFile(file(), invalid);
+      await expect(readAntigravityProfiles()).rejects.toThrow("Invalid Google subscription profiles file");
+      const saved = await signIn("work");
+      expect(saved.ok ? "" : saved.error).toContain("Invalid Google subscription profiles file");
+      expect(await readFile(file(), "utf8")).toBe(invalid);
+    }
   });
 });

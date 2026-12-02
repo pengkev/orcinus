@@ -42,7 +42,7 @@ const nativeAuth = z.object({
 });
 
 function claims(token: string): Result<{ exp: unknown; accountId: string }> {
-  const invalid = fail("codex access token has no chatgpt account; run /login openai again.");
+  const invalid = fail("codex access token has no chatgpt account; run /login openai <name> again.");
   const parts = token.split(".");
   const payload = parts[1];
   if (parts.length !== 3 || payload === undefined) return invalid;
@@ -56,11 +56,11 @@ function claims(token: string): Result<{ exp: unknown; accountId: string }> {
 
 function parseTokens(value: unknown): Result<CodexTokens> {
   const data = storedTokens.safeParse(value);
-  if (!data.success) return fail("codex credentials are invalid; run /login openai again.");
+  if (!data.success) return fail("codex credentials are invalid; run /login openai <name> again.");
   const claimed = claims(data.data.accessToken);
   if (!claimed.ok) return claimed;
   const { accountId } = claimed.data;
-  if (data.data.accountId !== undefined && data.data.accountId !== accountId) return fail("codex account does not match its token; run /login openai again.");
+  if (data.data.accountId !== undefined && data.data.accountId !== accountId) return fail("codex account does not match its token; run /login openai <name> again.");
   return ok({ accessToken: data.data.accessToken, refreshToken: data.data.refreshToken, expiresAt: data.data.expiresAt, accountId });
 }
 
@@ -98,7 +98,7 @@ async function requestTokens(body: Record<string, string>, fetcher: Fetch, previ
       signal: AbortSignal.any([AbortSignal.timeout(30_000), ...(signal !== undefined ? [signal] : [])]),
     });
   } catch { return fail(new CredentialError("oauth-connection", "codex oauth request failed or timed out; try again.")); }
-  if (!response.ok) return fail(new CredentialError("oauth-http", `codex oauth failed (http ${response.status}); run /login openai again.`, response.status));
+  if (!response.ok) return fail(new CredentialError("oauth-http", `codex oauth failed (http ${response.status}); run /login openai <name> again.`, response.status));
   const invalid = new CredentialError("oauth-response", "codex oauth returned invalid credentials; try logging in again.");
   const json: unknown = await response.json().catch(() => undefined);
   const data = tokenResponse.safeParse(json);
@@ -128,7 +128,7 @@ export function codexCredentials(profile: string, fetcher: Fetch = fetch) {
 }
 
 async function nativeTokens(authPath: string): Promise<Result<CodexTokens>> {
-  const invalid = fail("no valid codex chatgpt subscription login found; use /login openai.");
+  const invalid = fail("no valid codex chatgpt subscription login found; use /login openai <name>.");
   const json: unknown = await Bun.file(authPath).json().catch(() => undefined);
   const data = nativeAuth.safeParse(json);
   if (!data.success) return invalid;
@@ -146,7 +146,7 @@ async function nativeTokens(authPath: string): Promise<Result<CodexTokens>> {
 export async function importCodex(profile: string, authPath = join(process.env.CODEX_HOME ?? join(homedir(), ".codex"), "auth.json")): Promise<Result<null>> {
   const named = parseProfile(profile);
   if (!named.ok) return named;
-  if (!(await Bun.file(authPath).exists())) return fail("no codex file login found; use /login openai to sign in with chatgpt.");
+  if (!(await Bun.file(authPath).exists())) return fail(`No Codex file login found. Run /login openai ${profile} to sign in with ChatGPT.`);
   const tokens = await nativeTokens(authPath);
   if (!tokens.ok) return tokens;
   await saveCodexTokens(profile, tokens.data);

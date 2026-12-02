@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { main } from "../cli/main";
@@ -20,6 +20,35 @@ import { renderWork } from "./work";
 
 describe("the app", () => {
   const home = tempHome("tui");
+
+  function googleFixture(directory: string) {
+    const savedEnv = { PATH: process.env.PATH, SSH_CONNECTION: process.env.SSH_CONNECTION, SSH_TTY: process.env.SSH_TTY };
+    const catalog = join(directory, "models");
+    const approval = join(directory, "approval");
+    writeFileSync(catalog, "test-high\tGemini High");
+    writeFileSync(join(directory, "agy"), `#!${process.execPath}
+const file = name => Bun.file(import.meta.dir + "/" + name);
+if (process.argv[2] === "models") { console.log(await file("models").text()); process.exit(0); }
+for await (const line of console) {
+  const { id, method } = JSON.parse(line);
+  if (method === "authenticate") {
+    while (!await file("approval").exists()) await Bun.sleep(10);
+  }
+  const result = method === "initialize" ? {
+    protocolVersion: 1, authMethods: [{ id: "oauth-personal" }], agentCapabilities: { auth: { logout: {} } },
+  } : {};
+  console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+}
+`, { mode: 0o700 });
+    process.env.PATH = directory + ":" + (savedEnv.PATH ?? "");
+    delete process.env.SSH_CONNECTION;
+    delete process.env.SSH_TTY;
+    return { catalog, approval, restore() {
+      for (const [key, value] of Object.entries(savedEnv)) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+    } };
+  }
 
   function fakeTerminal() {
     const keys: ((key: Key) => void)[] = [];
@@ -42,7 +71,9 @@ describe("the app", () => {
     };
     const dismiss = async (): Promise<void> => { if ((await shows("bubble for this chat", 300)).includes("bubble for this chat")) await press({ name: "escape" }); };
     const act = async (action: screens.ScreenAction): Promise<void> => { for (const cb of acts) cb(action); await Bun.sleep(20); };
-    return { terminal, press, type, text, shows, act, dismiss, screen: (): screens.Screen | null => state.screen };
+    const header = (): string => state.screen?.kind === "chat" ? state.screen.header?.account ?? "" : "";
+    const command = (line: string) => press({ name: "paste", text: line }, { name: "enter" });
+    return { terminal, press, type, text, shows, act, dismiss, header, command, screen: (): screens.Screen | null => state.screen };
   }
 
   async function app(dir: string) {
@@ -135,19 +166,76 @@ describe("the app", () => {
       const t = await app(home.path());
       await t.type("/login");
       await t.press({ name: "enter" });
-      expect(await t.shows("sign in   (/login")).toMatch(/❯ anthropic/);
+      const choices = await t.shows("sign in   (/login");
+      expect(choices).toMatch(/❯ anthropic/);
+      expect(choices).toContain("openai");
+      expect(choices).toContain("gemini");
       await t.press({ name: "enter" });
+      expect(await t.shows("Account name for anthropic")).toContain("Account name for anthropic");
+      await t.press({ name: "paste", text: "work" }, { name: "enter" });
       const waiting = await t.shows("waiting for login");
       expect(waiting).toContain("http://localhost:53692/login/");
       expect(waiting).toContain("esc cancels");
       await t.press({ name: "escape" });
       expect(await t.shows("login cancelled")).not.toContain("waiting for login");
-      await t.type("/login gemini");
+      await t.type("/login unknown");
       await t.press({ name: "enter" });
-      await t.shows("/login: usage: login anthropic|openai");
+      expect(await t.shows("/login: usage: login")).toContain("/login: usage: login");
       await t.type("/accounts");
       await t.press({ name: "enter" });
       expect(await t.shows("no accounts")).toContain("/accounts: no accounts; login signs in");
+    });
+
+    test("Google sign-in updates the header after confirmation and restores the model across restarts", async () => {
+      const directory = mkdtempSync(join(home.path(), "google-ui-"));
+      const google = googleFixture(directory);
+      let t = await app(directory);
+      try {
+        for (const invalid of ["/login gemini", "/login google work"]) {
+          await t.command(invalid);
+          expect(await t.shows("/login: usage: login")).toContain("<name>");
+        }
+        await t.command("/login gemini work");
+        expect(await t.shows("Waiting for Google sign-in")).toContain("esc cancels");
+        expect(t.header()).not.toContain("gemini:work");
+        await t.press({ name: "escape" });
+        expect(await t.shows("cancelled")).toContain("cancelled");
+
+        await t.command("/login gemini work");
+        writeFileSync(google.approval, "");
+        expect(await t.shows("signed in to Google")).toContain("gemini:work");
+        expect(t.header()).toContain("gemini:work · Gemini default");
+        await t.command("/model");
+        expect(await t.shows("Gemini High")).toContain("❯ ● Gemini default");
+        await t.press({ name: "down" }, { name: "enter" });
+        expect(await t.shows("model test-high")).toContain("model test-high");
+
+        t.app.stop();
+        t = await app(directory);
+        expect(t.header()).toContain("gemini:work · test-high");
+        await t.command("/accounts gemini:work");
+        expect(await t.shows("using gemini:work")).toContain("using gemini:work");
+        t.terminal.handOver = async (argv, cwd) => {
+          expect(argv.slice(1)).toEqual(["--model", "test-high"]);
+          expect(realpathSync(cwd)).toBe(realpathSync(directory));
+          return 0;
+        };
+        await t.command("/gemini");
+        expect(await t.shows("back from Gemini")).toContain("back from Gemini");
+        await t.command("/accounts");
+        expect(await t.shows("gemini:work")).toMatch(/❯ ● gemini:work/);
+        writeFileSync(google.catalog, "new-model\tNew Model");
+        await t.press({ name: "enter" });
+        expect(await t.shows("Switched to Gemini default")).toContain("test-high");
+        expect(t.header()).toContain("gemini:work · Gemini default");
+
+        await t.command("/logout gemini work");
+        expect(await t.shows("signed out")).toContain("gemini:work");
+        expect(t.header()).toContain("(signed out)");
+      } finally {
+        t.app.stop();
+        google.restore();
+      }
     });
 
     test("every runnable slash command and its orca CLI command call the same table entry with the same arguments", async () => {
@@ -160,8 +248,9 @@ describe("the app", () => {
       try {
         for (const c of COMMANDS.filter(x => x.run !== null && x.name !== "kill")) {
           process.stdout.write = (): boolean => true;
-          try { expect(await main([c.name, "arg", "--conversation", id])).toBe(0); } finally { process.stdout.write = write; }
-          await t.type(`/${c.name} arg`);
+          const args = c.args.length > 0 ? ["arg"] : [];
+          try { expect(await main([c.name, ...args, "--conversation", id])).toBe(0); } finally { process.stdout.write = write; }
+          await t.type(["/" + c.name, ...args].join(" "));
           await t.press({ name: "enter" });
           await t.shows(`ran ${c.name}`);
         }
@@ -171,8 +260,8 @@ describe("the app", () => {
         await t.press({ name: "enter" });
         await Bun.sleep(100);
       } finally { for (const c of COMMANDS) c.run = saved.get(c.name) ?? null; }
-      const runnable = COMMANDS.filter(c => c.run !== null && c.name !== "kill").map(c => c.name);
-      expect(calls).toEqual([...runnable.flatMap(name => [`${name} arg chat`, `${name} arg chat`]), "kill  chat", "kill  chat"]);
+      const runnable = COMMANDS.filter(c => c.run !== null && c.name !== "kill").map(c => `${c.name} ${c.args.length > 0 ? "arg" : ""} chat`);
+      expect(calls).toEqual([...runnable.flatMap(call => [call, call]), "kill  chat", "kill  chat"]);
       expect(t.app["quitting"]).toBe(true);
     });
 
