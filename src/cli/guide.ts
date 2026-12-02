@@ -48,7 +48,10 @@ const GUIDANCE = `How to use it as an agent:
   clear-chat, msg, rename, bubble, bubble merge, trust/untrust, plugin enable/disable/inherit/update/new, plugin config
   --set/--unset, mcp login/logout. A running TUI shows a changed model, effort or account within a few seconds.
 - Never without an explicit request, and never on your own conversation: delete, bubble remove, daemon stop, kill, clean (without --preview),
-  pull, login. They end agents, remove data, replace the binary or open a browser sign-in.
+  pull, login, logout. They end agents, remove data, replace the binary or change sign-in.
+- orca login gemini [name] saves the subscription profile as gemini:<name> after Google sign-in. orca accounts
+  lists it and orca accounts gemini:<name> selects it for the current chat. orca model lists its available models.
+  The Antigravity agent handles these chat turns with its own tools and history.
 - Do not start the TUI (orca or orca start): it needs the user's terminal. orca -p runs a headless task and may
   spend model usage; use it only when asked.
 - Writing a plugin: load the orca-plugin skill.`;

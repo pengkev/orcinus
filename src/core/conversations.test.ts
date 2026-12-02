@@ -24,7 +24,7 @@ describe("conversation records", () => {
     await mkdir(paths.conversation(id), { recursive: true });
     await Bun.write(paths.meta(id), JSON.stringify({ id, name: "old", directory: "/work/old", bubble: null, model: null, createdAt: "2026-11-22T23:15:58.179Z" }));
     const read = await readConversation(id);
-    expect(read).toEqual({ id, name: "old", directory: "/work/old", bubble: null, noBubble: false, model: null, effort: null, fast: false, createdAt: "2026-11-22T23:15:58.179Z" });
+    expect(read).toEqual({ id, name: "old", directory: "/work/old", bubble: null, noBubble: false, model: null, antigravity: null, effort: null, fast: false, createdAt: "2026-11-22T23:15:58.179Z" });
     expect((await listConversations()).map(c => c.id)).toContain(id);
   });
 });

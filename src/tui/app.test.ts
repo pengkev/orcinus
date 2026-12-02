@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { readAntigravityProfiles } from "../api/auth/antigravity-profiles";
 import { main } from "../cli/main";
 import { loadConfig, saveConfig } from "../config";
 import { ensureBubble, readBubble } from "../core/bubbles";
@@ -20,6 +21,52 @@ import { renderWork } from "./work";
 
 describe("the app", () => {
   const home = tempHome("tui");
+
+  function geminiFixture(bin: string) {
+    const binary = join(bin, "agy");
+    const mode = join(bin, "callback");
+    const calls = join(bin, "calls");
+    const catalog = join(bin, "models");
+    const before = { connection: process.env.SSH_CONNECTION, tty: process.env.SSH_TTY };
+    delete process.env.SSH_CONNECTION;
+    delete process.env.SSH_TTY;
+    writeFileSync(calls, "");
+    writeFileSync(mode, "accept");
+    writeFileSync(catalog, "test-low\tTest Model (Low)\ntest-high\tTest Model (High)");
+    writeFileSync(binary, `#!${process.execPath}
+import { appendFileSync, readFileSync } from "node:fs";
+const [action, flag] = process.argv.slice(2);
+if (action === "models") { console.log(readFileSync(${JSON.stringify(catalog)}, "utf8")); process.exit(0); }
+if (action !== "acp" || flag === "--login") process.exit(0);
+for await (const line of console) {
+  const { id, method, params } = JSON.parse(line);
+  const reply = result => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+  if (method === "initialize") reply({protocolVersion: 1, agentCapabilities: { auth: { logout: {} } }, authMethods: [{ id: "oauth-personal", name: "Google" }]});
+  else if (method === "logout" && Object.keys(params).length === 0) {
+    appendFileSync(${JSON.stringify(calls)}, "logout\\n");
+    reply({});
+  }
+  else if (method === "authenticate" && params.methodId === "oauth-personal") {
+    appendFileSync(${JSON.stringify(calls)}, "auth\\n");
+    while (readFileSync(${JSON.stringify(mode)}, "utf8") === "wait") await Bun.sleep(10);
+    if (readFileSync(${JSON.stringify(mode)}, "utf8") === "deny")
+      console.log(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32000, message: "synthetic denial" } }));
+    else reply({});
+  } else process.exit(1);
+}`, { mode: 0o700 });
+    const count = async (method = "auth") => (await Bun.file(calls).text()).split("\n").filter(call => call === method).length;
+    return { binary, catalog, count, hold: () => writeFileSync(mode, "wait"), deny: () => writeFileSync(mode, "deny"), release: () => writeFileSync(mode, "accept"),
+      async waitFor(counted: number) {
+        for (let i = 0; i < 100 && await count() < counted; i++) await Bun.sleep(20);
+        expect(await count()).toBe(counted);
+      },
+      restore() {
+        writeFileSync(mode, "accept");
+        if (before.connection === undefined) delete process.env.SSH_CONNECTION; else process.env.SSH_CONNECTION = before.connection;
+        if (before.tty === undefined) delete process.env.SSH_TTY; else process.env.SSH_TTY = before.tty;
+      },
+    };
+  }
 
   function fakeTerminal() {
     const keys: ((key: Key) => void)[] = [];
@@ -42,7 +89,8 @@ describe("the app", () => {
     };
     const dismiss = async (): Promise<void> => { if ((await shows("bubble for this chat", 300)).includes("bubble for this chat")) await press({ name: "escape" }); };
     const act = async (action: screens.ScreenAction): Promise<void> => { for (const cb of acts) cb(action); await Bun.sleep(20); };
-    return { terminal, press, type, text, shows, act, dismiss, screen: (): screens.Screen | null => state.screen };
+    const header = (): string => state.screen?.kind === "chat" ? state.screen.header?.account ?? "" : "";
+    return { terminal, press, type, text, shows, act, dismiss, header, screen: (): screens.Screen | null => state.screen };
   }
 
   async function app(dir: string) {
@@ -50,11 +98,12 @@ describe("the app", () => {
     const started: string[] = [];
     const stopped: string[] = [];
     const exits: number[] = [];
-    const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, ensureDaemon: async c => { started.push(c); return { ok: true, data: 0 }; }, clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {},
+    const openedUrls: string[] = [];
+    const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, ensureDaemon: async c => { started.push(c); return { ok: true, data: 0 }; }, clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async url => { openedUrls.push(url); return { ok: true, data: null }; }, open: async () => {},
       stopAgents: async c => { stopped.push(c); return []; }, exit: code => { exits.push(code); } });
     await a.start();
     await t.dismiss();
-    return { ...t, app: a, started, stopped, exits };
+    return { ...t, app: a, started, stopped, exits, openedUrls };
   }
 
   describe("tui", () => {
@@ -135,19 +184,222 @@ describe("the app", () => {
       const t = await app(home.path());
       await t.type("/login");
       await t.press({ name: "enter" });
-      expect(await t.shows("sign in   (/login")).toMatch(/❯ anthropic/);
+      const choices = await t.shows("sign in   (/login");
+      expect(choices).toMatch(/❯ anthropic/);
+      expect(choices).toContain("gemini");
       await t.press({ name: "enter" });
       const waiting = await t.shows("waiting for login");
       expect(waiting).toContain("http://localhost:53692/login/");
       expect(waiting).toContain("esc cancels");
       await t.press({ name: "escape" });
       expect(await t.shows("login cancelled")).not.toContain("waiting for login");
-      await t.type("/login gemini");
+      await t.type("/login unknown");
       await t.press({ name: "enter" });
-      await t.shows("/login: usage: login anthropic|openai");
+      expect(await t.shows("/login: usage: login")).toContain("/login: usage: login");
       await t.type("/accounts");
       await t.press({ name: "enter" });
       expect(await t.shows("no accounts")).toContain("/accounts: no accounts; login signs in");
+    });
+
+    test("Gemini login updates the header, and the model picker saves a model from the signed-in account", async () => {
+      const bin = mkdtempSync(join(home.path(), "gemini-bin-"));
+      const project = mkdtempSync(join(home.path(), "gemini-project-"));
+      const google = geminiFixture(bin);
+      const t = await app(project);
+      const command = (text: string) => t.press({ name: "paste", text }, { name: "enter" });
+      const id = t.app.conversationId();
+      const originalConfig = await loadConfig();
+      const previousPath = process.env.PATH;
+      const runs: { argv: string[]; cwd: string }[] = [];
+      let reopened: App | null = null;
+      t.terminal.handOver = async (argv, cwd) => {
+        runs.push({ argv: [basename(argv[0] ?? ""), ...argv.slice(1)], cwd });
+        return await Bun.spawn(argv, { cwd, stdin: "ignore", stdout: "ignore", stderr: "ignore" }).exited;
+      };
+      try {
+        process.env.PATH = bin + ":" + (previousPath ?? "");
+        google.hold();
+        await command("/login gemini work");
+        await google.waitFor(1);
+        expect((await readConversation(id))?.antigravity).toBeNull();
+        expect(t.header()).not.toContain("gemini:work");
+        google.release();
+        expect(await t.shows("signed in to Gemini")).toContain("signed in to Gemini");
+        expect(t.openedUrls).toEqual([]);
+        expect(await readAntigravityProfiles()).toEqual({ profiles: ["work"], selected: "work" });
+        expect(t.header()).toContain("gemini:work · Antigravity default");
+        await command("/model");
+        const menu = await t.shows("Test Model (High)");
+        expect(menu).toContain("❯ ● Antigravity default");
+        expect(menu).toContain("Test Model (Low)");
+        await t.press({ name: "down" }, { name: "down" }, { name: "enter" });
+        expect(await t.shows("model test-high from the next request")).toContain("model test-high from the next request");
+        expect(t.header()).toContain("gemini:work · test-high");
+        expect((await readConversation(id))?.antigravity).toEqual({ profile: "work", model: "test-high" });
+        process.env.SSH_CONNECTION = "fixture";
+        await command("/login gemini");
+        expect(await t.shows("signed in to Gemini")).toContain("signed in to Gemini");
+        expect(t.header()).toContain("gemini:work · test-high");
+        await command("/antigravity");
+        expect(await t.shows("back from Gemini")).toContain("back from Gemini");
+        expect(runs.map(run => run.argv)).toEqual([["agy", "acp", "--login"], ["agy", "--model", "test-high"]]);
+        expect(realpathSync(runs[1]?.cwd ?? "")).toBe(realpathSync(project));
+        await command("/antigravity --unexpected");
+        expect(await t.shows("takes no arguments")).toContain("/antigravity takes no arguments");
+        expect(runs.length).toBe(2);
+        t.app.stop();
+
+        const again = await app(project);
+        reopened = again.app;
+        expect(reopened.conversationId()).toBe(id);
+        expect(again.header()).toContain("gemini:work · test-high");
+        const retry = (text: string) => again.press({ name: "paste", text }, { name: "enter" });
+        await retry("/model");
+        expect(await again.shows("❯ ● Test Model (High)")).toContain("❯ ● Test Model (High)");
+        await again.press({ name: "escape" });
+        await retry("/model nonexistent");
+        expect(await again.shows("unknown model")).toContain("unknown model for gemini:work");
+        writeFileSync(google.binary, "#!/bin/sh\nexit 1\n");
+        await retry("/model test-low");
+        expect(await again.shows("could not list models")).toContain("could not list models");
+        expect(again.header()).toContain("gemini:work · test-high");
+        expect((await readConversation(id))?.antigravity).toEqual({ profile: "work", model: "test-high" });
+        await retry("/accounts gemini:work");
+        expect(await again.shows("Could not verify test-high")).toContain("Could not verify test-high");
+        expect(again.header()).toContain("gemini:work · test-high");
+        await retry("/model default");
+        expect(await again.shows("model default from the next request")).toContain("model default from the next request");
+        expect(again.header()).toContain("gemini:work · Antigravity default");
+        expect(await loadConfig()).toEqual(originalConfig);
+      } finally {
+        if (previousPath === undefined) delete process.env.PATH;
+        else process.env.PATH = previousPath;
+        t.app.stop();
+        reopened?.stop();
+        google.restore();
+      }
+    });
+
+    test("Gemini sign-in replaces a model missing from the signed-in catalog with the provider default and preserves the chat", async () => {
+      const bin = mkdtempSync(join(home.path(), "gemini-bin-"));
+      const google = geminiFixture(bin);
+      const project = mkdtempSync(join(home.path(), "gemini-project-"));
+      const t = await app(project);
+      const command = (text: string) => t.press({ name: "paste", text }, { name: "enter" });
+      const previousPath = process.env.PATH;
+      try {
+        process.env.PATH = bin + ":" + (previousPath ?? "");
+        await command("/login gemini work");
+        expect(await t.shows("signed in to Gemini")).toContain("signed in to Gemini");
+        await command("/model test-high");
+        expect(await t.shows("model test-high from the next request")).toContain("model test-high from the next request");
+        const previous = await readConversation(t.app.conversationId());
+        if (previous === null) throw new Error("missing test chat");
+        writeFileSync(google.catalog, "new-model\tNew model");
+        await command("/login gemini work");
+        expect(await t.shows("Switched to Antigravity default")).toContain("Switched to Antigravity default");
+        expect(t.header()).toContain("gemini:work · Antigravity default");
+        expect(await readConversation(t.app.conversationId())).toEqual({ ...previous, antigravity: { profile: "work", model: null } });
+      } finally {
+        if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath;
+        t.app.stop();
+        google.restore();
+      }
+    });
+
+    test("Gemini choices persist across restarts and switch after Google confirms sign-in", async () => {
+      const previousHome = process.env.ORCA_HOME;
+      const previousPath = process.env.PATH;
+      const directory = mkdtempSync(join(home.path(), "gemini-accounts-"));
+      const bin = mkdtempSync(join(directory, "bin-"));
+      const google = geminiFixture(bin);
+      process.env.ORCA_HOME = mkdtempSync(join(directory, "home-"));
+      process.env.PATH = bin + ":" + (previousPath ?? "");
+      let open: App | null = null;
+      try {
+        await saveConfig({ openaiAccount: "codex-work" });
+        const config = await loadConfig();
+        const first = await app(directory);
+        open = first.app;
+        const id = open.conversationId();
+        await first.press({ name: "paste", text: "/login gemini" }, { name: "enter" });
+        expect(await first.shows("signed in to Gemini")).toContain("signed in to Gemini");
+        expect(await readAntigravityProfiles()).toEqual({ profiles: ["default"], selected: "default" });
+        await first.press({ name: "paste", text: "/login gemini work" }, { name: "enter" });
+        expect(await first.shows("saved gemini:work")).toContain("saved gemini:work");
+        open.stop();
+
+        const sibling = await app(mkdtempSync(join(directory, "other-chat-")));
+        open = sibling.app;
+        const siblingId = open.conversationId();
+        expect(sibling.header()).not.toContain("gemini:");
+        const handovers: string[][] = [];
+        sibling.terminal.handOver = async argv => { handovers.push(argv); return 1; };
+        await sibling.press({ name: "paste", text: "/accounts gemini:work" }, { name: "enter" });
+        expect(await sibling.shows("using gemini:work")).toContain("using gemini:work");
+        expect(sibling.header()).toContain("gemini:work · Antigravity default");
+        expect(handovers).toEqual([]);
+        open.stop();
+
+        const reopened = await app(directory);
+        open = reopened.app;
+        const command = (text: string) => reopened.press({ name: "paste", text }, { name: "enter" });
+        expect(await google.count()).toBe(2);
+        await command("/accounts");
+        const choices = await reopened.shows("signed in to Antigravity");
+        expect(choices).toMatch(/❯ ● gemini:work[^\n]*signed in to Antigravity/);
+        expect(choices).toContain("gemini:default");
+        await reopened.press({ name: "escape" });
+
+        google.hold();
+        await command("/accounts");
+        expect(await reopened.shows("gemini:default")).toContain("gemini:default");
+        await reopened.press({ name: "up" }, { name: "enter" });
+        await google.waitFor(3);
+        const logouts = await google.count("logout");
+        await command("/logout gemini work");
+        expect(await google.count("logout")).toBe(logouts);
+        await command("/clear-chat");
+        await reopened.press({ name: "escape" });
+        expect(await reopened.shows("cancelled")).toContain("cancelled");
+        expect(await readAntigravityProfiles()).toEqual({ profiles: ["default", "work"], selected: null });
+        expect((await readConversation(id))?.antigravity?.profile).toBe("work");
+        google.deny();
+        await command("/accounts gemini:default");
+        expect(await reopened.shows("could not confirm Google sign-in")).toContain("could not confirm Google sign-in");
+        expect((await readAntigravityProfiles()).selected).toBeNull();
+        expect((await readConversation(id))?.antigravity?.profile).toBe("work");
+        google.release();
+
+        await command("/accounts gemini:default");
+        expect(await reopened.shows("using gemini:default")).toContain("using gemini:default");
+        expect(reopened.text()).not.toContain("y yes");
+        expect((await readAntigravityProfiles()).selected).toBe("default");
+        await command("/accounts gemini:default");
+        expect(await google.count()).toBe(5);
+        expect(reopened.app.conversationId()).toBe(id);
+        expect(reopened.header()).toContain("gemini:default");
+        expect((await readConversation(id))?.antigravity?.profile).toBe("default");
+        expect((await readConversation(siblingId))?.antigravity?.profile).toBe("work");
+
+        const beforeLogout = await google.count("logout");
+        await command("/logout gemini work");
+        expect(await reopened.shows("removed saved gemini:work")).toContain("removed saved gemini:work");
+        expect(await google.count("logout")).toBe(beforeLogout);
+        expect(await readAntigravityProfiles()).toEqual({ profiles: ["default"], selected: "default" });
+        await command("/logout gemini");
+        expect(await reopened.shows("signed out of gemini:default")).toContain("signed out of gemini:default");
+        expect(await google.count("logout")).toBe(beforeLogout + 1);
+        expect(await readAntigravityProfiles()).toEqual({ profiles: [], selected: null });
+        expect((await readConversation(id))?.antigravity?.profile).toBe("default");
+        expect(reopened.header()).toContain("(signed out)");
+        expect(await loadConfig()).toEqual(config);
+      } finally {
+        open?.stop();
+        if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath;
+        if (previousHome === undefined) delete process.env.ORCA_HOME; else process.env.ORCA_HOME = previousHome;
+        google.restore();
+      }
     });
 
     test("every runnable slash command and its orca CLI command call the same table entry with the same arguments", async () => {
@@ -160,8 +412,9 @@ describe("the app", () => {
       try {
         for (const c of COMMANDS.filter(x => x.run !== null && x.name !== "kill")) {
           process.stdout.write = (): boolean => true;
-          try { expect(await main([c.name, "arg", "--conversation", id])).toBe(0); } finally { process.stdout.write = write; }
-          await t.type(`/${c.name} arg`);
+          const args = c.args.length > 0 ? ["arg"] : [];
+          try { expect(await main([c.name, ...args, "--conversation", id])).toBe(0); } finally { process.stdout.write = write; }
+          await t.type(["/" + c.name, ...args].join(" "));
           await t.press({ name: "enter" });
           await t.shows(`ran ${c.name}`);
         }
@@ -171,8 +424,8 @@ describe("the app", () => {
         await t.press({ name: "enter" });
         await Bun.sleep(100);
       } finally { for (const c of COMMANDS) c.run = saved.get(c.name) ?? null; }
-      const runnable = COMMANDS.filter(c => c.run !== null && c.name !== "kill").map(c => c.name);
-      expect(calls).toEqual([...runnable.flatMap(name => [`${name} arg chat`, `${name} arg chat`]), "kill  chat", "kill  chat"]);
+      const runnable = COMMANDS.filter(c => c.run !== null && c.name !== "kill").map(c => `${c.name} ${c.args.length > 0 ? "arg" : ""} chat`);
+      expect(calls).toEqual([...runnable.flatMap(call => [call, call]), "kill  chat", "kill  chat"]);
       expect(t.app["quitting"]).toBe(true);
     });
 

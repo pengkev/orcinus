@@ -10,19 +10,23 @@ import { provider as loadProvider } from "../account";
 import { CLAUDE_BETAS } from "../anthropic";
 import { clearCatalogEfforts, modelCapabilities } from "../model/capabilities";
 import type { CompleteRequest, Provider } from "../provider";
-import { accounts, type ProviderName } from "./accounts";
+import { accounts } from "./accounts";
 import { CLAUDE_CLIENT_ID, CLAUDE_TOKEN_URL, claudeCredentials, claudeCredentialsPath, claudeProfiles, importClaudeCode, loginClaude, readClaudeTokens, saveClaudeTokens } from "./claude";
 import { CODEX_CLIENT_ID, CODEX_TOKEN_URL, codexCredentials, codexCredentialsPath, importCodex, loginCodex, readCodexTokens, saveCodexTokens } from "./codex";
-import { parseLogin } from "./login";
+import { parseLogin, type LoginRequest } from "./login";
 import { breakStaleLock, withCredentialLock } from "./oauth";
 
 describe("/login arguments", () => {
-  const accepted: [string[], { provider: ProviderName; profile: string; imported: boolean }][] = [
+  const accepted: [string[], LoginRequest][] = [
+    [["gemini"], { provider: "antigravity", name: null }],
+    [["gemini", "work"], { provider: "antigravity", name: "work" }],
+    [["antigravity"], { provider: "antigravity", name: null }],
+    [["antigravity", "work"], { provider: "antigravity", name: "work" }],
     [["anthropic"], { provider: "anthropic", profile: "default", imported: false }],
     [["codex", "work", "--import"], { provider: "openai", profile: "work", imported: true }],
     [["claude", "--from-claude-code"], { provider: "anthropic", profile: "default", imported: true }],
   ];
-  const refused: string[][] = [[], ["gemini"], ["openai", "a", "b"], ["openai", "--force"], ["openai", "--import", "--import"]];
+  const refused: string[][] = [[], ["google"], ["unknown"], ["antigravity", "--import"], ["gemini", "--force"], ["gemini", "--import"], ["gemini", "work", "personal"], ["antigravity", "../work"], ["openai", "a", "b"], ["openai", "--force"], ["openai", "--import", "--import"]];
 
   test.each(accepted)("parseLogin takes a provider (or its alias), an optional profile and one import flag: %p", (args, data) => {
     expect(parseLogin(args)).toEqual({ ok: true, data });

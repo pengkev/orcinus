@@ -31,7 +31,10 @@ export async function runHeadless(options: HeadlessOptions): Promise<number> {
   const existing = options.conversation === null ? null : await readConversation(options.conversation);
   if (options.conversation !== null && existing === null) { options.out(`no conversation ${options.conversation}\n`); return 1; }
   const conversation = existing ?? await createConversation(options.cwd, "headless");
-  if (options.model !== null && conversation.model !== options.model) await saveConversation({ ...conversation, model: options.model });
+  if (conversation.antigravity !== null && options.bundle !== "orchestrator") {
+    options.out("Gemini subscription chats use Antigravity's own agent. Choose an Orca-managed account to run an Orca worker bundle.\n");
+    return 1;
+  }
   await mkdir(paths.daemon(conversation.id), { recursive: true });
   const release = await tryStorageLock(lockPath(conversation.id), conversation.id);
   if (release === null) { options.out(`conversation ${conversation.id} is held by a running daemon\n`); return 70; }
@@ -46,10 +49,12 @@ export async function runHeadless(options: HeadlessOptions): Promise<number> {
   let rolling: RollingCompactor | null = null;
   let answer = "", status: "done" | "cancelled" | "failed" = "done", error: string | null = null;
   try {
+    if (options.model !== null && conversation.antigravity === null && conversation.model !== options.model)
+      await saveConversation({ ...conversation, model: options.model });
     const agent = options.bundle === "orchestrator" ? "orchestrator" : `${options.bundle}-headless`;
     await put(conversation.id, agent, "user", options.prompt, { images: [], delivery: "steer" });
     for (;;) {
-      if ((await pending(conversation.id, agent)).length > 0) {
+      if ((await pending(conversation.id, agent, true)).length > 0) {
         idle.close();
         const opened = await openSession({ conversation: conversation.id, agent, bundle: options.bundle, branch: null, cwd: options.cwd, fresh: false, requireInput: true,
           emit, signal: abort.signal, runtime: runtimeFor(conversation.id, agent, async () => options.yes), compactRequested: () => false,
@@ -70,10 +75,15 @@ export async function runHeadless(options: HeadlessOptions): Promise<number> {
         await put(conversation.id, "orchestrator", run.agent, `[agent-exit] ${run.agent} stopped unexpectedly (log: ${run.log})`, { images: [], delivery: "steer" });
       }
       const waiting = runs.filter(live).map(run => run.agent);
-      if (waiting.length === 0 && (await pending(conversation.id, agent)).length === 0) break;
+      if (waiting.length === 0 && (await pending(conversation.id, agent, true)).length === 0) break;
       if (waiting.length > 0) idle.observe("wait-worker", waiting.join(", "));
       if (abort.signal.aborted) { status = "cancelled"; break; }
       await Bun.sleep(IDLE_POLL_MS);
+    }
+    if (status === "done" && options.model !== null && conversation.antigravity !== null && agent === "orchestrator") {
+      const current = await readConversation(conversation.id);
+      if (current !== null && current.antigravity?.profile === conversation.antigravity.profile)
+        await saveConversation({ ...current, antigravity: { ...current.antigravity, model: options.model === "default" ? null : options.model } });
     }
   } catch (cause) {
     status = abort.signal.aborted ? "cancelled" : "failed";

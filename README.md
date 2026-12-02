@@ -24,6 +24,18 @@ orca login anthropic
 orca login openai
 ```
 
+**Gemini with a Google subscription.** Install Google’s Antigravity CLI (`agy`), then run `/login gemini personal`
+inside an Orca chat. Choose your Google account in the browser. Once Google confirms sign-in, the chat header shows
+`gemini:personal`. Run `/model` to see the models Google offers for that sign-in. Over SSH, follow the sign-in
+instructions in the terminal. [Install Antigravity](https://antigravity.google/docs/install/)
+
+Orca saves names like `personal` and `work` as local labels. Antigravity keeps one Google account signed in per OS
+user. Use `/accounts gemini:work` to switch to a saved label and choose its Google account when prompted.
+`/logout gemini personal` forgets that label and signs it out if active. Your Orca chat transcript is preserved.
+
+Gemini handles text turns in the project folder using Antigravity’s own tools and conversation history. If Google
+requests account verification, open `/antigravity`, follow Google’s verification link, then resend your message.
+
 ## Then
 
 Run `orca` in a project folder and ask it anything, including how to use orca itself. It has a skill with every orca command, so it can help you from there.

@@ -24,6 +24,13 @@ export function cliContext(given: string | null, cwd: string, out: Out): Command
     stopAgents,
     write: text => { out(`${text}\n`); },
     openBrowser: async url => { Bun.spawn(process.platform === "darwin" ? ["open", url] : ["xdg-open", url], { stdout: "ignore", stderr: "ignore" }); },
+    handOver: async argv => {
+      if (process.stdin.isTTY !== true || process.stdout.isTTY !== true) throw new Error("Gemini needs an interactive terminal; run this command from your terminal");
+      const target = given ?? process.env.ORCA_CONVERSATION ?? null;
+      const conversation = target === null ? null : await readConversation(target);
+      if (target !== null && conversation === null) throw new Error(`no conversation ${target}`);
+      return await Bun.spawn(argv, { cwd: conversation?.directory ?? cwd, stdin: "inherit", stdout: "inherit", stderr: "inherit" }).exited;
+    },
     signal: null,
   };
 }
@@ -49,10 +56,26 @@ export async function runCommand(c: CoreCommand, args: string[], out: Out, err: 
     const listed = await c.ask.choices(ctx);
     if (!listed.ok) { err(`orca: ${listed.error}\n`); return 1; }
     out(`${listed.data.title.split("   ")[0] ?? c.name}; orca ${c.name} ${c.args} sets one:\n`);
-    for (const choice of listed.data.choices) out(`${choice.current ? "*" : " "} ${choice.value}${choice.detail.length > 0 ? `  ${choice.detail}` : ""}\n`);
+    for (const choice of listed.data.choices) {
+      const description = choice.detail === choice.value ? choice.label : choice.detail;
+      out(`${choice.current ? "*" : " "} ${choice.value}${description.length > 0 && description !== choice.value ? `  ${description}` : ""}\n`);
+    }
     return 0;
   }
-  const done = await run(positional, ctx);
+  const googleAuth = (c.name === "login" || c.name === "logout") && (positional[0] === "gemini" || positional[0] === "antigravity")
+    || c.name === "accounts" && positional[0]?.startsWith("gemini:") === true;
+  const controller = new AbortController();
+  const cancel = (): void => { controller.abort(); };
+  if (googleAuth) {
+    process.once("SIGINT", cancel);
+    process.once("SIGTERM", cancel);
+  }
+  const done = await run(positional, googleAuth ? { ...ctx, signal: controller.signal } : ctx).finally(() => {
+    if (googleAuth) {
+      process.off("SIGINT", cancel);
+      process.off("SIGTERM", cancel);
+    }
+  });
   if (!done.ok) { err(`orca: ${done.error}\n`); return 1; }
   out(`${done.data}\n`);
   return 0;

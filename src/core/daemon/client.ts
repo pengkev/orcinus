@@ -5,9 +5,31 @@ import { put, withdraw } from "../inbox";
 import { launch, selectedRunner } from "../runner/runtime";
 import { newRun, readRun, writeRun } from "../runner/runs";
 import type { Delivery, Message } from "../types";
-import { daemonPid, readStatus, request } from "./channel";
+import { ANTIGRAVITY_REVISION, daemonPid, readStatus, request } from "./channel";
 
 export const STOP_WAIT_MS = 10_000;
+
+export async function checkAntigravityDaemon(conversation: string, selecting = true): Promise<Result<null>> {
+  let retiring: string | null = null;
+  const deadline = Date.now() + STOP_WAIT_MS;
+  while (Date.now() < deadline) {
+    const running = await daemonPid(conversation);
+    if (running === null) return ok(null);
+    const status = await readStatus(conversation);
+    if (status === null || status.pid !== running)
+      return fail("Another Orca process holds this conversation. Wait for it to finish starting or exit, then try again.");
+    if (retiring !== status.run) {
+      if (status.state === "stopped") return fail("This chat is stopping. Try again in a moment.");
+      if (selecting && status.state === "turn") return fail("Wait for this chat’s current turn to finish before switching to Gemini.");
+      if (status.antigravity && status.antigravityRevision >= ANTIGRAVITY_REVISION) return ok(null);
+      if (status.state === "turn") return fail("This chat is finishing a turn in an older Orca process. Send your message again when it finishes.");
+      await request(conversation, "stop", status.run);
+      retiring = status.run;
+    }
+    await Bun.sleep(100);
+  }
+  return fail("The older Orca process is still finishing. Try again after it exits.");
+}
 
 export async function ensureDaemon(conversation: string, model: string | null): Promise<Result<number>> {
   const running = await daemonPid(conversation);
@@ -29,6 +51,11 @@ export async function ensureDaemon(conversation: string, model: string | null): 
 }
 
 export async function say(conversation: string, text: string, images: string[], delivery: Delivery): Promise<Message> {
+  const meta = await readConversation(conversation);
+  if (meta !== null && meta.antigravity !== null) {
+    const ready = await checkAntigravityDaemon(conversation, false);
+    if (!ready.ok) throw new Error(ready.error);
+  }
   return put(conversation, "orchestrator", "user", text, { images, delivery });
 }
 

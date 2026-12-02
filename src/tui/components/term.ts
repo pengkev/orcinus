@@ -24,6 +24,6 @@ export type Terminal = {
   copyOsc52?(text: string): boolean;
   signal(sequence: string): boolean;
   answersStatus(): boolean;
-  handOver(argv: string[]): Promise<number>;
+  handOver(argv: string[], directory: string): Promise<number>;
   released?: Promise<void>;
 };
