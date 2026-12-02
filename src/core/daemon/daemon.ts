@@ -123,7 +123,7 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
       lastArchive = Date.now();
       void archiveDue(conversation, Date.now(), true).catch((error: unknown) => { options.log(`archive: ${String(error)}\n`); }).finally(() => { archiving = false; });
     }
-    if (await readConversation(conversation) === null || await deleting(conversation)) { stopping = true; return; }
+    if (await readConversation(conversation) === null) { stopping = true; return; }
     await exitWatchdog(conversation).catch((error: unknown) => { options.log(`watchdog: ${String(error)}\n`); });
     await pluginSwitches(conversation).catch((error: unknown) => { options.log(`plugins: ${String(error)}\n`); });
     await drainUser(conversation, transcript, userSeen).catch(() => {});
