@@ -188,7 +188,7 @@ export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> 
       if (turn.stop === "tool_use") {
         limits = 0;
         const results = await scheduleTools(calls, dispatch.parallel, async (call): Promise<ToolResultBlockParam> => {
-          const result = await dispatch.run(call, model);
+          const result = await dispatch.run(call, model, setup.signal);
           return { type: "tool_result", tool_use_id: call.id, content: result.content, ...(result.ok ? {} : { is_error: true }) };
         }, setup.concurrency);
         setup.signal.throwIfAborted();

@@ -18,12 +18,12 @@ export type ToolDispatchSetup = Omit<ToolContext, keyof ToolModel | "callId" | "
 
 export function createToolDispatch(setup: ToolDispatchSetup): {
   parallel: (call: ToolCall) => boolean;
-  run: (call: ToolCall, model: ToolModel, signal?: AbortSignal) => Promise<Outcome>;
+  run: (call: ToolCall, model: ToolModel, signal: AbortSignal) => Promise<Outcome>;
 } {
   const byName = new Map(setup.tools.map(tool => [tool.spec.name, tool]));
   return {
     parallel: call => byName.get(call.name)?.parallel(asRecord(call.input) ?? {}) ?? false,
-    async run({ id, name, input }, { model, provider, settings }, signal = setup.signal) {
+    async run({ id, name, input }, { model, provider, settings }, signal) {
       signal.throwIfAborted();
       const call = { id, name, input };
       setup.emit({ kind: "tool_start", call });
