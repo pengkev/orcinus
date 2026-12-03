@@ -5,6 +5,7 @@ import type { Tool as ApiTool } from "@anthropic-ai/sdk/resources/messages";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, ToolSchema, type CallToolResult, type ContentBlock } from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod";
 import { errorMessage, fail, ok, type Result } from "../config";
 import type { ToolResult } from "./tools/registry";
 
@@ -77,7 +78,12 @@ function privateHome(bridge: Omit<Bridge, "close">, source: string, input: Bridg
   ].join("\n"), { mode: 0o600 });
 }
 
-export async function openGeminiBridge(input: BridgeInput, source = process.env.ORCA_GEMINI_HOME ?? join(homedir(), ".gemini")): Promise<Result<Bridge>> {
+export function geminiSourceHome(): string {
+  const configured = z.string().min(1).safeParse(process.env.ORCA_GEMINI_HOME);
+  return configured.success ? configured.data : join(homedir(), ".gemini");
+}
+
+export async function openGeminiBridge(input: BridgeInput, source: string): Promise<Result<Bridge>> {
   if (input.signal.aborted) return fail("Gemini turn was cancelled.");
   const tools = input.specs.map(spec => ToolSchema.safeParse({ name: spec.name, description: spec.description, inputSchema: spec.input_schema }));
   const catalog = tools.flatMap(parsed => parsed.success ? [parsed.data] : []);

@@ -6,7 +6,7 @@ import { checkAntigravityProfile } from "../api/auth/antigravity-profiles";
 import type { Provider } from "../api/provider";
 import { errorCode, errorMessage, fail, ok, paths, type Result } from "../config";
 import { writeAtomic, type Conversation } from "./conversations";
-import { openGeminiBridge } from "./antigravity-bridge";
+import { geminiSourceHome, openGeminiBridge } from "./antigravity-bridge";
 import { ensureDataDirs } from "./bubbles";
 import { ensureBuiltinSkills } from "./builtin-skills";
 import { withImages } from "./images";
@@ -54,7 +54,7 @@ async function runWithTools(turn: AntigravityTurn, input: SessionInput, assemble
       const result = await dispatch.run({ id: crypto.randomUUID(), name, input: args }, toolModel, signal);
       return result.ok ? ok(result.content) : fail(typeof result.content === "string" ? result.content : "Orca could not complete the tool call.");
     },
-  });
+  }, geminiSourceHome());
   if (!bridge.ok) return bridge;
   try {
     return await runAntigravityAcp({ ...turn, cwd: bridge.data.cwd }, searchPath, {
