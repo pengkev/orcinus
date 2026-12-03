@@ -46,8 +46,8 @@ orca login anthropic work --key
 
 Orca asks for the key without showing it, checks it once with the provider and saves it under `~/.orca` (only
 your user can read it). In the TUI, `/login` lists the API-key choices next to the subscription sign-ins. Pick
-the account with `/accounts openrouter:work` and a model with `/model` (OpenRouter models look like
-`anthropic/claude-sonnet-4.5`). `/logout openrouter work` removes a saved key. OpenRouter accounts have no
+the account with `/accounts openrouter:work`, then a model with `/model <id>` (OpenRouter models look like
+`anthropic/claude-sonnet-4.5`); the chat keeps its model until you do. `/logout openrouter work` removes a saved key. OpenRouter accounts have no
 reasoning effort, fast mode or web search; an OpenAI key has no web search.
 
 ## Then

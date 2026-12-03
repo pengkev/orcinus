@@ -1,7 +1,7 @@
 import { antigravityModels } from "../api/antigravity-models";
 import { checkAntigravityProfile, readAntigravityProfiles } from "../api/auth/antigravity-profiles";
 import { provider } from "../api";
-import { accountPatch, accounts, configuredProfile, type Account, type ProviderName } from "../api/auth";
+import { accountPatch, accounts, configuredProfile, readApiKey, type Account, type ProviderName } from "../api/auth";
 import { modelCapabilities, providerFor } from "../api/model";
 import { loadConfig, ok, fail, paths, saveConfig, type Result } from "../config";
 import { busy } from "./daemon/client";
@@ -135,18 +135,33 @@ export async function setFast(conversation: Conversation, on: boolean): Promise<
   return ok(next);
 }
 
+async function keyModels(account: Account): Promise<string[] | null> {
+  const loaded = await provider(account.provider, { profile: account.profile });
+  return loaded.ok ? loaded.data.models().catch(() => null) : null;
+}
+
 export async function useAccount(conversation: Conversation, account: Account): Promise<Result<{ conversation: Conversation; note: string }>> {
   const model = conversation.model ?? (await loadConfig()).model;
   if (conversation.antigravity !== null && await busy(conversation.id)) return fail("Wait for this chat’s current turn to finish before switching accounts.");
+  const keyed = await readApiKey(account.provider, account.profile) !== null;
   if (providerFor(model) === account.provider) {
     await saveConfig(accountPatch(account.provider, account.profile));
     const next = { ...conversation, antigravity: null };
     if (conversation.antigravity !== null) await saveConversation(next);
-    return ok({ conversation: next, note: `using ${account.id} from the next request` });
+    const listed = keyed ? await keyModels(account) : null;
+    const missing = listed !== null && listed.length > 0 && !listed.includes(model);
+    return ok({ conversation: next, note: `using ${account.id} from the next request${missing ? `; ${model} is not in this key's model list, pick one with /model` : ""}` });
   }
   const loaded = await provider(account.provider, { profile: account.profile });
   if (!loaded.ok) return loaded;
   const offered = await loaded.data.models().catch((): string[] => []);
+  if (keyed) {
+    await saveConfig(accountPatch(account.provider, account.profile));
+    const examples = offered.slice(0, 3).join(", ");
+    const kept = { ...conversation, antigravity: null };
+    if (conversation.antigravity !== null) await saveConversation(kept);
+    return ok({ conversation: kept, note: `${account.id} selected; this chat keeps ${model} until you pick a model for it with /model <id>${examples.length > 0 ? ` (for example ${examples})` : ""}` });
+  }
   const next = offered.at(0);
   if (next === undefined) return fail(`${account.provider} offers no models for ${account.id}; this chat keeps ${model}`);
   await saveConfig(accountPatch(account.provider, account.profile));

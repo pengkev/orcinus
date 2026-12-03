@@ -420,14 +420,17 @@ describe("API-key accounts", () => {
       expect(await run("login")(["openrouter", "work"], ctx("sk-or-bad"))).toEqual(fail("OpenRouter rejected this API key; nothing was saved."));
       expect(existsSync(join(paths.runtime, "auth", "api-keys", "openrouter", "work.json"))).toBe(false);
       const saved = await run("login")(["openrouter", "work"], ctx("sk-or-good"));
-      expect(saved.ok && saved.data).toContain("signed in to openrouter:work");
-      expect(saved.ok && saved.data).toContain("acme/coder");
+      expect(saved).toEqual(ok("signed in to openrouter:work; openrouter:work selected; this chat keeps claude-sonnet-5-5 until you pick a model for it with /model <id> (for example acme/coder)"));
       expect(written.join("")).not.toContain("sk-or-good");
-      expect((await readConversation(chat.id))?.model).toBe("acme/coder");
+      expect((await readConversation(chat.id))?.model).toBeNull();
       expect((await loadConfig()).openrouterAccount).toBe("work");
       expect((await loadConfig()).account).toBe("");
+      expect(await run("model")(["acme/coder"], ctx(""))).toEqual(ok("model acme/coder from the next request"));
       expect(await modelChoices("acme/coder")).toEqual(ok([{ value: "acme/coder", label: "acme/coder", detail: "openrouter", current: true }]));
       expect(await run("accounts")(["openrouter:work"], ctx(""))).toEqual(ok("using openrouter:work from the next request"));
+      expect(await run("model")(["acme/retired"], ctx(""))).toEqual(ok("model acme/retired from the next request"));
+      expect(await run("accounts")(["openrouter:work"], ctx(""))).toEqual(ok("using openrouter:work from the next request; acme/retired is not in this key's model list, pick one with /model"));
+      expect(await run("model")(["acme/coder"], ctx(""))).toEqual(ok("model acme/coder from the next request"));
       expect(await run("effort")(["high"], ctx(""))).toEqual(fail("OpenRouter accounts do not support reasoning effort. Use /model to choose a model."));
       expect(await run("fast")(["on"], ctx(""))).toEqual(fail("OpenRouter accounts do not support fast mode. Use /model to choose a model."));
     } finally { mock.mockRestore(); }
