@@ -36,6 +36,20 @@ orchestrator’s Orca tools, so shell commands go through the same checks and en
 providers. Plugins that need to change the model request itself still require an Orca-managed provider.
 Open `/gemini` if Google asks you to verify your account.
 
+### API keys (OpenRouter, OpenAI, Anthropic)
+
+```sh
+orca login openrouter work         # OpenRouter is API-key only
+orca login openai work --key
+orca login anthropic work --key
+```
+
+Orca asks for the key without showing it, checks it once with the provider and saves it under `~/.orca` (only
+your user can read it). In the TUI, `/login` lists the API-key choices next to the subscription sign-ins. Pick
+the account with `/accounts openrouter:work` and a model with `/model` (OpenRouter models look like
+`anthropic/claude-sonnet-4.5`). `/logout openrouter work` removes a saved key. OpenRouter accounts have no
+reasoning effort, fast mode or web search; an OpenAI key has no web search.
+
 ## Then
 
 Run `orca` in a project folder and ask it anything, including how to use orca itself. It has a skill with every orca command, so it can help you from there.
