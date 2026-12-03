@@ -1,6 +1,6 @@
 import { errorMessage, fail, ok, type Result } from "../../config";
 import { createCliRenderer, NativeSession, type CliRenderer, type CliRendererConfig, type KeyEvent, type PasteEvent } from "@opentui/core";
-import { BG_REPLY_MS, imageProtocol, keyLog, plainText, useTerminalBackground, type Key, type Terminal, type screens } from "../components";
+import { BG_REPLY_MS, imageProtocol, keyLog, keyLogRedacted, plainText, useTerminalBackground, type Key, type Terminal, type screens } from "../components";
 import { Display, type ScrollBy } from "./display";
 import { keyFrom, pasteFrom } from "./keys";
 
@@ -198,7 +198,8 @@ class OpenTuiTerminal implements PaintingTerminal {
 
   private key(event: KeyEvent): void {
     const key = keyFrom(event);
-    keyLog(`key raw=${JSON.stringify(event.raw)} name=${event.name} ctrl=${String(event.ctrl)} alt=${String(event.meta || event.option)} shift=${String(event.shift)} super=${String(event.super === true)} type=${event.eventType} source=${event.source} -> ${JSON.stringify(key)}`);
+    if (keyLogRedacted()) keyLog(`key redacted type=${event.eventType} source=${event.source}`);
+    else keyLog(`key raw=${JSON.stringify(event.raw)} name=${event.name} ctrl=${String(event.ctrl)} alt=${String(event.meta || event.option)} shift=${String(event.shift)} super=${String(event.super === true)} type=${event.eventType} source=${event.source} -> ${JSON.stringify(key)}`);
     this.emit(key);
   }
 

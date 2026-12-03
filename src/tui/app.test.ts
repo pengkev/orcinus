@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { describe, expect, spyOn, test } from "bun:test";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { main } from "../cli/main";
@@ -23,7 +23,7 @@ import { EXAMPLE, runnerPlugin } from "../test/plugins";
 import type { NewEntry } from "../core/types";
 import { App } from "./app";
 import { toolLabel } from "../core/toolview";
-import { type Key, type screens, selectionMarks, type Terminal } from "./components";
+import { keyLogRedacted, type Key, type screens, selectionMarks, type Terminal } from "./components";
 import { pickHint, pickKey, pickRows, pickStart, type PickState } from "./pick";
 import { renderWork } from "./work";
 
@@ -295,6 +295,44 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await t.type("/accounts");
       await t.press({ name: "enter" });
       expect(await t.shows("no accounts")).toContain("/accounts: no accounts; login signs in");
+    });
+
+    test("an API key is typed into a hidden field that the screen and the key log never show", async () => {
+      const log = join(mkdtempSync(join(home.path(), "keylog-")), "keys.log");
+      const before = process.env.ORCA_KEYLOG;
+      process.env.ORCA_KEYLOG = log;
+      const sent: string[] = [];
+      const mock = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
+        async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+          sent.push(`${request.url} ${request.headers.get("authorization") ?? ""}`);
+          return Response.json({}, { status: 401 });
+        }, { preconnect: fetch.preconnect },
+      ));
+      try {
+        const t = await app(home.path());
+        await t.command("/login openrouter work");
+        expect(await t.shows("API key for openrouter:work")).toContain("API key for openrouter:work");
+        expect(keyLogRedacted()).toBe(true);
+        await t.type("sk-or-typed");
+        await t.press({ name: "paste", text: "-pasted" });
+        const hidden = await t.shows("•".repeat(18));
+        expect(hidden).toContain("•".repeat(18));
+        expect(hidden).not.toContain("sk-or-typed");
+        expect(hidden).not.toContain("pasted");
+        await t.press({ name: "enter" });
+        expect(await t.shows("rejected")).toContain("/login: OpenRouter rejected this API key; nothing was saved.");
+        expect(keyLogRedacted()).toBe(false);
+        expect(sent).toEqual(["https://openrouter.ai/api/v1/key Bearer sk-or-typed-pasted"]);
+        const logged = readFileSync(log, "utf8");
+        expect(logged).toContain("modal=input");
+        expect(logged).not.toContain("sk-or");
+        expect(logged).not.toContain("pasted");
+        t.app.stop();
+      } finally {
+        mock.mockRestore();
+        if (before === undefined) delete process.env.ORCA_KEYLOG; else process.env.ORCA_KEYLOG = before;
+      }
     });
 
     test("Google sign-in updates the header after confirmation and restores the model across restarts", async () => {

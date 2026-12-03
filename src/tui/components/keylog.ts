@@ -7,6 +7,12 @@ export function keyLogPath(env: Record<string, string | undefined> = process.env
   return path !== undefined && path.length > 0 ? path : null;
 }
 
+let redacted = false;
+
+export function redactKeyLog(on: boolean): void { redacted = on; }
+
+export const keyLogRedacted = (): boolean => redacted;
+
 export function keyLog(line: string, path: string | null = keyLogPath()): void {
   if (path === null) return;
   try { appendFileSync(path, `${new Date().toISOString()} ${line}\n`, { mode: 0o600 }); } catch { return; }
