@@ -31,9 +31,47 @@ export function cliContext(given: string | null, cwd: string, out: Out): Command
       if (target !== null && conversation === null) return fail(`no conversation ${target}`);
       return ok(await Bun.spawn(argv, { cwd: conversation?.directory ?? cwd, stdin: "inherit", stdout: "inherit", stderr: "inherit", ...(ctx.signal === null ? {} : { signal: ctx.signal }) }).exited);
     },
+    secret: prompt => readSecret(prompt, ctx.signal),
     signal: null,
   };
   return ctx;
+}
+
+export function readSecret(prompt: string, signal: AbortSignal | null): Promise<Result<string>> {
+  const input = process.stdin;
+  const tty = input.isTTY;
+  const typed: string[] = [];
+  const decoder = new TextDecoder();
+  process.stderr.write(prompt);
+  return new Promise(resolve => {
+    const finish = (result: Result<string>): void => {
+      input.off("data", onData);
+      input.off("end", onEnd);
+      signal?.removeEventListener("abort", onAbort);
+      if (tty) input.setRawMode(false);
+      input.pause();
+      process.stderr.write("\n");
+      resolve(result);
+    };
+    const entered = (): Result<string> => typed.length > 0 ? ok(typed.join("")) : fail("no API key entered; nothing was saved.");
+    const onAbort = (): void => { finish(fail("API key entry cancelled.")); };
+    const onEnd = (): void => { finish(entered()); };
+    const onData = (chunk: unknown): void => {
+      const text = chunk instanceof Uint8Array ? decoder.decode(chunk, { stream: true }) : typeof chunk === "string" ? chunk : "";
+      for (const char of text) {
+        if (char === "\r" || char === "\n") { finish(entered()); return; }
+        if (char === "\u0003" || char === "\u0004") { finish(fail("API key entry cancelled.")); return; }
+        if (char === "\u007f" || char === "\b") typed.pop();
+        else typed.push(char);
+      }
+    };
+    if (signal?.aborted === true) { finish(fail("API key entry cancelled.")); return; }
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (tty) input.setRawMode(true);
+    input.on("data", onData);
+    input.on("end", onEnd);
+    input.resume();
+  });
 }
 
 export function splitArgs(args: string[]): { positional: string[]; conversation: string | null } {

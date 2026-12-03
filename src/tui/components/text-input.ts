@@ -15,6 +15,7 @@ export type TextInputProps = {
   onSubmit: ((value: string) => Promise<void> | void) | null;
   onVertical: ((dir: -1 | 1, atEdge: boolean) => boolean) | null;
   onNote: ((text: string, error: boolean) => void) | null;
+  secret: boolean;
 };
 
 export type InputRows = { rows: string[]; row: number; col: number; cursor: boolean; above: boolean; below: boolean };
@@ -22,7 +23,7 @@ export type MousePhase = "down" | "drag" | "up";
 
 export const DOUBLE_CLICK_MS = 400;
 
-export const defaultProps: TextInputProps = { placeholder: "", multiline: true, clipboard: null, onChange: null, onSubmit: null, onVertical: null, onNote: null };
+export const defaultProps: TextInputProps = { placeholder: "", multiline: true, clipboard: null, onChange: null, onSubmit: null, onVertical: null, onNote: null, secret: false };
 
 type Click = { offset: number; time: number; count: number };
 
@@ -70,7 +71,7 @@ export class TextInput {
     const mod = key.cmd === true || key.ctrl === true;
     if (mod && key.name === "z") { this.history(key.shift === true ? "redo" : "undo"); return true; }
     if (key.ctrl === true && key.name === "y") { this.history("redo"); return true; }
-    if (key.cmd === true && (key.name === "c" || key.name === "x")) return this.copy(key.name === "x");
+    if (key.cmd === true && (key.name === "c" || key.name === "x")) return this.props.secret ? true : this.copy(key.name === "x");
     if (key.cmd === true && key.name === "v") return this.paste();
     if (key.name === "enter") return this.enter(key);
     if ((key.name === "up" || key.name === "down") && key.cmd !== true) return this.vertical(key.name === "up" ? -1 : 1, key.shift === true);
@@ -120,7 +121,7 @@ export class TextInput {
       return { rows: [dim(sanitize(this.props.placeholder))], row: 0, col: 0, cursor: this.focused, above: false, below: false };
     }
     const sel = this.focused ? editor.selection(this.s) : null;
-    const rows = lay.rows.slice(this.top, this.top + shown).map(r => highlighted(r, sel));
+    const rows = lay.rows.slice(this.top, this.top + shown).map(r => this.props.secret ? "•".repeat(r.text.length) : highlighted(r, sel));
     const row = lay.row - this.top;
     return { rows, row, col: lay.col, cursor: this.focused && row >= 0 && row < shown, above: this.top > 0, below: this.top + shown < lay.rows.length };
   }

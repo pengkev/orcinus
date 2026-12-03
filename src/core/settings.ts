@@ -1,7 +1,7 @@
 import { antigravityModels } from "../api/antigravity-models";
 import { checkAntigravityProfile, readAntigravityProfiles } from "../api/auth/antigravity-profiles";
 import { provider } from "../api";
-import { accounts, type Account, type ProviderName } from "../api/auth";
+import { accountPatch, accounts, configuredProfile, type Account, type ProviderName } from "../api/auth";
 import { modelCapabilities, providerFor } from "../api/model";
 import { loadConfig, ok, fail, paths, saveConfig, type Result } from "../config";
 import { busy } from "./daemon/client";
@@ -21,7 +21,7 @@ export function recentModels(ids: string[], current: string): string[] {
 export async function selectedAccount(model: string): Promise<{ provider: ProviderName; profile: string }> {
   const config = await loadConfig();
   const name = providerFor(model);
-  const configured = name === "anthropic" ? config.account : config.openaiAccount;
+  const configured = configuredProfile(config, name);
   return { provider: name, profile: configured.length > 0 ? configured : "default" };
 }
 
@@ -37,7 +37,8 @@ export async function modelChoices(model: string): Promise<Result<Choice<string>
   if (!loaded.ok) return loaded;
   try {
     const ids = await loaded.data.models();
-    return ok(recentModels(ids, model).map(id => ({ value: id, label: id, detail: account.provider, current: id === model })));
+    const listed = account.provider === "openrouter" ? (ids.includes(model) ? ids : [...ids, model]) : recentModels(ids, model);
+    return ok(listed.map(id => ({ value: id, label: id, detail: account.provider, current: id === model })));
   } catch (error) { return fail(`${account.provider}: ${error instanceof Error ? error.message : String(error)}`); }
 }
 
@@ -137,9 +138,8 @@ export async function setFast(conversation: Conversation, on: boolean): Promise<
 export async function useAccount(conversation: Conversation, account: Account): Promise<Result<{ conversation: Conversation; note: string }>> {
   const model = conversation.model ?? (await loadConfig()).model;
   if (conversation.antigravity !== null && await busy(conversation.id)) return fail("Wait for this chat’s current turn to finish before switching accounts.");
-  const profile = account.profile === "default" ? "" : account.profile;
   if (providerFor(model) === account.provider) {
-    await saveConfig(account.provider === "anthropic" ? { account: profile } : { openaiAccount: profile });
+    await saveConfig(accountPatch(account.provider, account.profile));
     const next = { ...conversation, antigravity: null };
     if (conversation.antigravity !== null) await saveConversation(next);
     return ok({ conversation: next, note: `using ${account.id} from the next request` });
@@ -149,7 +149,7 @@ export async function useAccount(conversation: Conversation, account: Account): 
   const offered = await loaded.data.models().catch((): string[] => []);
   const next = offered.at(0);
   if (next === undefined) return fail(`${account.provider} offers no models for ${account.id}; this chat keeps ${model}`);
-  await saveConfig(account.provider === "anthropic" ? { account: profile } : { openaiAccount: profile });
+  await saveConfig(accountPatch(account.provider, account.profile));
   const moved = await setModel({ ...conversation, antigravity: null }, next);
   if (!moved.ok) return moved;
   return ok({ conversation: moved.data, note: `using ${account.id}; the model changed from ${model} to ${next} (model picks another)` });

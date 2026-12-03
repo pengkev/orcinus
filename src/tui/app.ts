@@ -4,7 +4,8 @@ import { readdir, readFile } from "node:fs/promises";
 import { saveViewer, viewerHere } from "../core/viewer";
 import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../config";
 import { readAntigravityProfiles } from "../api/auth/antigravity-profiles";
-import { contextWindow } from "../api/model";
+import { configuredProfile } from "../api/auth";
+import { contextWindow, providerFor } from "../api/model";
 import { answerConfirm, pendingConfirms, type Confirm } from "../core/confirm";
 import { createConversation, deleting, listConversations, markDeleting, readConversation, type Conversation } from "../core/conversations";
 import { daemonPid, readStatus, type DaemonStatus } from "../core/daemon/channel";
@@ -39,7 +40,7 @@ import { Alerts, gistOf, type Notice } from "./alerts";
 
 type Modal =
   | { kind: "confirm"; question: string; resolve: (yes: boolean) => void }
-  | { kind: "input"; prompt: string; input: TextInput; resolve: (text: string | null) => void }
+  | { kind: "input"; prompt: string; input: TextInput; secret: boolean; resolve: (text: string | null) => void }
   | { kind: "pick"; state: PickState; resolve: (index: number | null) => void };
 
 type Page = { tab: number; index: number; detailTop: number; rows: Row[]; details: Section[]; error: string | null; status: string; archiveOpen: boolean };
@@ -518,7 +519,8 @@ export class App {
     this.bubbleName = bubbleName;
     this.noBubble = meta?.noBubble === true;
     if (subscription === null || profiles === null) {
-      this.account = this.model.startsWith("claude") ? `anthropic:${config.account.length > 0 ? config.account : "default"}` : `openai:${config.openaiAccount.length > 0 ? config.openaiAccount : "default"}`;
+      const name = providerFor(this.model), profile = configuredProfile(config, name);
+      this.account = `${name}:${profile.length > 0 ? profile : "default"}`;
     } else {
       const status = profiles.selected === subscription.profile ? "" : profiles.profiles.includes(subscription.profile) ? " (inactive)" : " (signed out)";
       this.account = `gemini:${subscription.profile}${status}`;
@@ -533,15 +535,16 @@ export class App {
   }
 
   private ask(modal: { kind: "confirm"; question: string }): Promise<boolean>;
-  private ask(modal: { kind: "input"; prompt: string; initial: string }): Promise<string | null>;
+  private ask(modal: { kind: "input"; prompt: string; initial: string; secret: boolean }): Promise<string | null>;
   private ask(modal: { kind: "pick"; title: string; options: string[]; opts: PickOptions | undefined }): Promise<number | null>;
-  private ask(modal: { kind: "confirm"; question: string } | { kind: "input"; prompt: string; initial: string } | { kind: "pick"; title: string; options: string[]; opts: PickOptions | undefined }): Promise<boolean | string | number | null> {
+  private ask(modal: { kind: "confirm"; question: string } | { kind: "input"; prompt: string; initial: string; secret: boolean } | { kind: "pick"; title: string; options: string[]; opts: PickOptions | undefined }): Promise<boolean | string | number | null> {
     return new Promise(resolve => {
       if (modal.kind === "confirm") this.modal = { kind: "confirm", question: modal.question, resolve: yes => { this.modal = null; resolve(yes); this.draw(); } };
       else if (modal.kind === "input") {
         const done = (text: string | null): void => { this.modal = null; resolve(text); this.draw(); };
-        const input = new TextInput({ multiline: false, clipboard: this.clipboard(), onSubmit: text => { done(text); }, onNote: (text, error) => { this.flash(text, error); } }, modal.initial);
-        this.modal = { kind: "input", prompt: modal.prompt, input, resolve: done };
+        const secret = modal.secret;
+        const input = new TextInput({ multiline: false, clipboard: this.clipboard(), secret, onSubmit: text => { done(text); }, onNote: (text, error) => { this.flash(text, error); } }, modal.initial);
+        this.modal = { kind: "input", prompt: modal.prompt, input, secret, resolve: done };
       }
       else this.modal = { kind: "pick", state: pickStart(modal.title, modal.options, modal.opts), resolve: index => { this.modal = null; resolve(index); this.draw(); } };
       this.draw();
@@ -558,7 +561,7 @@ export class App {
     const links = { ...bound.ctx.links, emit };
     return { ...bound.ctx, links, note: text => { this.flash(text); },
       confirm: question => this.ask({ kind: "confirm", question }),
-      input: (prompt, initial) => this.ask({ kind: "input", prompt, initial }),
+      input: (prompt, initial) => this.ask({ kind: "input", prompt, initial, secret: false }),
       pick: (title, options, opts) => this.ask({ kind: "pick", title, options, opts }),
       say: async text => { await say(this.conversation.id, text, [], "steer"); await this.startDaemon(this.conversation.id); },
       open: async path => { await this.deps.open(path); },
@@ -590,7 +593,7 @@ export class App {
   private flash(text: string, error = false): void { this.note = text.replace(/\s+/g, " ").trim(); this.noteError = error; this.draw(); }
 
   private async key(key: Key): Promise<void> {
-    keyLog(`app ${JSON.stringify(key)} modal=${this.modal?.kind ?? "none"} page=${String(this.page !== null)}`);
+    keyLog(`app ${this.modal?.kind === "input" && this.modal.secret ? JSON.stringify({ name: key.name }) : JSON.stringify(key)} modal=${this.modal?.kind ?? "none"} page=${String(this.page !== null)}`);
     if (key.ctrl === true && key.name === "c") { await this.interrupt(); return; }
     if (this.modal !== null) { await this.modalKey(this.modal, key); return; }
     if (this.page !== null) { await this.pageKey(key); return; }
@@ -765,7 +768,7 @@ export class App {
   private async applyBubble(conversation: string, choice: BubbleChoice): Promise<boolean> {
     if (choice.kind === "none") { const left = await leaveBubbles(conversation); if (!left.ok) this.flash(left.error, true); return left.ok; }
     if (choice.kind === "join") { const joined = await joinBubble(conversation, choice.id); if (!joined.ok) this.flash(joined.error, true); return joined.ok; }
-    const name = await this.ask({ kind: "input", prompt: "name the new bubble: ", initial: basename(this.deps.directory) });
+    const name = await this.ask({ kind: "input", prompt: "name the new bubble: ", initial: basename(this.deps.directory), secret: false });
     if (name === null) return false;
     const made = await createBubble(conversation, name);
     if (!made.ok) this.flash(made.error, true); else this.flash(`new bubble ${made.data.name}`);
@@ -852,6 +855,10 @@ export class App {
       write,
       openBrowser: async url => { await this.deps.openUrl(url); },
       handOver: async argv => ok(await this.deps.terminal.handOver(argv, fallback.directory)),
+      secret: async prompt => {
+        const typed = await this.ask({ kind: "input", prompt, initial: "", secret: true });
+        return typed === null ? fail("API key entry cancelled.") : ok(typed);
+      },
       signal,
     };
   }
@@ -861,7 +868,7 @@ export class App {
     let args = given;
     if (args.length === 0 && c.ask !== null) {
       if (c.ask.kind === "input") {
-        const typed = await this.ask({ kind: "input", prompt: c.ask.prompt, initial: await c.ask.initial(ctx) });
+        const typed = await this.ask({ kind: "input", prompt: c.ask.prompt, initial: await c.ask.initial(ctx), secret: false });
         if (typed === null) return;
         args = [typed];
       } else {
@@ -871,9 +878,10 @@ export class App {
         if (picked === null) return;
         args = [picked];
         if (c.name === "login") {
-          const name = await this.ask({ kind: "input", prompt: `Account name for ${picked}: `, initial: "" });
+          const [provider = picked, ...flags] = picked.split(" ");
+          const name = await this.ask({ kind: "input", prompt: `Account name for ${provider}${provider === "openrouter" || flags.length > 0 ? " (API key)" : ""}: `, initial: "", secret: false });
           if (name === null) return;
-          args.push(name.trim());
+          args = [provider, name.trim(), ...flags];
         }
       }
     }
@@ -1181,7 +1189,7 @@ export class App {
   private modalLine(modal: Modal): string {
     if (modal.kind === "confirm") return `${modal.question}  y yes · n/esc no`;
     if (modal.kind === "pick") return dim(pickHint(modal.state));
-    return `${modal.prompt}${modal.input.value}`;
+    return `${modal.prompt}${modal.secret ? "•".repeat(modal.input.value.length) : modal.input.value}`;
   }
 }
 

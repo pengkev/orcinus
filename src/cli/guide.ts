@@ -54,6 +54,8 @@ const GUIDANCE = `How to use it as an agent:
   pull, login, logout (orca reload is the exception above: use it, not daemon stop, to load plugins). They end agents, remove data, replace the binary or change sign-in.
 - orca login gemini <name> saves a Google account label. Select it with
   orca accounts gemini:<name>. orca model lists its available models.
+- orca login openrouter <name> and orca login openai|anthropic <name> --key save an API-key account; they ask for the
+  key on the terminal, so only the user runs them. Select it with orca accounts <provider>:<name>.
 - Do not start the TUI (orca or orca start): it needs the user's terminal. orca -p runs a headless task and may
   spend model usage; use it only when asked.
 - Writing a plugin: load the orca-plugin skill.`;

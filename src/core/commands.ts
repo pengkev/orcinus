@@ -1,7 +1,8 @@
 import { checkAntigravityProfile, forgetAntigravityProfile, selectAntigravityProfile } from "../api/auth/antigravity-profiles";
 import { runAntigravity } from "../api/auth/antigravity";
 import { loginAntigravityBrowser, logoutAntigravity } from "../api/auth/antigravity-browser";
-import { accounts, parseLogin, signIn, type Account } from "../api/auth";
+import { accountPatch, accounts, apiKeyProfiles, claudeProfiles, codexProfiles, forgetApiKey, parseLogin, saveApiKey, signIn, type Account, type KeyLogin, type ProviderName } from "../api/auth";
+import { providerFor } from "../api/model";
 import { join } from "node:path";
 import { z } from "zod";
 import { fail, loadConfig, ok, paths, saveConfig, type Result } from "../config";
@@ -23,6 +24,7 @@ export type CommandContext = {
   write: (text: string) => void;
   openBrowser: (url: string) => Promise<void>;
   handOver: (argv: string[]) => Promise<Result<number>>;
+  secret: (prompt: string) => Promise<Result<string>>;
   signal: AbortSignal | null;
 };
 
@@ -44,6 +46,9 @@ function withConversation<T>(use: (conversation: Conversation, ctx: CommandConte
 
 const one = (args: string[]): string => args.join(" ").trim();
 
+const OPENROUTER_EFFORT = "OpenRouter accounts do not support reasoning effort. Use /model to choose a model.";
+const OPENROUTER_FAST = "OpenRouter accounts do not support fast mode. Use /model to choose a model.";
+
 async function setModelCommand(args: string[], ctx: CommandContext): Promise<Result<string>> {
   const wanted = one(args);
   if (wanted.length === 0) return fail("usage: model <model>");
@@ -59,6 +64,7 @@ async function effortCommand(args: string[], ctx: CommandContext): Promise<Resul
   return withConversation(async conversation => {
     if (conversation.antigravity !== null) return fail("Google manages reasoning effort for this chat. Use /model to choose a model.");
     const model = await modelOf(conversation);
+    if (providerFor(model) === "openrouter") return fail(OPENROUTER_EFFORT);
     await learnModel(model);
     const saved = await setEffort(conversation, level);
     return saved.ok ? ok(`effort for ${model}: ${level} from the next request`) : saved;
@@ -71,6 +77,7 @@ async function fastCommand(args: string[], ctx: CommandContext): Promise<Result<
   return withConversation(async conversation => {
     if (conversation.antigravity !== null) return fail("Google manages speed for this chat. Use /model to choose a model.");
     const model = await modelOf(conversation);
+    if (providerFor(model) === "openrouter") return fail(OPENROUTER_FAST);
     await learnModel(model);
     const saved = await setFast(conversation, arg === "on");
     return saved.ok ? ok(`fast for ${model}: ${arg} from the next request`) : saved;
@@ -120,11 +127,34 @@ async function accountsCommand(args: string[], ctx: CommandContext): Promise<Res
   })(ctx);
 }
 
+const LOGOUT_USAGE = "usage: /logout gemini [name] | /logout openrouter|openai|anthropic <name> (API-key accounts)";
+
 async function logoutCommand(args: string[], ctx: CommandContext): Promise<Result<string>> {
   const [provider, name] = args;
-  if (provider !== "gemini" || args.length > 2) return fail("usage: /logout gemini [name]");
+  if ((provider === "openrouter" || provider === "openai" || provider === "anthropic") && name !== undefined && args.length === 2) {
+    const removed = await forgetApiKey(provider, name);
+    return removed.ok ? removed : fail(`${removed.error}. ${LOGOUT_USAGE}`);
+  }
+  if (provider !== "gemini" || args.length > 2) return fail(LOGOUT_USAGE);
   const chat = await ctx.conversation();
   return forgetAntigravityProfile(name ?? null, chat.ok ? chat.data.antigravity?.profile ?? null : null, () => logoutAntigravity(ctx.signal, process.env.PATH ?? ""), ctx.signal);
+}
+
+function subscriptionProfiles(provider: ProviderName): string[] {
+  switch (provider) {
+    case "anthropic": return claudeProfiles();
+    case "openai": return codexProfiles();
+    case "openrouter": return [];
+  }
+}
+
+async function saveKey(request: KeyLogin, ctx: CommandContext): Promise<Result<null>> {
+  const id = `${request.provider}:${request.profile}`;
+  if (subscriptionProfiles(request.provider).includes(request.profile)) return fail(`${id} is a subscription sign-in; choose another name for the API key.`);
+  const typed = await ctx.secret(`API key for ${id}: `);
+  if (!typed.ok) return typed;
+  ctx.write(`Checking the API key for ${id}…`);
+  return saveApiKey(request.provider, request.profile, typed.data, fetch, ctx.signal);
 }
 
 async function loginCommand(args: string[], ctx: CommandContext): Promise<Result<string>> {
@@ -133,12 +163,15 @@ async function loginCommand(args: string[], ctx: CommandContext): Promise<Result
   if (request.data.provider === "gemini") return signInSubscription(request.data.profile, false, ctx);
   const { provider, profile } = request.data;
   const id = `${provider}:${profile}`;
-  const signed = await signIn(request.data, { write: ctx.write, openBrowser: ctx.openBrowser, ...(ctx.signal === null ? {} : { signal: ctx.signal }) });
+  const keyed = "apiKey" in request.data;
+  if (!keyed && apiKeyProfiles(provider).includes(profile)) return fail(`${id} is an API-key account; /logout ${provider} ${profile} first or choose another name.`);
+  const signed = "apiKey" in request.data ? await saveKey(request.data, ctx)
+    : await signIn(request.data, { write: ctx.write, openBrowser: ctx.openBrowser, ...(ctx.signal === null ? {} : { signal: ctx.signal }) });
   if (!signed.ok) return signed;
   const conversation = await ctx.conversation();
   if (!conversation.ok) {
-    await saveConfig(provider === "anthropic" ? { account: profile === "default" ? "" : profile } : { openaiAccount: profile === "default" ? "" : profile });
-    return ok(`${id} signed in`);
+    await saveConfig(accountPatch(provider, profile));
+    return ok(`${id} ${keyed ? "API key saved" : "signed in"}`);
   }
   const account: Account | undefined = (await accounts()).find(a => a.provider === provider && a.profile === profile);
   if (account === undefined || !account.ok) return fail(`signed in to ${id}, but it does not show as signed in yet`);
@@ -176,6 +209,7 @@ export const COMMANDS: CoreCommand[] = [
     ask: pick(withConversation(async conversation => {
       if (conversation.antigravity !== null) return fail("Google manages reasoning effort for this chat. Use /model to choose a model.");
       const model = await modelOf(conversation);
+      if (providerFor(model) === "openrouter") return fail(OPENROUTER_EFFORT);
       await learnModel(model);
       return ok({ title: `effort for ${model}   (/effort <level|default> sets directly)`, choices: effortChoices(model, conversation.effort) });
     })) },
@@ -183,6 +217,7 @@ export const COMMANDS: CoreCommand[] = [
     ask: pick(withConversation(async conversation => {
       if (conversation.antigravity !== null) return fail("Google manages speed for this chat. Use /model to choose a model.");
       const model = await modelOf(conversation);
+      if (providerFor(model) === "openrouter") return fail(OPENROUTER_FAST);
       await learnModel(model);
       return ok({ title: `fast mode for ${model}   (/fast on|off sets directly)`, choices: fastChoices(conversation.fast).map(c => ({ ...c, value: c.value ? "on" : "off" })) });
     })) },
@@ -193,13 +228,16 @@ export const COMMANDS: CoreCommand[] = [
       if (listed.length === 0) return fail("no accounts; login signs in");
       return ok({ title: "accounts: enter selects an account", choices: listed });
     }) },
-  { name: "login", args: "gemini <name> | openai|anthropic <name> [--import]", description: "sign in to Anthropic, OpenAI or Google", scoped: true, run: loginCommand,
+  { name: "login", args: "gemini <name> | openai|anthropic <name> [--import|--key] | openrouter <name>", description: "sign in to Anthropic, OpenAI or Google, or save an Anthropic, OpenAI or OpenRouter API key", scoped: true, run: loginCommand,
     ask: pick(async () => ok({ title: "sign in   (/login <provider> <name>)", choices: [
       { value: "anthropic", label: "anthropic ", detail: "claude subscription", current: false },
       { value: "openai", label: "openai    ", detail: "chatgpt / codex subscription", current: false },
       { value: "gemini", label: "gemini    ", detail: "Google account for Gemini", current: false },
+      { value: "anthropic --key", label: "anthropic ", detail: "API key", current: false },
+      { value: "openai --key", label: "openai    ", detail: "API key", current: false },
+      { value: "openrouter", label: "openrouter", detail: "API key", current: false },
     ] })) },
-  { name: "logout", args: "gemini [name]", description: "sign out of Google or forget a saved Google account label", scoped: true, ask: null, run: logoutCommand },
+  { name: "logout", args: "gemini [name] | openrouter|openai|anthropic <name>", description: "sign out of Google, forget a saved Google account label, or remove an API-key account", scoped: true, ask: null, run: logoutCommand },
   { name: "gemini", args: "", description: "open Google’s CLI in the current project", scoped: true, ask: null,
     run: async (_args, ctx) => {
       const chat = await ctx.conversation();
