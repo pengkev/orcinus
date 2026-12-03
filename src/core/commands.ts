@@ -164,7 +164,7 @@ async function loginCommand(args: string[], ctx: CommandContext): Promise<Result
   const { provider, profile } = request.data;
   const id = `${provider}:${profile}`;
   const keyed = "apiKey" in request.data;
-  if (!keyed && apiKeyProfiles(provider).includes(profile)) return fail(`${id} is an API-key account; /logout ${provider} ${profile} first or choose another name.`);
+  if (!keyed && provider !== "openrouter" && apiKeyProfiles(provider).includes(profile)) return fail(`${id} is an API-key account; /logout ${provider} ${profile} first or choose another name.`);
   const signed = "apiKey" in request.data ? await saveKey(request.data, ctx)
     : await signIn(request.data, { write: ctx.write, openBrowser: ctx.openBrowser, ...(ctx.signal === null ? {} : { signal: ctx.signal }) });
   if (!signed.ok) return signed;
@@ -228,14 +228,15 @@ export const COMMANDS: CoreCommand[] = [
       if (listed.length === 0) return fail("no accounts; login signs in");
       return ok({ title: "accounts: enter selects an account", choices: listed });
     }) },
-  { name: "login", args: "gemini <name> | openai|anthropic <name> [--import|--key] | openrouter <name>", description: "sign in to Anthropic, OpenAI or Google, or save an Anthropic, OpenAI or OpenRouter API key", scoped: true, run: loginCommand,
+  { name: "login", args: "gemini <name> | openai|anthropic <name> [--import|--key] | openrouter <name> [--key]", description: "sign in to Anthropic, OpenAI, Google or OpenRouter, or save an Anthropic, OpenAI or OpenRouter API key", scoped: true, run: loginCommand,
     ask: pick(async () => ok({ title: "sign in   (/login <provider> <name>)", choices: [
       { value: "anthropic", label: "anthropic ", detail: "claude subscription", current: false },
       { value: "openai", label: "openai    ", detail: "chatgpt / codex subscription", current: false },
       { value: "gemini", label: "gemini    ", detail: "Google account for Gemini", current: false },
+      { value: "openrouter", label: "openrouter", detail: "OpenRouter account", current: false },
       { value: "anthropic --key", label: "anthropic ", detail: "API key", current: false },
       { value: "openai --key", label: "openai    ", detail: "API key", current: false },
-      { value: "openrouter", label: "openrouter", detail: "API key", current: false },
+      { value: "openrouter --key", label: "openrouter", detail: "API key", current: false },
     ] })) },
   { name: "logout", args: "gemini [name] | openrouter|openai|anthropic <name>", description: "sign out of Google, forget a saved Google account label, or remove an API-key account", scoped: true, ask: null, run: logoutCommand },
   { name: "gemini", args: "", description: "open Google’s CLI in the current project", scoped: true, ask: null,

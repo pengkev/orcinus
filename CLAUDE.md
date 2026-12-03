@@ -89,8 +89,10 @@ What the core is:
   one; a host of another build is stopped only by a client that started after it; hooks other than `tool.after`
   and reads are asked again when the host restarted mid-call; the host exits when its `meta.json` is gone.
 - Accounts (`src/api/auth/`): a named account is `<provider>:<name>`. Subscriptions (Claude, Codex OAuth) and API
-  keys (`orca login openrouter <name>`, `orca login openai|anthropic <name> --key`; `src/api/auth/api-keys.ts`,
-  stored 0600 under `.runtime/auth/api-keys/<provider>/`, checked once on save) share `/accounts`, `/model` and the
+  keys (`orca login openrouter|openai|anthropic <name> --key`; `src/api/auth/api-keys.ts`, stored 0600 under
+  `.runtime/auth/api-keys/<provider>/`, checked once on save). `orca login openrouter <name>` gets that key through
+  OpenRouter's OAuth PKCE flow (`loginOpenRouter`, sharing `loginOAuth`'s callback server; it overwrites the same
+  file). All share `/accounts`, `/model` and the
   per-provider selection in config.toml (`account`, `openaiAccount`, `openrouterAccount`). The model picks the
   provider (`providerFor`): `claude*` Anthropic, ids with a `/` OpenRouter, the rest OpenAI. Anthropic keys use the
   native Messages client, OpenAI keys the Responses API on api.openai.com, OpenRouter Chat Completions

@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { fail, ok, paths, type Result } from "../../config";
-import { CredentialError, loginOAuth, parseProfile, validateProfile, type OAuthTokens, withCredentialLock, writeTokens, type Fetch, type LoginOptions } from "./oauth";
+import { CredentialError, loginOAuth, standardQuery, subscriptionPrompt, parseProfile, validateProfile, type OAuthTokens, withCredentialLock, writeTokens, type Fetch, type LoginOptions } from "./oauth";
 
 export const CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 export const CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token";
@@ -157,9 +157,9 @@ export async function loginCodex(profile: string, options: LoginOptions): Promis
   const named = parseProfile(profile);
   if (!named.ok) return named;
   return loginOAuth({
-    label: "chatgpt (codex)", authorizeURL: "https://auth.openai.com/oauth/authorize", clientId: CODEX_CLIENT_ID,
-    scope: "openid profile email offline_access", port: 1455, callbackPath: "/auth/callback",
-    extraParams: { id_token_add_organizations: "true", codex_cli_simplified_flow: "true", originator: "codex_cli_rs" },
+    label: "chatgpt (codex)", prompt: subscriptionPrompt("chatgpt (codex)"), authorizeURL: "https://auth.openai.com/oauth/authorize",
+    query: standardQuery(CODEX_CLIENT_ID, "openid profile email offline_access", { id_token_add_organizations: "true", codex_cli_simplified_flow: "true", originator: "codex_cli_rs" }),
+    denialOmitsState: false, port: 1455, callbackPath: "/auth/callback",
     async exchange(body, fetcher, signal) {
       const tokens = await requestTokens(body, fetcher, undefined, signal);
       if (!tokens.ok) return fail(tokens.error.message);

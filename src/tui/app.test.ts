@@ -311,7 +311,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       ));
       try {
         const t = await app(home.path());
-        await t.command("/login openrouter work");
+        await t.command("/login openrouter work --key");
         expect(await t.shows("API key for openrouter:work")).toContain("API key for openrouter:work");
         expect(keyLogRedacted()).toBe(true);
         await t.type("sk-or-typed");

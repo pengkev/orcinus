@@ -4,9 +4,11 @@ import { join } from "node:path";
 import { z } from "zod";
 import { errorMessage, fail, ok, paths, type Result } from "../../config";
 import type { ProviderName } from "./accounts";
-import { parseProfile, validateProfile, withCredentialLock, writeTokens, type Fetch } from "./oauth";
+import { loginOAuth, parseProfile, validateProfile, withCredentialLock, writeTokens, type Fetch, type LoginOptions } from "./oauth";
 
 export const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
+export const OPENROUTER_AUTHORIZE_URL = "https://openrouter.ai/auth";
+export const OPENROUTER_KEYS_URL = `${OPENROUTER_BASE_URL}/auth/keys`;
 export const OPENAI_API_BASE_URL = "https://api.openai.com/v1";
 export const ANTHROPIC_API_BASE_URL = "https://api.anthropic.com";
 
@@ -80,4 +82,45 @@ export async function forgetApiKey(provider: ProviderName, profile: string): Pro
   if (!existsSync(path)) return fail(`no API-key account ${provider}:${named.data}`);
   await withCredentialLock(path, () => rm(path, { force: true }));
   return ok(`removed API-key account ${provider}:${named.data}`);
+}
+
+const mintedKey = z.object({ key: apiKey });
+
+async function exchangeOpenRouterCode(profile: string, code: string, verifier: string, fetcher: Fetch, signal: AbortSignal): Promise<Result<null>> {
+  let response: Response;
+  try {
+    response = await fetcher(OPENROUTER_KEYS_URL, {
+      method: "POST", redirect: "error", signal,
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({ code, code_verifier: verifier, code_challenge_method: "S256" }),
+    });
+  } catch (error) {
+    if (signal.aborted) return fail("OpenRouter login cancelled.");
+    return fail(`could not reach OpenRouter to finish the login: ${errorMessage(error)}`);
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    return fail(`OpenRouter refused the login (HTTP ${String(response.status)}); nothing was saved. Try again, or use --key.`);
+  }
+  const parsed = mintedKey.safeParse(await response.json().catch((): unknown => null));
+  if (!parsed.success) return fail("OpenRouter returned an unreadable key; nothing was saved.");
+  if (signal.aborted) return fail("OpenRouter login cancelled.");
+  const path = apiKeyPath("openrouter", profile);
+  await withCredentialLock(path, () => writeTokens(path, { apiKey: parsed.data.key }, signal));
+  return ok(null);
+}
+
+export async function loginOpenRouter(profile: string, options: LoginOptions): Promise<Result<null>> {
+  const named = parseProfile(profile);
+  if (!named.ok) return named;
+  return loginOAuth({
+    label: "OpenRouter", prompt: "sign in with your OpenRouter account in your browser:", authorizeURL: OPENROUTER_AUTHORIZE_URL,
+    query: ({ challenge, state, redirectUri }) => ({ callback_url: redirectUri, code_challenge: challenge, code_challenge_method: "S256", state, key_label: `orca (${named.data})` }),
+    denialOmitsState: true, port: 0, callbackPath: "/callback",
+    async exchange(body, fetcher, signal) {
+      const code = body.code, verifier = body.code_verifier;
+      if (code === undefined || verifier === undefined) return fail("OpenRouter login did not return a code; try again.");
+      return exchangeOpenRouterCode(named.data, code, verifier, fetcher, signal);
+    },
+  }, options);
 }

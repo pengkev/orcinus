@@ -396,7 +396,7 @@ describe("orca logout gemini", () => {
 describe("API-key accounts", () => {
   const home = tempHome("cli-api-keys");
 
-  test("login openrouter checks and saves the key, selects it for the chat, /model lists OpenRouter models, effort is refused and logout removes it", async () => {
+  test("login openrouter --key checks and saves the key, selects it for the chat, /model lists OpenRouter models, effort is refused and logout removes it", async () => {
     const run = (name: string) => {
       const found = command(name)?.run ?? null;
       if (found === null) throw new Error(`missing ${name} command`);
@@ -417,9 +417,9 @@ describe("API-key accounts", () => {
     try {
       const written: string[] = [];
       const ctx = (key: string): CommandContext => ({ ...cliContext(chat.id, home.path(), text => { written.push(text); }), secret: async () => ok(key) });
-      expect(await run("login")(["openrouter", "work"], ctx("sk-or-bad"))).toEqual(fail("OpenRouter rejected this API key; nothing was saved."));
+      expect(await run("login")(["openrouter", "work", "--key"], ctx("sk-or-bad"))).toEqual(fail("OpenRouter rejected this API key; nothing was saved."));
       expect(existsSync(join(paths.runtime, "auth", "api-keys", "openrouter", "work.json"))).toBe(false);
-      const saved = await run("login")(["openrouter", "work"], ctx("sk-or-good"));
+      const saved = await run("login")(["openrouter", "work", "--key"], ctx("sk-or-good"));
       expect(saved).toEqual(ok("signed in to openrouter:work; openrouter:work selected; this chat keeps claude-sonnet-5-5 until you pick a model for it with /model <id> (for example acme/coder)"));
       expect(written.join("")).not.toContain("sk-or-good");
       expect((await readConversation(chat.id))?.model).toBeNull();

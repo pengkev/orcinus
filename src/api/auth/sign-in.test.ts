@@ -13,14 +13,14 @@ import { CLAUDE_BETAS } from "../anthropic";
 import { clearCatalogEfforts, modelCapabilities } from "../model/capabilities";
 import type { CompleteRequest, Provider } from "../provider";
 import { accounts } from "./accounts";
-import { apiKeyPath, forgetApiKey, readApiKey, saveApiKey } from "./api-keys";
+import { apiKeyPath, forgetApiKey, loginOpenRouter, readApiKey, saveApiKey } from "./api-keys";
 import { runAntigravity } from "./antigravity";
 import { loginAntigravityBrowser, logoutAntigravity } from "./antigravity-browser";
 import { checkAntigravityProfile, forgetAntigravityProfile, readAntigravityProfiles, selectAntigravityProfile } from "./antigravity-profiles";
 import { CLAUDE_CLIENT_ID, CLAUDE_TOKEN_URL, claudeCredentials, claudeCredentialsPath, claudeProfiles, importClaudeCode, loginClaude, readClaudeTokens, saveClaudeTokens } from "./claude";
 import { CODEX_CLIENT_ID, CODEX_TOKEN_URL, codexCredentials, codexCredentialsPath, importCodex, loginCodex, readCodexTokens, saveCodexTokens } from "./codex";
 import { parseLogin, type LoginRequest } from "./login";
-import { breakStaleLock, withCredentialLock } from "./oauth";
+import { breakStaleLock, withCredentialLock, type Fetch } from "./oauth";
 
 describe("/login arguments", () => {
   const accepted: [string[], LoginRequest][] = [
@@ -31,7 +31,7 @@ describe("/login arguments", () => {
     [["anthropic", "work", "--import"], { provider: "anthropic", profile: "work", imported: true }],
     [["openai", "work", "--key"], { provider: "openai", profile: "work", apiKey: true }],
     [["anthropic", "work", "--key"], { provider: "anthropic", profile: "work", apiKey: true }],
-    [["openrouter", "work"], { provider: "openrouter", profile: "work", apiKey: true }],
+    [["openrouter", "work"], { provider: "openrouter", profile: "work", imported: false }],
     [["openrouter", "work", "--key"], { provider: "openrouter", profile: "work", apiKey: true }],
   ];
   const refused = [[], ["google", "work"], ["openai"], ["anthropic"],
@@ -99,6 +99,109 @@ describe("the OAuth sign-in flow", () => {
     const second = withCredentialLock(path, async () => { order.push("b"); });
     await Promise.all([first, second]);
     expect(order).toEqual(["a-start", "a-end", "b"]);
+  });
+});
+
+describe("OpenRouter browser login", () => {
+  const required = <T>(value: T | null | undefined): T => {
+    if (value === null || value === undefined) throw new Error("missing test value");
+    return value;
+  };
+  const bodyText = (body: RequestInit["body"]): string => typeof body === "string" ? body : "";
+  let home: string;
+  let previousHome: string | undefined;
+  beforeEach(() => {
+    previousHome = process.env.ORCA_HOME;
+    home = mkdtempSync(join(tmpdir(), "orca-openrouter-auth-"));
+    process.env.ORCA_HOME = home;
+  });
+  afterEach(() => {
+    if (previousHome === undefined) delete process.env.ORCA_HOME;
+    else process.env.ORCA_HOME = previousHome;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const callbackOf = (authorization: URL): URL => {
+    const target = new URL(required(authorization.searchParams.get("callback_url")));
+    target.hostname = "127.0.0.1";
+    return target;
+  };
+
+  test("PKCE login checks state, exchanges the code for a labelled key and saves it privately", async () => {
+    let authorization = new URL("https://unset.invalid");
+    let callback: Promise<void> | undefined;
+    let written = "";
+    const exchanges: { url: string; redirect: RequestInit["redirect"]; type: string | null; body: unknown }[] = [];
+    const login = loginOpenRouter("work", {
+      write: (text) => { written += text; },
+      openBrowser(url) {
+        authorization = new URL(url);
+        callback = (async () => {
+          const target = callbackOf(authorization);
+          target.search = new URLSearchParams({ code: "test-code", state: "wrong-state" }).toString();
+          expect((await fetch(target)).status).toBe(400);
+          target.search = new URLSearchParams({ code: "test-code" }).toString();
+          expect((await fetch(target)).status).toBe(400);
+          expect(await readApiKey("openrouter", "work")).toBeNull();
+          target.searchParams.set("state", required(authorization.searchParams.get("state")));
+          const response = await fetch(target);
+          expect(response.status).toBe(200);
+        })();
+      },
+      async fetcher(url, init) {
+        exchanges.push({ url, redirect: init.redirect, type: new Headers(init.headers).get("content-type"), body: JSON.parse(bodyText(init.body)) });
+        return Response.json({ key: "sk-or-v1-minted", user_id: "user_1" });
+      },
+    });
+    expect(await login).toEqual(ok(null));
+    await callback;
+    expect(authorization.origin + authorization.pathname).toBe("https://openrouter.ai/auth");
+    expect([...authorization.searchParams.keys()].sort()).toEqual(["callback_url", "code_challenge", "code_challenge_method", "key_label", "state"]);
+    expect(authorization.searchParams.get("code_challenge_method")).toBe("S256");
+    expect(authorization.searchParams.get("key_label")).toBe("orca (work)");
+    expect(required(authorization.searchParams.get("callback_url"))).toMatch(/^http:\/\/localhost:\d+\/callback$/);
+    expect(written).toContain("sign in with your OpenRouter account in your browser:");
+    expect(exchanges).toHaveLength(1);
+    const [exchange] = exchanges;
+    expect(exchange?.url).toBe("https://openrouter.ai/api/v1/auth/keys");
+    expect(exchange?.redirect).toBe("error");
+    expect(exchange?.type).toBe("application/json");
+    const body = z.object({ code: z.string(), code_verifier: z.string(), code_challenge_method: z.string() }).strict().parse(exchange?.body);
+    expect(body.code).toBe("test-code");
+    expect(body.code_challenge_method).toBe("S256");
+    expect(createHash("sha256").update(body.code_verifier).digest("base64url")).toBe(required(authorization.searchParams.get("code_challenge")));
+    expect(await readApiKey("openrouter", "work")).toBe("sk-or-v1-minted");
+    expect(statSync(apiKeyPath("openrouter", "work")).mode & 0o777).toBe(0o600);
+    expect(written).not.toContain("sk-or-v1-minted");
+    expect(existsSync(join(home, ".runtime", "login-url.txt"))).toBe(false);
+  });
+
+  test("a denial without state ends the login; refused, unreadable and cancelled exchanges save nothing", async () => {
+    const run = (deliver: (target: URL, state: string) => Promise<void>, fetcher: Fetch, signal: AbortSignal | null = null) => {
+      let delivered: Promise<void> = Promise.resolve();
+      const login = loginOpenRouter("work", {
+        write() {}, fetcher, ...(signal === null ? {} : { signal }),
+        openBrowser(url) {
+          const authorization = new URL(url);
+          delivered = deliver(callbackOf(authorization), required(authorization.searchParams.get("state")));
+        },
+      });
+      return login.then(async result => { await delivered.catch(() => {}); return result; });
+    };
+    const unused: Fetch = async () => { throw new Error("no exchange expected"); };
+    expect(await run(async target => {
+      target.search = new URLSearchParams({ error: "access_denied" }).toString();
+      expect((await fetch(target)).status).toBe(400);
+    }, unused)).toEqual(fail("OpenRouter login was cancelled or denied; try logging in again."));
+    const approve = async (target: URL, state: string) => { target.search = new URLSearchParams({ code: "test-code", state }).toString(); await fetch(target); };
+    expect(await run(approve, async () => Response.json({ error: "forbidden" }, { status: 403 })))
+      .toEqual(fail("OpenRouter refused the login (HTTP 403); nothing was saved. Try again, or use --key."));
+    expect(await run(approve, async () => Response.json({ key: "two words" })))
+      .toEqual(fail("OpenRouter returned an unreadable key; nothing was saved."));
+    expect(await run(approve, async () => new Response("not json")))
+      .toEqual(fail("OpenRouter returned an unreadable key; nothing was saved."));
+    const abort = new AbortController();
+    expect(await run(async () => { abort.abort(); }, unused, abort.signal)).toEqual(fail("OpenRouter login cancelled."));
+    expect(await readApiKey("openrouter", "work")).toBeNull();
   });
 });
 

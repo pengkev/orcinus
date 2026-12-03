@@ -880,7 +880,7 @@ export class App {
         args = [picked];
         if (c.name === "login") {
           const [provider = picked, ...flags] = picked.split(" ");
-          const name = await this.ask({ kind: "input", prompt: `Account name for ${provider}${provider === "openrouter" || flags.length > 0 ? " (API key)" : ""}: `, initial: "", secret: false });
+          const name = await this.ask({ kind: "input", prompt: `Account name for ${provider}${flags.length > 0 ? " (API key)" : ""}: `, initial: "", secret: false });
           if (name === null) return;
           args = [provider, name.trim(), ...flags];
         }

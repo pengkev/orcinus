@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { fail, ok, paths, type Result } from "../../config";
-import { CredentialError, loginOAuth, parseProfile, validateProfile, withCredentialLock, writeTokens, type Fetch, type LoginOptions, type OAuthTokens as ClaudeTokens } from "./oauth";
+import { CredentialError, loginOAuth, standardQuery, subscriptionPrompt, parseProfile, validateProfile, withCredentialLock, writeTokens, type Fetch, type LoginOptions, type OAuthTokens as ClaudeTokens } from "./oauth";
 
 export const CLAUDE_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 export const CLAUDE_TOKEN_URL = "https://platform.claude.com/v1/oauth/token";
@@ -157,8 +157,8 @@ export async function loginClaude(profile: string, options: LoginOptions): Promi
   const named = parseProfile(profile);
   if (!named.ok) return named;
   return loginOAuth({
-    label: "claude", authorizeURL: "https://claude.ai/oauth/authorize", clientId: CLAUDE_CLIENT_ID,
-    scope: SCOPES, port: 53692, callbackPath: "/callback", extraParams: { code: "true" },
+    label: "claude", prompt: subscriptionPrompt("claude"), authorizeURL: "https://claude.ai/oauth/authorize",
+    query: standardQuery(CLAUDE_CLIENT_ID, SCOPES, { code: "true" }), denialOmitsState: false, port: 53692, callbackPath: "/callback",
     async exchange(body, fetcher, signal) {
       const tokens = await requestTokens(body, fetcher, undefined, signal);
       if (!tokens.ok) return fail(tokens.error.message);

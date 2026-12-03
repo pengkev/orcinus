@@ -36,19 +36,22 @@ orchestrator’s Orca tools, so shell commands go through the same checks and en
 providers. Plugins that need to change the model request itself still require an Orca-managed provider.
 Open `/gemini` if Google asks you to verify your account.
 
-### API keys (OpenRouter, OpenAI, Anthropic)
+### OpenRouter and API keys
 
 ```sh
-orca login openrouter work         # OpenRouter is API-key only
+orca login openrouter work         # sign in to OpenRouter in the browser
+orca login openrouter work --key   # or paste an OpenRouter API key
 orca login openai work --key
 orca login anthropic work --key
 ```
 
-Orca asks for the key without showing it, checks it once with the provider and saves it under `~/.orca` (only
-your user can read it). In the TUI, `/login` lists the API-key choices next to the subscription sign-ins. Pick
-the account with `/accounts openrouter:work`, then a model with `/model <id>` (OpenRouter models look like
-`anthropic/claude-sonnet-4.5`); the chat keeps its model until you do. `/logout openrouter work` removes a saved key. OpenRouter accounts have no
-reasoning effort, fast mode or web search; an OpenAI key has no web search.
+`orca login openrouter <name>` opens OpenRouter in the browser and saves the key it issues (labelled
+`orca (<name>)` in your OpenRouter keys). With `--key`, Orca asks for the key without showing it and checks it
+once with the provider. Keys are saved under `~/.orca` (only your user can read them). In the TUI, `/login` lists
+these choices next to the subscription sign-ins. Pick the account with `/accounts openrouter:work`, then a model
+with `/model <id>` (OpenRouter models look like `anthropic/claude-sonnet-4.5`); the chat keeps its model until
+you do. `/logout openrouter work` removes a saved key. OpenRouter accounts have no reasoning effort, fast mode or
+web search; an OpenAI key has no web search.
 
 ## Then
 
