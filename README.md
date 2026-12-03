@@ -31,7 +31,10 @@ In an Orca chat, run `/login gemini personal` and choose your Google account. Th
 
 Names like `personal` and `work` are local labels. Google’s CLI keeps one account signed in per OS user.
 Use `/accounts gemini:work` to switch labels or `/logout gemini work` to forget one.
-Gemini handles text turns with its own tools and history. Open `/gemini` if Google asks you to verify your account.
+Gemini handles text turns and keeps its own conversation history. In chats with plugins, Gemini calls the
+orchestrator’s Orca tools, so shell commands go through the same checks and environment setup as other
+providers. Plugins that need to change the model request itself still require an Orca-managed provider.
+Open `/gemini` if Google asks you to verify your account.
 
 ## Then
 

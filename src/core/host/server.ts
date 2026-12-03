@@ -16,6 +16,7 @@ import type { Attach, BackgroundContext, Links, PluginContext, Runner, UiHost } 
 import { plainRunner } from "../runner/plain";
 import { fileConfirm, runtimeFor } from "../runner/runtime";
 import { resolveModel } from "../session";
+import { geminiToolProvider } from "../antigravity-chat";
 import type { Provider } from "../../api";
 import type { ToolContext } from "../tools/registry";
 import { trustState } from "../trust";
@@ -47,10 +48,17 @@ const Queued = z.object({ id: z.string(), name: z.string(), from: z.string(), pa
 const MessageRecord = z.custom<Message>(value => z.looseObject({ id: z.string(), from: z.string(), text: z.string() }).safeParse(value).success);
 const RequestShapeRecord = z.object({ system: z.string(), messages: z.array(z.custom<never>(() => true)), tools: z.array(z.custom<never>(() => true)) });
 
-const lazyProvider = (conversation: string, model: string): Provider => {
+const lazyProvider = (conversation: string, caller: CallerInfo): Provider => {
   let resolved: Promise<Provider> | null = null;
+  const resolveFor = async (): Promise<Provider> => {
+    const meta = await readConversation(conversation);
+    if (meta !== null && meta.antigravity !== null && caller.role === "orchestrator") return geminiToolProvider;
+    const r = await resolveModel(conversation, caller.model);
+    if (!r.ok) throw new Error(r.error);
+    return r.data.provider;
+  };
   const get = async (): Promise<Provider> => {
-    resolved ??= resolveModel(conversation, model).then(r => { if (!r.ok) throw new Error(r.error); return r.data.provider; });
+    resolved ??= resolveFor();
     return resolved;
   };
   return { name: "anthropic", complete: async req => (await get()).complete(req), models: async () => (await get()).models() };
@@ -243,7 +251,7 @@ export class PluginHost {
     if (label !== null) await this.view({ id: caller.callId, agent: caller.agent, tool, label, whole, summary: null, failed: false, fold: [] });
     const ctx: ToolContext = {
       conversation: this.conversation, agent: caller.agent, role: caller.role, branch: caller.branch, cwd: caller.cwd, data: caller.data, trusted: caller.trusted,
-      pluginSkills: caller.pluginSkills, guard: [], callId: caller.callId, signal, model: caller.model, provider: lazyProvider(this.conversation, caller.model), settings: null,
+      pluginSkills: caller.pluginSkills, guard: [], callId: caller.callId, signal, model: caller.model, provider: lazyProvider(this.conversation, caller), settings: null,
       runtime: runtimeFor(this.conversation, caller.agent, fileConfirm(this.conversation, caller.agent, signal)), links: this.links(name),
     };
     const run = await plugin.tool(tool, input, ctx);

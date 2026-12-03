@@ -2,7 +2,7 @@ import { agyOutput } from "./auth/antigravity";
 import { z } from "zod";
 import { fail, ok, parseJson, type Result } from "../config/result";
 
-type Turn = {
+export type AntigravityTurn = {
   prompt: string;
   cwd: string;
   model: string | null;
@@ -11,7 +11,7 @@ type Turn = {
   onText: (delta: string) => void;
 };
 
-type Reply = { conversationId: string; text: string };
+export type AntigravityReply = { conversationId: string; text: string };
 
 const eventSchema = z.object({ event: z.string(), conversation_id: z.string().optional(), step_update: z.unknown().optional(), result: z.unknown().optional() });
 const stepSchema = z.object({ step_type: z.string(), conversation_id: z.string().optional(), text_delta: z.string().optional() });
@@ -38,7 +38,7 @@ function failedStatus(status: string, detail: string): string {
   return "Gemini could not finish the turn. Open /gemini to see Google’s diagnostics.";
 }
 
-export async function runAntigravityTurn(turn: Turn, searchPath: string): Promise<Result<Reply>> {
+export async function runAntigravityTurn(turn: AntigravityTurn, searchPath: string): Promise<Result<AntigravityReply>> {
   const isAborted = (): boolean => turn.signal.aborted;
   if (isAborted()) return fail(cancelled);
   const binary = searchPath.length === 0 ? null : Bun.which("agy", { PATH: searchPath });
@@ -57,7 +57,7 @@ export async function runAntigravityTurn(turn: Turn, searchPath: string): Promis
       return true;
     }
     let streamed = "";
-    let reply: Reply | null = null;
+    let reply: AntigravityReply | null = null;
 
     try {
       for await (const line of output.lines(maxOutputBytes)) {
