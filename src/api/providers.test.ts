@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Anthropic from "@anthropic-ai/sdk";
@@ -617,6 +617,14 @@ describe("usage accounting", () => {
     expect(events[0]).toMatchObject({ account: "anthropic:personal", errorKind: "exhausted", errorReason: "rate-limit", httpStatus: 429, ok: false });
   });
 
+  test("a rejected API-key account is told to log in again with --key", async () => {
+    prior = process.env.ORCA_HOME; home = await mkdtemp(join(tmpdir(), "orca-usage-key-")); process.env.ORCA_HOME = home;
+    await mkdir(join(home, ".runtime", "auth", "api-keys", "openai"), { recursive: true });
+    await writeFile(join(home, ".runtime", "auth", "api-keys", "openai", "work.json"), JSON.stringify({ apiKey: "sk-test" }));
+    const provider = metered({ ...fakeProvider([]), account: "openai:work", complete: async () => { throw new ModelRequestError("permanent", 401, "authentication"); } });
+    await expect(provider.complete({ model: "test", messages: [], tools: [], maxTokens: 10, onText() {} })).rejects.toThrow("Sign in again with: orca login openai work --key");
+  });
+
   test("account-specific authentication guidance survives metering", async () => {
     prior = process.env.ORCA_HOME; home = await mkdtemp(join(tmpdir(), "orca-usage-auth-")); process.env.ORCA_HOME = home;
     const provider = metered({ ...fakeProvider([]), account: "openai:work", complete: async () => { throw new ModelRequestError("permanent", 401, "authentication"); } });
@@ -1046,8 +1054,9 @@ describe("OpenAI API keys", () => {
     expect(await provider.models()).toEqual(["gpt-5", "gpt-4.1"]);
     expect((await provider.complete({ model: "gpt-4.1", system: "sys", messages: [{ role: "user", content: "hi" }], tools: [], maxTokens: 100, onText() {} })).stop).toBe("end");
     await provider.complete({ model: "gpt-5", messages: [{ role: "user", content: "hi" }], tools: [], maxTokens: 100, onText() {} });
-    const [plain, reasoning] = seen.filter(request => request.url.endsWith("/responses"));
-    if (plain === undefined || reasoning === undefined) throw new Error("missing responses requests");
+    await provider.complete({ model: "gpt-5-chat-latest", messages: [{ role: "user", content: "hi" }], tools: [], maxTokens: 100, onText() {} });
+    const [plain, reasoning, chat] = seen.filter(request => request.url.endsWith("/responses"));
+    if (plain === undefined || reasoning === undefined || chat === undefined) throw new Error("missing responses requests");
     expect(plain.url).toBe("https://api.openai.com/v1/responses");
     expect(plain.headers.get("authorization")).toBe("Bearer sk-test-key");
     expect(plain.headers.get("chatgpt-account-id")).toBeNull();
@@ -1058,5 +1067,9 @@ describe("OpenAI API keys", () => {
     const second = z.record(z.string(), z.unknown()).parse(await reasoning.json());
     expect(second.instructions).toBeUndefined();
     expect(second.include).toEqual(["reasoning.encrypted_content"]);
+    expect(second.reasoning).toBeUndefined();
+    const third = z.record(z.string(), z.unknown()).parse(await chat.json());
+    expect(third.include).toBeUndefined();
+    expect(third.reasoning).toBeUndefined();
   });
 });

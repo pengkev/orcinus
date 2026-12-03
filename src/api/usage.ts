@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { BUILD_ID, usageEvent } from "../config";
 import type { CompleteRequest, Provider } from "./provider";
+import { apiKeyProfiles } from "./auth/api-keys";
 import { diagnoseModelError, ModelRequestError } from "./errors";
 
 type Trace = NonNullable<CompleteRequest["trace"]>;
@@ -22,7 +23,8 @@ export function metered(provider: Provider): Provider {
       const signIn = error.reason === "authentication" || error.reason === "credentials-invalid"
         || (error.reason === "oauth-http" && [400, 401, 403].includes(error.oauthStatus ?? 0));
       const [name, profile] = account.split(":");
-      const hint = signIn && profile !== undefined && profile !== "" ? ` Sign in again with: orca login ${name} ${profile}` : "";
+      const keyed = (name === "openai" || name === "anthropic") && profile !== undefined && apiKeyProfiles(name).includes(profile);
+      const hint = signIn && profile !== undefined && profile !== "" ? ` Sign in again with: orca login ${name} ${profile}${keyed ? " --key" : ""}` : "";
       error.message = `${account}: ${error.message}${hint}`;
     }
     return error;

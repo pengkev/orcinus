@@ -131,7 +131,16 @@ function keyClient(key: string): OpenAI {
   });
 }
 
-const reasoningModel = (model: string): boolean => /^(o\d|gpt-5|gpt-6|codex)/.test(model);
+const reasoningModel = (model: string): boolean => /^(o\d|gpt-5|gpt-6|codex)/.test(model) && !/-chat/.test(model);
+
+function keyRequestSettings(settings: Pick<CodexRequestBody, "reasoning" | "service_tier">, reasoning: boolean): Pick<CodexRequestBody, "reasoning" | "service_tier" | "include"> {
+  const effort = settings.reasoning?.effort;
+  return {
+    ...(reasoning ? { include: ["reasoning.encrypted_content"] } : {}),
+    ...(reasoning && effort !== undefined && effort !== null ? { reasoning: { effort } } : {}),
+    ...(settings.service_tier !== undefined ? { service_tier: settings.service_tier } : {}),
+  };
+}
 const chatModel = (model: string): boolean => /^(gpt-|o\d|codex|chatgpt)/.test(model) && !/(audio|realtime|tts|transcribe|image|search|embedding|instruct|moderation)/.test(model);
 const apiModels = z.object({ data: z.array(z.object({ id: z.string(), created: z.number().nullish() }).loose()) });
 
@@ -169,12 +178,11 @@ function responsesProvider(auth: ResponsesAuth, options: { recovery?: RecoveryPo
       const system = req.system;
       const instructions = auth.kind === "key" ? (system !== undefined && system !== "" ? { instructions: system } : {})
         : { instructions: system !== undefined && system !== "" ? `You are Codex, an AI coding agent.\n\n${system}` : "You are Codex, an AI coding agent." };
-      const reasoning = auth.kind === "codex" || reasoningModel(req.model);
       const body: CodexRequestBody = {
         model: req.model, input, ...instructions,
         store: false, stream: true, parallel_tool_calls: true,
         prompt_cache_key: cacheKey,
-        ...(reasoning ? { ...settings, include: ["reasoning.encrypted_content"] } : settings.service_tier !== undefined ? { service_tier: settings.service_tier } : {}),
+        ...(auth.kind === "codex" ? { ...settings, include: ["reasoning.encrypted_content"] } : keyRequestSettings(settings, reasoningModel(req.model))),
         ...(req.tools.length > 0 ? { tools: toResponseTools(req.tools), tool_choice: "auto" } : {}),
       };
       let refreshed = false;
