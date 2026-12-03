@@ -1,3 +1,4 @@
+import type { Part } from "./host/api";
 import type { MessageParam } from "@anthropic-ai/sdk/resources/messages";
 
 export type Role = "orchestrator" | "worker";
@@ -17,7 +18,10 @@ export type Entry =
   | { type: "message"; uuid: string; parent: string | null; ts: string; message: MessageParam; inbox: Message[] }
   | { type: "summary"; uuid: string; parent: string | null; ts: string; text: string; retained: MessageParam[]; memory: RollingMemory | null }
   | { type: "meta"; uuid: string; parent: string | null; ts: string; role: Role; agent: string; model: string; plugins: string[] }
-  | { type: "replies"; uuid: string; parent: string | null; ts: string; messages: { from: string; text: string }[] };
+  | { type: "replies"; uuid: string; parent: string | null; ts: string; messages: { from: string; text: string }[] }
+  | BlockEntry;
+
+export type BlockEntry = { type: "block"; uuid: string; parent: string | null; ts: string; id: string; plugin: string; kind: string; title: string | null; data: unknown; model: string | null; parts: Part[] | null };
 
 export type NewEntry = Entry extends infer E ? E extends Entry ? Omit<E, "uuid" | "parent" | "ts"> : never : never;
 

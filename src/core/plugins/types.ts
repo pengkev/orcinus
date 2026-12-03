@@ -5,6 +5,7 @@ import type { AgentInfo, Tool, ToolResult } from "../tools/registry";
 import type { Message, Role } from "../types";
 import type { z } from "zod";
 import type { Result } from "../../config";
+import type { AnyContract, Emit, Listener } from "./contracts";
 
 export type StorageScope = "conversation" | "bubble" | "global";
 
@@ -21,15 +22,13 @@ export type PluginContext = {
 
 export type Links = {
   call: (plugin: string, service: string, input: unknown) => Promise<Result<unknown>>;
-  emit: (event: string, payload: unknown) => Promise<Result<number>>;
+  emit: Emit;
   runner: () => Promise<Runner>;
   runnerNamed: (name: string) => Promise<Runner | null>;
 };
 
 export type LinkContext = BackgroundContext & { from: string };
 export type Service = { name: string; about: string; run: (input: unknown, ctx: LinkContext) => Promise<Result<unknown>> };
-export type PluginEvent = { name: string; about: string; check: (payload: unknown) => Result<unknown> };
-export type Listener = { event: string; run: (payload: unknown, ctx: LinkContext) => Promise<void> };
 
 const parsed = <T>(schema: z.ZodType<T>, value: unknown, what: string): Result<T> => {
   const result = schema.safeParse(value);
@@ -38,14 +37,6 @@ const parsed = <T>(schema: z.ZodType<T>, value: unknown, what: string): Result<T
 
 export function defineService<I>(name: string, about: string, input: z.ZodType<I>, run: (input: I, ctx: LinkContext) => Promise<Result<unknown>>): Service {
   return { name, about, run: async (raw, ctx) => { const value = parsed(input, raw, `${name} input`); return value.ok ? run(value.data, ctx) : value; } };
-}
-
-export function defineEvent<P>(name: string, about: string, payload: z.ZodType<P>): PluginEvent {
-  return { name, about, check: raw => parsed(payload, raw, `${name} payload`) };
-}
-
-export function listen<P>(event: string, payload: z.ZodType<P>, run: (payload: P, ctx: LinkContext) => Promise<void>): Listener {
-  return { event, run: async (raw, ctx) => { const value = parsed(payload, raw, `${event} payload`); if (value.ok) await run(value.data, ctx); } };
 }
 
 export type ToolCallInfo = { name: string; input: Record<string, unknown> };
@@ -89,7 +80,7 @@ export type Plugin = {
   retention: Retention[];
   provides: Service[];
   uses: string[];
-  emits: PluginEvent[];
+  emits: readonly AnyContract[];
   on: Listener[];
   ui: string | null;
   background: string | null;
@@ -165,3 +156,5 @@ export function defineBackground(background: PluginBackground): PluginBackground
 
 export type { GuardInput, ShellCommand } from "../tools/bash/guard";
 export type { GuardRule, MemorySection, Result };
+export type { AnyContract, BlockLine, BlockSpan, EventDisplay, Emit, EventContract, EventMapOf, EventName, Listener, PayloadOf } from "./contracts";
+export { defineEvent, defineEvents, on, span } from "./contracts";

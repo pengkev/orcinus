@@ -1,6 +1,6 @@
 import { lstat, mkdir, readlink, rename, symlink, unlink } from "node:fs/promises";
 import { join } from "node:path";
-import { fail, ok, paths, type Result } from "../../config";
+import { errorCode, fail, ok, paths, type Result } from "../../config";
 import { readConversation } from "../conversations";
 
 export const RESERVED_DATA = ["bubble", "global"];
@@ -20,9 +20,19 @@ async function pointLink(root: string, name: string, target: string | null): Pro
   return ok(null);
 }
 
+async function makeInside(dir: string): Promise<boolean> {
+  try { await mkdir(dir, { mode: 0o700 }); return true; }
+  catch (error) {
+    const code = errorCode(error);
+    if (code === "EEXIST") return true;
+    if (code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 export async function ensureDataDirs(conversation: string): Promise<Result<string>> {
   const root = paths.data(conversation);
-  await mkdir(root, { recursive: true, mode: 0o700 });
+  if (!await makeInside(root)) return fail(`no conversation ${conversation}`);
   await mkdir(paths.globalData, { recursive: true, mode: 0o700 });
   const bubble = (await readConversation(conversation))?.bubble ?? null;
   if (bubble !== null) await mkdir(paths.bubbleData(bubble), { recursive: true, mode: 0o700 });
@@ -38,8 +48,7 @@ export async function pluginData(conversation: string, plugin: string, scope: "c
   const base = paths.data(conversation);
   if (scope === "bubble" && ((await readConversation(conversation))?.bubble ?? null) === null) return fail(`${plugin}: this conversation has no bubble yet`);
   const dir = scope === "conversation" ? join(base, plugin) : join(base, scope, plugin);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  return ok(dir);
+  return await makeInside(dir) ? ok(dir) : fail(`no conversation ${conversation}`);
 }
 
 export const DATA_SENTENCE = "Plugin data is under $ORCA_DATA: <plugin>/ for this conversation, bubble/<plugin>/ for its bubble, global/<plugin>/ for all; read it freely, change it only through the plugin's tools.";

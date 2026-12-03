@@ -17,34 +17,43 @@ Orca is a multi-agent harness focused on managing scope. You talk to an orchestr
 curl -fsSL https://raw.githubusercontent.com/wabarurse/orca/main/install.sh | sh
 ```
 
-## Connect a model
+## Log in
 
-Orca uses the OpenAI-compatible Chat Completions API by default. Set `OPENAI_API_KEY` in your environment and run `orca` to use OpenAI with the default model, `gpt-4.1`.
-
-For another deployment, edit `~/.orca/config.toml` (or `$ORCA_HOME/config.toml`). Set `apiBaseUrl` and `model` to the base URL and model ID your deployment provides.
-
-| Deployment | `apiBaseUrl` | Key environment variable |
-| --- | --- | --- |
-| OpenAI | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
-| OpenRouter | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
-| Anthropic's compatibility API | `https://api.anthropic.com/v1` | `ANTHROPIC_API_KEY` |
-| Local server, for example Ollama | `http://localhost:11434/v1` | Optional |
-
-```toml
-apiBaseUrl = "http://localhost:11434/v1"
-model = "your-local-model-id"
-modelContextTokens = 32768
+```sh
+orca login gemini personal
+orca login openai personal
+orca login anthropic personal
 ```
 
-Use a model and server that support streaming Chat Completions and function calling for agent tools. Set `modelContextTokens` to the context size configured on your server. The API route caps each response at 8,192 tokens by default. Set `modelOutputTokens` to adjust that cap to your deployment. Use `/model <id>` to change a conversation's model or `/model` to browse models when the server exposes a model list.
+For Google subscriptions, install [Google’s Antigravity CLI](https://antigravity.google/docs/install/) (`agy`).
+In an Orca chat, run `/login gemini personal` and choose your Google account. The header then shows
+`gemini:personal`. Use `/model` to choose a Gemini model.
 
-The hosted URLs above select their corresponding environment variable automatically. Set `apiKeyEnv` to the **name** of a different environment variable for custom authenticated endpoints. For shell-based configuration, `OPENAI_BASE_URL` is used when `apiBaseUrl` is empty and can be paired with `OPENAI_API_KEY`. Put the key value in your shell environment and keep only the variable name in `config.toml`. Start a fresh Orca process and conversation daemon after changing environment variables.
+Names like `personal` and `work` are local labels. Google’s CLI keeps one account signed in per OS user.
+Use `/accounts gemini:work` to switch labels or `/logout gemini work` to forget one.
+Gemini handles text turns and keeps its own conversation history. In chats with plugins, Gemini calls the
+orchestrator’s Orca tools, so shell commands go through the same checks and environment setup as other
+providers. Plugins that need to change the model request itself still require an Orca-managed provider.
+Open `/gemini` if Google asks you to verify your account.
 
-Set `workerModel` to give worker agents a separate model on the same endpoint. Set `workerContextTokens` for its context window. Without a worker model, workers inherit the conversation model.
+### OpenRouter and API keys
 
-### Subscription accounts
+```sh
+orca login openrouter work         # sign in to OpenRouter in the browser
+orca login openrouter work --key   # or paste an OpenRouter API key
+orca login openai work --key
+orca login anthropic work --key
+```
 
-Set `modelTransport = "subscription"` in the same file and choose a model available to your subscription. Claude model IDs use the Claude Code subscription path. OpenAI model IDs use the Codex subscription path. Sign in with `orca login anthropic` or `orca login openai`. Subscription-native effort, fast mode, and web search are available through these paths.
+`orca login openrouter <name>` opens OpenRouter in the browser and saves the key it issues (labelled
+`orca (<name>)` in your OpenRouter keys). With `--key`, Orca asks for the key without showing it and checks it
+once with the provider. Keys are saved under `~/.orca` (only your user can read them). In the TUI, `/login` lists
+these choices next to the subscription sign-ins. Signing in or picking the account with `/accounts openrouter:work`
+switches the chat to that account and one of its models; `/model <id>` picks another (OpenRouter models look like
+`anthropic/claude-sonnet-4.5`). `/logout openrouter work` removes a saved key. OpenRouter accounts have no reasoning effort, fast mode or
+web search; an OpenAI key has no web search.
+
+Set `workerModel` in `~/.orca/config.toml` to give worker agents their own model (for example `workerModel = "anthropic/claude-sonnet-4.5"`); without it, workers use the chat's model.
 
 ## Then
 

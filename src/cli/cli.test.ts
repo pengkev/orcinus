@@ -1,16 +1,22 @@
-import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { describe, expect, spyOn, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readAntigravityProfiles, selectAntigravityProfile } from "../api/auth/antigravity-profiles";
 import { fail, loadConfig, ok, paths } from "../config";
 import { ensureBubble } from "../core/bubbles";
 import { ensureBuiltinSkills } from "../core/builtin-skills";
-import { COMMANDS, commandUsage } from "../core/commands";
-import { createConversation } from "../core/conversations";
+import { command, COMMANDS, commandUsage, type CommandContext } from "../core/commands";
+import { createConversation, markDeleting, readConversation } from "../core/conversations";
+import { pending } from "../core/inbox";
 import { withInstallation } from "../core/install/installation";
 import { availablePlugins, loadForCheck, registerBuiltins } from "../core/plugins";
 import { tempHome } from "../test/home";
+import { EXAMPLE } from "../test/plugins";
+import type { ProviderName } from "../api/auth";
+import { defaultModel, modelChoices } from "../core/settings";
+import { cliContext, runCommand } from "./commands";
 import { agentGuide, USAGE } from "./guide";
 import { main } from "./main";
 import { MCP_USAGE } from "./mcp";
@@ -36,7 +42,8 @@ describe("orca skill and help", () => {
     for (const line of lines) expect(guide.text).toContain(line);
     expect(USAGE).toContain("orca skill");
     expect(guide.text).toContain("orca plugin update <name>");
-    expect(guide.text).toContain("orca daemon stop --conversation id, then the user reopens orca.");
+    expect(guide.text).toContain("after orca plugin update (or enable/disable), or when the user asks to refresh or reload plugins,\n  run orca reload. It is allowed on your own conversation");
+    expect(guide.text).toContain("(orca reload is the exception above: use it, not daemon stop, to load plugins)");
   });
 
   test("ensureBuiltinSkills installs the thin orca skill that runs orca skill", async () => {
@@ -73,7 +80,7 @@ describe("orca skill and help", () => {
 });
 
 describe("orca plugin", () => {
-  const RESTART = "New agents load this now; a running chat keeps the plugin code, watchers and tabs it loaded until you run orca daemon stop --conversation <id> and reopen orca.\n";
+  const RESTART = "New agents load this now; run orca reload [--conversation id] (or /reload) to load it into a running chat: its plugin code, watchers and tabs.\n";
   const home = tempHome("plugin-cli");
   async function cli(...args: string[]) {
     let output = "";
@@ -95,6 +102,43 @@ describe("orca plugin", () => {
     await writeFile(join(dir, "index.ts"), pluginTemplate(name)["index.ts"] ?? "");
     return dir;
   }
+  test("plugin check passes a ui.ts written before blocks existed, typed as PluginUi through defineUi", async () => {
+    const dir = join(home.path(), "drafts", "older-ui");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "index.ts"), (pluginTemplate("older-ui")["index.ts"] ?? "").replace("ui: null", "ui: \"./ui.ts\""));
+    await writeFile(join(dir, "ui.ts"), `import { defineUi, type PluginUi } from "orca2/plugin";\nconst ui: PluginUi = defineUi({ tabs: [], counts: [], commands: [], toolLines: {}, folds: {} });\nexport default ui;\n`);
+    const { code, output } = await cli("check", dir);
+    expect(output).toContain("ok   types");
+    expect(output).toContain("older-ui: all checks passed");
+    expect(code).toBe(0);
+  }, 60_000);
+
+  test("event contracts are types for every sender and receiver: plugin check passes a correct receiver and fails an unknown event or a wrong payload", async () => {
+    registerBuiltins([EXAMPLE]);
+    try {
+      const write = async (name: string, on: string, emit: string): Promise<string> => {
+        const dir = join(home.path(), "drafts", name);
+        await mkdir(dir, { recursive: true });
+        await writeFile(join(dir, "events.ts"), `import { defineEvent, defineEvents, span, z } from "orca/plugin";\nexport default defineEvents(defineEvent("${name}/counted", "a count: { n }", z.object({ n: z.number() }), { title: () => null, model: p => \`count \${p.n}\`, render: p => [[span(String(p.n))]] }));\n`);
+        await writeFile(join(dir, "index.ts"), `import { on, type Plugin } from "orca/plugin";\nimport events from "./events";\nconst plugin: Plugin = { name: "${name}", description: "d", tools: [], prompt: [], skills: [], storage: [], hooks: { beforeTool: [], afterTool: [], beforeRequest: [], onInput: [] }, guard: [], retention: [], provides: [], uses: [], bundles: [], ui: null, background: null,\n  emits: events,\n  on: [on(${on}, async (pin, ctx) => { await ctx.links.emit(${emit}); })] };\nexport default plugin;\n`);
+        return dir;
+      };
+      const good = await cli("check", await write("counter", `"example/pinned"`, `"counter/counted", { n: pin.total + pin.text.length }`));
+      expect(good.output).toContain("ok   types");
+      expect(good.code).toBe(0);
+      const cases: [string, string, string, string][] = [
+        ["misnamed", `"example/pined"`, `"misnamed/counted", { n: 1 }`, "\"example/pined\""],
+        ["misread", `"example/pinned"`, `"misread/counted", { n: pin.missing }`, "Property 'missing' does not exist"],
+        ["missent", `"example/pinned"`, `"missent/counted", { n: pin.text }`, "Type 'string' is not assignable to type 'number'"],
+        ["unsent", `"example/pinned"`, `"unsent/nothing", { n: 1 }`, "\"unsent/nothing\""],
+      ];
+      for (const [name, on, emit, error] of cases) {
+        const bad = await cli("check", await write(name, on, emit));
+        expect([name, bad.code, bad.output.includes("FAIL types"), bad.output.includes(error)]).toEqual([name, 1, true, true]);
+      }
+    } finally { registerBuiltins([]); }
+  }, 120_000);
+
   test("an agent approves the exact local version and changes only its conversation's bubble", async () => {
     registerBuiltins([]);
     const a = await createConversation(home.path(), "a"),
@@ -294,5 +338,126 @@ describe("install:local", () => {
     writeFileSync(join(fresh, ".local", "bin", "orca"), "#!/bin/sh\n");
     const launcher = await withInstallation(fresh, false, installation => installation.replace(binary(fresh, "x")));
     expect(launcher.ok ? "" : launcher.error).toContain("launcher script you wrote yourself");
+  });
+});
+
+describe("orca delete", () => {
+  const home = tempHome("cli-delete");
+
+  async function run(argv: string[]): Promise<{ code: number; out: string; err: string }> {
+    const out: string[] = [], err: string[] = [];
+    const stdout = process.stdout.write.bind(process.stdout), stderr = process.stderr.write.bind(process.stderr);
+    process.stdout.write = (chunk: string | Uint8Array): boolean => { out.push(String(chunk)); return true; };
+    process.stderr.write = (chunk: string | Uint8Array): boolean => { err.push(String(chunk)); return true; };
+    try { return { code: await main(argv), out: out.join(""), err: err.join("") }; } finally { process.stdout.write = stdout; process.stderr.write = stderr; }
+  }
+
+  test("orca delete removes a chat with its folder and worktrees; a chat whose delete was interrupted is not listed, refuses orca msg, and orca delete finishes it", async () => {
+    const whole = await createConversation(join(home.path(), "whole"), "whole");
+    const interrupted = await createConversation(join(home.path(), "interrupted"), "interrupted");
+    for (const chat of [whole, interrupted]) mkdirSync(join(paths.worktrees(chat.id), "branch"), { recursive: true });
+    expect(await run(["delete", "--conversation", whole.id])).toEqual({ code: 0, out: `deleted ${whole.id}\n`, err: "" });
+    expect([paths.conversation(whole.id), paths.worktrees(whole.id)].filter(path => existsSync(path))).toEqual([]);
+
+    expect(await markDeleting(interrupted.id)).toEqual(ok(null));
+    expect((await run(["list"])).out).not.toContain(interrupted.id);
+    expect(await run(["msg", "are you there", "--conversation", interrupted.id])).toEqual({ code: 1, out: "", err: "orca: interrupted is being deleted and takes no messages\n" });
+    expect(await pending(interrupted.id, "orchestrator")).toEqual([]);
+    expect(await run(["delete", "--conversation", interrupted.id])).toEqual({ code: 0, out: `deleted ${interrupted.id}\n`, err: "" });
+    expect([paths.conversation(interrupted.id), paths.worktrees(interrupted.id)].filter(path => existsSync(path))).toEqual([]);
+    expect(await run(["delete", "--conversation", interrupted.id])).toEqual({ code: 1, out: "", err: `orca: no conversation ${interrupted.id}\n` });
+  });
+});
+
+describe("orca logout gemini", () => {
+  const home = tempHome("cli-gemini");
+
+  test("CLI logout is limited to the requested Gemini subscription alias", async () => {
+    const logout = command("logout");
+    if (logout === null) throw new Error("missing logout command");
+    const chat = await createConversation(home.path(), "logout");
+    const config = await loadConfig();
+    await selectAntigravityProfile("work", false, async () => ok(null), null);
+    await selectAntigravityProfile("personal", false, async () => ok(null), null);
+    const messages: string[] = [];
+    const write = (s: string) => { messages.push(s); };
+    for (const provider of ["anthropic", "openai", "google"]) {
+      expect(await runCommand(logout, [provider, "work", "--conversation", chat.id], write, write)).toBe(1);
+      expect(messages.at(-1)).toContain("usage: /logout gemini");
+    }
+    expect((await readAntigravityProfiles()).profiles).toEqual(["personal", "work"]);
+    expect(await runCommand(logout, ["gemini", "work", "--conversation", chat.id], write, write)).toBe(0);
+    expect(messages.at(-1)).toContain("removed saved gemini:work");
+    expect(await readAntigravityProfiles()).toEqual({ profiles: ["personal"], selected: "personal" });
+    expect(await loadConfig()).toEqual(config);
+    expect(await readConversation(chat.id)).toEqual(chat);
+  });
+});
+
+describe("API-key accounts", () => {
+  const home = tempHome("cli-api-keys");
+
+  test.each([
+    ["openrouter", ["acme/new:free", "acme/new:batch", "anthropic/claude-sonnet-4.5:free", "openai/gpt-5", "anthropic/claude-sonnet-4.5"], "anthropic/claude-sonnet-4.5"],
+    ["openrouter", ["acme/new:free", "openai/gpt-5:batch", "openai/gpt-5"], "openai/gpt-5"],
+    ["openrouter", ["acme/new:free", "acme/other"], "acme/other"],
+    ["openrouter", ["acme/new:free"], "acme/new:free"],
+    ["openai", ["o3-deep-research", "gpt-5-pro", "gpt-5.1-preview", "gpt-5", "gpt-4.1"], "gpt-5"],
+    ["openai", ["gpt-5-pro"], "gpt-5-pro"],
+    ["anthropic", ["claude-new", "claude-old"], "claude-new"],
+    ["openai", [], undefined],
+  ] satisfies [ProviderName, string[], string | undefined][])("a %s key account starts on a sensible model from %p", (name, offered, expected) => {
+    expect(defaultModel(name, offered)).toBe(expected);
+  });
+
+  test("login openrouter --key checks and saves the key, selects it for the chat, /model lists OpenRouter models, effort is refused and logout removes it", async () => {
+    const run = (name: string) => {
+      const found = command(name)?.run ?? null;
+      if (found === null) throw new Error(`missing ${name} command`);
+      return found;
+    };
+    const chat = await createConversation(home.path(), "keys");
+    const mock = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
+      async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+        if (request.url === "https://openrouter.ai/api/v1/key") return request.headers.get("authorization") === "Bearer sk-or-good" ? Response.json({ data: {} }) : Response.json({}, { status: 401 });
+        if (request.url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: [
+          { id: "acme/fresh:free", supported_parameters: ["tools"] },
+          { id: "acme/coder", context_length: 100000, supported_parameters: ["tools"] },
+          { id: "acme/chat-only", supported_parameters: ["temperature"] },
+        ] });
+        return new Response("unexpected", { status: 500 });
+      }, { preconnect: fetch.preconnect },
+    ));
+    try {
+      const written: string[] = [];
+      const ctx = (key: string): CommandContext => ({ ...cliContext(chat.id, home.path(), text => { written.push(text); }), secret: async () => ok(key) });
+      expect(await run("login")(["openrouter", "work", "--key"], ctx("sk-or-bad"))).toEqual(fail("OpenRouter rejected this API key; nothing was saved."));
+      expect(existsSync(join(paths.runtime, "auth", "api-keys", "openrouter", "work.json"))).toBe(false);
+      const saved = await run("login")(["openrouter", "work", "--key"], ctx("sk-or-good"));
+      expect(saved).toEqual(ok("signed in to openrouter:work; using openrouter:work; the model changed from claude-sonnet-5-5 to acme/coder (model picks another)"));
+      expect(written.join("")).not.toContain("sk-or-good");
+      expect((await readConversation(chat.id))?.model).toBe("acme/coder");
+      expect((await loadConfig()).openrouterAccount).toBe("work");
+      expect((await loadConfig()).account).toBe("");
+      expect(await modelChoices("acme/coder")).toEqual(ok([
+        { value: "acme/fresh:free", label: "acme/fresh:free", detail: "openrouter", current: false },
+        { value: "acme/coder", label: "acme/coder", detail: "openrouter", current: true },
+      ]));
+      expect(await run("accounts")(["openrouter:work"], ctx(""))).toEqual(ok("using openrouter:work from the next request"));
+      expect(await run("model")(["acme/retired"], ctx(""))).toEqual(ok("model acme/retired from the next request"));
+      expect(await run("accounts")(["openrouter:work"], ctx(""))).toEqual(ok("using openrouter:work from the next request; acme/retired is not in this key's model list, pick one with /model"));
+      expect(await run("model")(["acme/coder"], ctx(""))).toEqual(ok("model acme/coder from the next request"));
+      expect(await run("effort")(["high"], ctx(""))).toEqual(fail("OpenRouter accounts do not support reasoning effort. Use /model to choose a model."));
+      expect(await run("fast")(["on"], ctx(""))).toEqual(fail("OpenRouter accounts do not support fast mode. Use /model to choose a model."));
+    } finally { mock.mockRestore(); }
+    const messages: string[] = [];
+    const write = (s: string) => { messages.push(s); };
+    const logout = command("logout");
+    if (logout === null) throw new Error("missing logout command");
+    expect(await runCommand(logout, ["openrouter", "work", "--conversation", chat.id], write, write)).toBe(0);
+    expect(messages.at(-1)).toBe("removed API-key account openrouter:work\n");
+    expect(await runCommand(logout, ["openrouter", "work", "--conversation", chat.id], write, write)).toBe(1);
+    expect(messages.at(-1)).toContain("no API-key account openrouter:work");
   });
 });

@@ -16,7 +16,8 @@ function textBlock(text: string, cache: Pick<TextBlockParam, "cache_control">): 
   return { type: "text", text, ...cache };
 }
 
-export function anthropic(client: Anthropic, options: { recovery?: RecoveryPolicy; promptCache?: boolean; retry?: Pick<RetryOptions, "backoffMs"> } = {}): Provider {
+export function anthropic(client: Anthropic, options: { recovery?: RecoveryPolicy; promptCache?: boolean; retry?: Pick<RetryOptions, "backoffMs"> } = {}, betas: string = CLAUDE_BETAS): Provider {
+  const fastBetas = betas.length > 0 ? `${betas},fast-mode-2026-02-01` : "fast-mode-2026-02-01";
   return {
     name: "anthropic",
     async complete(req) {
@@ -40,7 +41,7 @@ export function anthropic(client: Anthropic, options: { recovery?: RecoveryPolic
         const complete = async () => {
           const stream = active.messages.stream(params, { maxRetries: 0,
             middleware: [recovery.middleware(scope)], signal: scope?.signal ?? req.signal,
-            ...(req.settings?.fast === true && req.model !== "claude-opus-5-5" ? { headers: { "anthropic-beta": `${CLAUDE_BETAS},fast-mode-2026-02-01` } } : {}) });
+            ...(req.settings?.fast === true && req.model !== "claude-opus-5-5" ? { headers: { "anthropic-beta": fastBetas } } : {}) });
           stream.on("streamEvent", started);
           stream.on("text", req.onText);
           const message = await stream.finalMessage();
@@ -62,7 +63,7 @@ export function anthropic(client: Anthropic, options: { recovery?: RecoveryPolic
         tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 1 }],
       }, { signal: req.signal, maxRetries: 0,
         ...(req.settings?.fast === true && req.model !== "claude-opus-5-5"
-          ? { headers: { "anthropic-beta": `${CLAUDE_BETAS},fast-mode-2026-02-01` } } : {}),
+          ? { headers: { "anthropic-beta": fastBetas } } : {}),
         middleware: [async (request, next) => {
           req.signal.throwIfAborted();
           return boundedSearchResponse(await next(request), req.signal);

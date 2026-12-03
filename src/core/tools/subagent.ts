@@ -43,6 +43,6 @@ export const subagent: Tool = {
     const info = await ctx.runtime.spawn({ bundle: typeof input.bundle === "string" && input.bundle.length > 0 ? input.bundle : "worker", branch, brief,
       fresh: input.fresh === true, images: Array.isArray(input.images) ? input.images.filter((id): id is string => typeof id === "string") : [],
       runner: typeof input.runner === "string" && input.runner.length > 0 ? input.runner : null });
-    return `${info.agent} ${info.state === "running" ? "got the brief as a message" : "started"} (bundle ${info.bundle}, log ${info.log})`;
+    return `${info.agent} ${info.delivered ? "got the brief as a message" : "started"} (bundle ${info.bundle}, log ${info.log})`;
   },
 };

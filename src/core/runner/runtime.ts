@@ -1,18 +1,18 @@
 import { mkdir } from "node:fs/promises";
+import { emitCore } from "../events";
 import { fail, loadConfig, ok, parseJson, paths, saveConfig, type Result } from "../../config";
 import { askUser } from "../confirm";
 import { readConversation } from "../conversations";
 import { put } from "../inbox";
 import { assemble } from "../plugins/assemble";
-import { availablePlugins } from "../plugins/loader";
-import { enabledNames } from "../plugins/enable";
+import { enabledOf, hostRegistry, remoteRunner } from "../host/remote";
 import type { Runner } from "../plugins/types";
-import { settled, type AgentInfo, type Runtime, type SpawnRequest } from "../tools/registry";
+import { settled, type AgentInfo, type Runtime, type Spawned, type SpawnRequest } from "../tools/registry";
 import { agentEnv } from "../tools/bash";
 import { ensureDataDirs } from "../bubbles";
 import { trustState } from "../trust";
 import { plainRunner } from "./plain";
-import { listRuns, live, newRun, readRun, updateRun, writeRun, type RunRecord } from "./runs";
+import { beginRun, held, listRuns, live, newRun, readRun, updateOwnRun, type RunRecord } from "./runs";
 import { slug, workspaceFor } from "./worktree";
 import { z } from "zod";
 
@@ -29,15 +29,12 @@ export function selfCommand(): string[] {
 }
 
 export async function runners(conversation: string): Promise<Runner[]> {
-  const meta = await readConversation(conversation);
-  const directory = meta?.directory ?? null;
-  const trusted = directory === null ? false : await trustState(directory) === "trusted";
-  const { plugins } = await availablePlugins(directory, trusted);
+  const registry = await hostRegistry(conversation);
   const out: Runner[] = [plainRunner];
-  for (const name of await enabledNames(conversation)) {
-    const background = await plugins.get(name)?.background();
-    const runner = background?.ok === true ? background.data?.runner ?? null : null;
-    if (runner !== null) out.push(runner);
+  if (!registry.ok) return out;
+  for (const plugin of enabledOf(registry.data)) {
+    const runner = plugin.manifest.contributes.runner;
+    if (runner !== null) out.push(remoteRunner(conversation, runner.name));
   }
   return out;
 }
@@ -67,7 +64,7 @@ export async function launch(record: RunRecord, cwd: string, extra: string[], co
   const argv = [...selfCommand(), command, "--conversation", record.conversation, "--agent", record.agent, "--run", record.run, ...extra];
   await mkdir(paths.logs(record.conversation), { recursive: true, mode: 0o700 });
   const { handle, pid } = await runner.start({ conversation: record.conversation, agent: record.agent, argv, cwd, env: agentEnv(record.conversation, record.agent, data.ok ? data.data : paths.data(record.conversation)), log: record.log });
-  return ok((await updateRun(record.conversation, record.agent, { handle, pid: pid ?? record.pid })) ?? record);
+  return ok((await updateOwnRun(record, current => ({ handle, pid: current.pid ?? pid }))) ?? record);
 }
 
 export async function stopAgent(conversation: string, agent: string): Promise<string> {
@@ -76,7 +73,8 @@ export async function stopAgent(conversation: string, agent: string): Promise<st
   if (!live(run)) return `${agent} is not running (${run.state})`;
   const runner = (await runners(conversation)).find(r => r.name === run.runner) ?? plainRunner;
   await runner.stop(conversation, agent);
-  await updateRun(conversation, agent, { state: "stopped", endedAt: new Date().toISOString() });
+  await updateOwnRun(run, { state: "stopped", endedAt: new Date().toISOString() });
+  await emitCore(conversation, "core/agent.stopped", { agent, role: run.role, branch: run.branch, state: "stopped" });
   return `stopped ${agent}`;
 }
 
@@ -100,7 +98,7 @@ export async function showAgent(conversation: string, agent: string): Promise<st
 
 export function runtimeFor(conversation: string, self: string, confirm: (question: string) => Promise<boolean>): Runtime {
   return {
-    async spawn(request: SpawnRequest): Promise<AgentInfo> {
+    async spawn(request: SpawnRequest): Promise<Spawned> {
       const meta = await readConversation(conversation);
       if (meta === null) throw new Error(`no conversation ${conversation}`);
       const trusted = await trustState(meta.directory) === "trusted";
@@ -109,18 +107,19 @@ export function runtimeFor(conversation: string, self: string, confirm: (questio
       if (prefix === null) throw new Error("the orchestrator bundle cannot be spawned");
       const agent = `${prefix}-${slug(request.branch)}`;
       const existing = await readRun(conversation, agent);
-      if (existing !== null && live(existing)) {
+      if (existing !== null && await held(existing)) {
         await put(conversation, agent, self, request.brief, { images: request.images, delivery: "steer" });
-        return { ...toInfo(existing), state: "running" };
+        return { ...toInfo(existing), state: "running", delivered: true };
       }
       const available = await runnerNames(conversation);
       if (request.runner !== null && !available.includes(request.runner)) throw new Error(`unknown runner ${request.runner}; this bubble has ${available.join(", ")}`);
       const cwd = settled(await workspaceFor(conversation, meta.directory, request.branch));
       await put(conversation, agent, self, request.brief, { images: request.images, delivery: "steer" });
       const record = newRun({ conversation, agent, role: shape.bundle.role, bundle: shape.bundle.name, branch: request.branch, runner: request.runner ?? (await selectedRunner(conversation)).name });
-      await writeRun(record);
+      const begun = await beginRun(record);
+      if (begun.run !== record.run) return { ...toInfo(begun), state: "running", delivered: true };
       const started = settled(await launch(record, cwd, ["--bundle", shape.bundle.name, "--branch", request.branch, "--cwd", cwd, ...(request.fresh ? ["--fresh"] : [])]));
-      return toInfo(started);
+      return { ...toInfo(started), delivered: false };
     },
     async agents() {
       return (await listRuns(conversation)).filter(run => run.agent !== "orchestrator").map(run => ({ ...toInfo(run), state: run.state === "running" && !live(run) ? "exited" : run.state }));

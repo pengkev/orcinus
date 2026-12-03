@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import { z } from "zod";
 import { MessageRecord } from "../inbox";
 import { RoleRecord } from "../roles";
+import { BlockEntryRecord, blockModelText } from "../blocks";
 import type { Entry, NewEntry } from "../types";
 import { publish } from "./storage";
 import { paired, pairResults } from "./pairs";
@@ -27,6 +28,7 @@ const EntryRecord: z.ZodType<Entry> = z.discriminatedUnion("type", [
   z.object({ ...Base, type: z.literal("summary"), text: z.string(), retained: z.array(Message), memory: z.object({ summary: z.array(z.string()), pending: z.array(z.string()) }).nullable() }),
   z.object({ ...Base, type: z.literal("meta"), role: RoleRecord, agent: z.string(), model: z.string(), plugins: z.array(z.string()) }),
   z.object({ ...Base, type: z.literal("replies"), messages: z.array(z.object({ from: z.string(), text: z.string() })) }),
+  BlockEntryRecord,
 ]);
 
 function parse(text: string): Map<string, Entry> {
@@ -47,6 +49,7 @@ function stamp(partial: NewEntry, parent: string | null): Entry {
     case "summary": return { ...partial, ...base };
     case "meta": return { ...partial, ...base };
     case "replies": return { ...partial, ...base };
+    case "block": return { ...partial, ...base };
   }
 }
 
@@ -63,11 +66,36 @@ function walk(byUuid: Map<string, Entry>, head: string | null, stopAtSummary: bo
   return out.reverse();
 }
 
+type Content = Exclude<MessageParam["content"], string>;
+const contentOf = (message: MessageParam): Content => typeof message.content === "string"
+  ? (message.content.length > 0 ? [{ type: "text", text: message.content }] : []) : message.content;
+
+function withBlocks(message: MessageParam, texts: string[]): MessageParam {
+  const content = contentOf(message);
+  const results = content.filter(block => block.type === "tool_result");
+  const rest = content.filter(block => block.type !== "tool_result");
+  return { role: "user", content: [...results, ...texts.map(text => ({ type: "text" as const, text })), ...rest] };
+}
+
 export function contextMessages(entries: Entry[]): MessageParam[] {
-  return pairResults(entries.flatMap((entry): MessageParam[] => {
-    if (entry.type === "summary") return [{ role: "user", content: entry.text }, ...entry.retained];
-    return entry.type === "message" ? [entry.message] : [];
-  }));
+  const out: MessageParam[] = [];
+  let pending: string[] = [];
+  const add = (message: MessageParam): void => {
+    if (pending.length > 0 && message.role === "user") { out.push(withBlocks(message, pending)); pending = []; }
+    else out.push(message);
+  };
+  for (const entry of entries) {
+    if (entry.type === "summary") { for (const message of [{ role: "user" as const, content: entry.text }, ...entry.retained]) add(message); continue; }
+    if (entry.type === "message") { add(entry.message); continue; }
+    if (entry.type !== "block") continue;
+    const text = blockModelText(entry);
+    if (text === null) continue;
+    const last = out.at(-1);
+    if (last !== undefined && last.role === "user") out[out.length - 1] = { role: "user", content: [...contentOf(last), { type: "text", text }] };
+    else pending.push(text);
+  }
+  if (pending.length > 0) out.push({ role: "user", content: pending.map(text => ({ type: "text" as const, text })) });
+  return pairResults(out);
 }
 
 export function openTranscript(path: string): Transcript {
@@ -75,6 +103,7 @@ export function openTranscript(path: string): Transcript {
   let byUuid = new Map<string, Entry>();
   let head: string | null = null;
   let size = -1;
+  let writing: Promise<unknown> = Promise.resolve();
   const refresh = (): void => {
     if (!existsSync(path)) return;
     const text = readFileSync(path, "utf8");
@@ -93,10 +122,15 @@ export function openTranscript(path: string): Transcript {
     chain: () => contextMessages(branch()),
     refresh,
     async append(partial) {
-      const entry = stamp(partial, head);
-      await publish(path, JSON.stringify(entry), undefined, () => { byUuid.set(entry.uuid, entry); head = entry.uuid; });
-      size = -1;
-      return entry;
+      const write = async (): Promise<Entry> => {
+        const entry = stamp(partial, head);
+        await publish(path, JSON.stringify(entry), undefined, () => { byUuid.set(entry.uuid, entry); head = entry.uuid; });
+        size = -1;
+        return entry;
+      };
+      const next = writing.then(write, write);
+      writing = next.catch(() => undefined);
+      return next;
     },
   };
 }

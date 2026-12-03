@@ -19,7 +19,7 @@ import { flushSpans, phaseTracker, readSpans, spanRecorder } from "../spans";
 import { bash } from "../tools/bash";
 import type { GuardRule } from "../tools/bash/guard";
 import type { Runtime, Tool } from "../tools/registry";
-import { openTranscript } from "../transcript";
+import { openTranscript, type Transcript } from "../transcript";
 import { paired, pairResults } from "../transcript/pairs";
 import type { AgentEvent, Span, SpanKind } from "../types";
 import { type AgentSetup, createAgent } from "./agent";
@@ -76,6 +76,23 @@ describe("an agent turn", () => {
       const sent = s.provider.calls[0]?.messages ?? [];
       const use = sent.findIndex(m => JSON.stringify(m.content).includes("tool_use"));
       expect(JSON.stringify(sent[use + 1]?.content)).toContain("tool_result");
+    });
+
+    test("a box the daemon appends during a tool batch reaches the next request after the results as model text; a display-only box never does", async () => {
+      let transcript: Transcript | null = null;
+      const box = (title: string | null, data: unknown, model: string | null) => ({ type: "block" as const, id: crypto.randomUUID(), plugin: "cards", kind: "cards/status", title, data, model, parts: null });
+      const s = await setup([[toolUse("t1", "echo", { text: "a" })], [text("seen")]], [echoTool(async () => {
+        await transcript?.append(box(null, { secret: "only on screen" }, null));
+        await transcript?.append(box("status", { n: 1 }, "build is green"));
+      })]);
+      transcript = s.transcript;
+      await put(s.conversation, "orchestrator", "user", "go", { images: [], delivery: "steer" });
+      expect((await s.agent.run()).text).toBe("seen");
+      expect(s.transcript.all().map(e => e.type === "message" ? e.message.role : e.type)).toEqual(["user", "assistant", "block", "block", "user", "assistant"]);
+      const sent = z.array(z.looseObject({ type: z.string() })).parse(s.provider.calls[1]?.messages.at(-1)?.content);
+      expect(sent.map(b => b.type)).toEqual(["tool_result", "text"]);
+      expect(JSON.stringify(sent[1])).toContain("[block from plugin cards: status] build is green");
+      expect(JSON.stringify(s.provider.calls[1]?.messages)).not.toContain("only on screen");
     });
 
     test("steer input joins the next tool batch; follow-up input waits until the work is done", async () => {

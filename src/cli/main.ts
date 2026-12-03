@@ -1,8 +1,11 @@
 #!/usr/bin/env bun
-import { BUILD_ID, errorMessage, fail, ok, type Result } from "../config";
+import { existsSync, realpathSync } from "node:fs";
+import { BUILD_ID, errorMessage, fail, ok, paths, type Result } from "../config";
 import { conversationFor, listConversations, readConversation } from "../core/conversations";
 import { removeConversation } from "../core/lifecycle";
 import { runDaemon } from "../core/daemon/daemon";
+import { runHost } from "../core/host/server";
+import { runCliPluginCommand } from "./plugin-commands";
 import { ensureDaemon, say, stopDaemon } from "../core/daemon/client";
 import { runHeadless } from "../core/headless";
 import { agentProcess } from "../core/process/agent";
@@ -56,7 +59,12 @@ export async function main(argv: string[]): Promise<number> {
     const get = (flag: string): string => option(args, flag) ?? "";
     return agentProcess({ conversation: get("--conversation"), agent: get("--agent"), run: get("--run"), bundle: get("--bundle"), branch: get("--branch"), cwd: get("--cwd"), fresh: args.includes("--fresh") });
   }
-  if (command === "daemon") {
+  if (command === "host") {
+    const conversation = option(args, "--conversation") ?? "";
+    if (conversation.length === 0) { out("usage: orca host --conversation <id>  (the conversation's plugin host; the daemon and agents start it on their own)\n"); return 2; }
+    return runHost(conversation, out);
+  }
+  if (command === "daemon" && args[0] !== "stop") {
     return runDaemon({ conversation: option(args, "--conversation") ?? "", run: option(args, "--run") ?? "", exitWhenIdle: args.includes("--exit-when-idle"), model: option(args, "--model"), log: out });
   }
   if (command === "msg") {
@@ -65,7 +73,8 @@ export async function main(argv: string[]): Promise<number> {
     const picked = await conversationArg(args);
     if (!picked.ok) return refuse(picked.error);
     const conversation = picked.data;
-    await say(conversation, text, [], "steer");
+    const sent = await say(conversation, text, [], "steer").then(() => ok(null), (error: unknown) => fail(errorMessage(error)));
+    if (!sent.ok) return refuse(sent.error);
     const started = await ensureDaemon(conversation, null);
     if (!started.ok) return refuse(started.error);
     out(`sent to ${conversation}\n`);
@@ -136,8 +145,8 @@ export async function main(argv: string[]): Promise<number> {
     const colour = process.stdout.isTTY && process.env.NO_COLOR === undefined;
     return pull({ write: text => process.stdout.write(text), isTTY: process.stdout.isTTY }, { write: text => process.stderr.write(text), isTTY: process.stderr.isTTY }, colour);
   }
-  if (command === "reload") {
-    if (args.length > 0) { out("reload takes no arguments\n"); return 2; }
+  if (command === "handoff" || (command === "reload" && args.length === 0 && legacyHandoff())) {
+    if (args.length > 0) { out("handoff takes no arguments\n"); return 2; }
     await reloadRunningDaemons();
     return 0;
   }
@@ -146,12 +155,25 @@ export async function main(argv: string[]): Promise<number> {
   if (command === "help" || command === "--help" || command === "-h") { out(`usage:\n  ${USAGE}\n`); return 0; }
   const core = command === undefined ? null : coreCommand(command);
   if (core !== null) return runCommand(core, args, out, text => { process.stderr.write(text); });
+  if (command !== undefined && args.length > 0 && /^[a-z][a-z0-9-]{0,39}$/.test(command) && !existsSync(command)) {
+    const picked = await conversationArg(args);
+    if (picked.ok) {
+      const ran = await runCliPluginCommand(picked.data, command, args.filter((arg, i) => arg !== "--conversation" && args[i - 1] !== "--conversation" && arg !== "--yes"), args.includes("--yes"), out, ask);
+      if (ran !== null) return ran;
+    }
+  }
   if (command === undefined || command === "start" || !command.startsWith("-")) {
     const { startTui } = await import("../tui/app");
     return startTui(command === "start" ? args[0] ?? process.cwd() : command ?? process.cwd());
   }
   out(`unknown command ${command}\nusage:\n  ${USAGE}\n`);
   return 2;
+}
+
+function legacyHandoff(): boolean {
+  if (process.env.ORCA_CONVERSATION !== undefined) return false;
+  const real = (path: string): string => { try { return realpathSync(path); } catch { return path; } };
+  return real(process.cwd()) === real(paths.root);
 }
 
 if (import.meta.main) {

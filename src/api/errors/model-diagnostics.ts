@@ -8,7 +8,7 @@ const guidance = {
   "idle-timeout": "The request made no progress before Orca's idle deadline. Resume to try again.",
   quota: "The provider reports an account allowance or billing limit. Check usage or switch accounts.",
   "rate-limit": "Provider rate limit. Wait before resuming. The remaining account allowance is unknown.",
-  authentication: "The provider rejected authentication. Check the API key or sign in again.",
+  authentication: "The provider rejected authentication. Sign in again.",
   permission: "The account lacks access to the requested resource. Check model and account permissions.",
   "model-unavailable": "The requested model or endpoint is unavailable. Check model access or select another model.",
   "input-too-large": "The request exceeds the provider's input limit. Reduce context or attachments.",

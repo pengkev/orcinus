@@ -1,0 +1,42 @@
+{
+  "name": "tasks",
+  "version": "2.0.0",
+  "description": "Tasks: the conversation's assignments as numbered tasks with status, branch, PR link and prerequisites.",
+  "main": "main.ts",
+  "contributes": {
+    "tools": [{
+      "name": "task",
+      "roles": ["orchestrator", "worker"],
+      "parallel": { "action": ["list"] },
+      "description": "Track this conversation's assignments as numbered tasks. create (orchestrator): name, summary, branch, depends_on. list: every task. update: status (queued, working, waiting, pr open, merged, closed), summary, notes (appended), depends_on. pr: link a published PR by repository (owner/repo) and number; it is verified with gh. close (orchestrator): settle a task that will not merge. Workers and reviewers may update and link a PR only for their own branch's task; task defaults to it. A spawn registers its branch's task on its own.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "action": { "type": "string", "enum": ["create", "list", "update", "pr", "close"] },
+          "task": { "type": "integer", "description": "update, pr, close: the task number." },
+          "name": { "type": "string" },
+          "summary": { "type": "string" },
+          "branch": { "type": "string" },
+          "status": { "type": "string", "enum": ["queued", "working", "waiting", "pr open", "merged", "closed"] },
+          "notes": { "type": "string" },
+          "depends_on": { "type": "array", "items": { "type": "integer" } },
+          "repository": { "type": "string", "description": "pr: owner/repo." },
+          "number": { "type": "integer", "description": "pr: the PR number." }
+        },
+        "required": ["action"]
+      },
+      "view": {
+        "label": ["task({action}: {name})", "task({action} #{task})", "task({action})"],
+        "fold": { "one": "{n} task", "many": "{n} tasks", "opens": "tasks" }
+      }
+    }],
+    "prompt": [{ "role": "orchestrator", "text": "Every assignment is a task: create it with task (a spawn registers its branch on its own), keep its status current, and link each PR with task pr right after it is created." }],
+    "storage": [{ "scope": "conversation", "about": "tasks/tasks.json: the numbered tasks with status, branch, PR link and prerequisites" }],
+    "hooks": [{ "event": "core/tool.after", "tools": ["subagent"], "roles": ["orchestrator"] }],
+    "commands": [{ "name": "close", "args": [{ "name": "task", "type": "integer" }], "description": "close a task that will not merge", "confirm": "close task #{task}?" }],
+    "tabs": [{ "id": "tasks", "title": "Tasks", "chord": "t", "actions": [{ "key": "c", "label": "close", "command": "close", "args": ["{row}"] }] }],
+    "status": [{ "id": "tasks", "one": "{n} task", "many": "{n} tasks" }],
+    "memory": { "title": "Tasks" },
+    "retention": [{ "tab": "tasks", "archiveAfterDays": 7, "purgeAfterDays": 14 }]
+  }
+}

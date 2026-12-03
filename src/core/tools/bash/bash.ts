@@ -1,6 +1,5 @@
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { modelCredentialVariables } from "../../../api";
 import { loadConfig, paths } from "../../../config";
 import { DATA_SENTENCE } from "../../bubbles";
 import { ToolRefusal, type Tool } from "../registry";
@@ -45,7 +44,6 @@ export const bash: Tool = {
     const timeoutMs = typeof input.timeout_ms === "number" && input.timeout_ms > 0 ? Math.min(MAX_TIMEOUT_MS, Math.floor(input.timeout_ms)) : MAX_TIMEOUT_MS;
     const config = await loadConfig();
     const env = agentEnv(ctx.conversation, ctx.agent, ctx.data);
-    for (const key of modelCredentialVariables(config)) delete env[key];
     await mkdir(env.ORCA_ARTIFACTS ?? ctx.cwd, { recursive: true });
     const proc = Bun.spawn(["bash", "-c", `exec 2>&1\n${command}`], { cwd: ctx.cwd, env, stdout: "pipe", stdin: "ignore", detached: true });
     let limited = false;

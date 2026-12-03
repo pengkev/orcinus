@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { fail, ok, paths, type Result } from "../../config";
-import { CredentialError, loginOAuth, parseProfile, validateProfile, withCredentialLock, writeTokens, type Fetch, type LoginOptions, type OAuthTokens as ClaudeTokens } from "./oauth";
+import { CredentialError, loginOAuth, standardQuery, subscriptionPrompt, parseProfile, validateProfile, withCredentialLock, writeTokens, type Fetch, type LoginOptions, type OAuthTokens as ClaudeTokens } from "./oauth";
 
 export const CLAUDE_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 export const CLAUDE_TOKEN_URL = "https://platform.claude.com/v1/oauth/token";
@@ -38,7 +38,7 @@ const credentialFile = z.object({ claudeAiOauth: z.unknown().optional(), oauth: 
 
 function parseTokens(value: unknown): Result<ClaudeTokens> {
   const parsed = storedTokens.safeParse(value);
-  if (!parsed.success) return fail("claude oauth credentials are invalid; run /login anthropic again.");
+  if (!parsed.success) return fail("claude oauth credentials are invalid; run /login anthropic <name> again.");
   return ok(parsed.data);
 }
 
@@ -80,7 +80,7 @@ async function requestTokens(body: Record<string, string>, fetcher: Fetch, fallb
   } catch {
     return fail(new CredentialError("oauth-connection", "claude oauth request failed or timed out; try again."));
   }
-  if (!response.ok) return fail(new CredentialError("oauth-http", `claude oauth failed (http ${response.status}); run /login anthropic again.`, response.status));
+  if (!response.ok) return fail(new CredentialError("oauth-http", `claude oauth failed (http ${response.status}); run /login anthropic <name> again.`, response.status));
   const invalid = new CredentialError("oauth-response", "claude oauth returned invalid credentials; try logging in again.");
   const json: unknown = await response.json().catch(() => undefined);
   const data = tokenResponse.safeParse(json);
@@ -138,13 +138,13 @@ export async function importClaudeCode(profile: string): Promise<Result<null>> {
     const file = Bun.file(join(dir, name));
     if (await file.exists()) {
       const read: Result<unknown> = await file.json().then((data: unknown) => ok(data), () => fail("unreadable"));
-      if (!read.ok) return fail("claude code credentials could not be read; use /login anthropic.");
+      if (!read.ok) return fail(`Claude Code credentials could not be read. Run /login anthropic ${profile}.`);
       value = read.data;
       break;
     }
   }
   if (value === undefined && process.platform === "darwin" && (configured === undefined || configured === "")) value = keychainCredentials();
-  if (absent(value)) return fail("no claude code login found; use /login anthropic to sign in with your claude subscription.");
+  if (absent(value)) return fail(`no claude code login found. Run /login anthropic ${profile} to sign in.`);
   const wrapped = credentialFile.safeParse(value);
   const inner = wrapped.success ? wrapped.data.claudeAiOauth ?? wrapped.data.oauth ?? value : value;
   const tokens = parseTokens(inner);
@@ -157,8 +157,8 @@ export async function loginClaude(profile: string, options: LoginOptions): Promi
   const named = parseProfile(profile);
   if (!named.ok) return named;
   return loginOAuth({
-    label: "claude", authorizeURL: "https://claude.ai/oauth/authorize", clientId: CLAUDE_CLIENT_ID,
-    scope: SCOPES, port: 53692, callbackPath: "/callback", extraParams: { code: "true" },
+    label: "claude", prompt: subscriptionPrompt("claude"), authorizeURL: "https://claude.ai/oauth/authorize",
+    query: standardQuery(CLAUDE_CLIENT_ID, SCOPES, { code: "true" }), denialOmitsState: false, port: 53692, callbackPath: "/callback",
     async exchange(body, fetcher, signal) {
       const tokens = await requestTokens(body, fetcher, undefined, signal);
       if (!tokens.ok) return fail(tokens.error.message);

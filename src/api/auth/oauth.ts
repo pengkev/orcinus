@@ -73,11 +73,12 @@ export async function breakStaleLock(lock: string): Promise<boolean> {
   return true;
 }
 
-export async function withCredentialLock<T>(path: string, action: () => Promise<T>): Promise<T> {
+export async function withCredentialLock<T>(path: string, action: () => Promise<T>, signal: AbortSignal | null = null): Promise<T> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const lock = `${path}.lock`;
   const deadline = Date.now() + 45_000;
   for (;;) {
+    signal?.throwIfAborted();
     try {
       await mkdir(lock, { mode: 0o700 });
       break;
@@ -110,16 +111,27 @@ function openBrowser(url: string): void {
   try { Bun.spawn(command, { stdin: "ignore", stdout: "ignore", stderr: "ignore" }).unref(); } catch { }
 }
 
+export type AuthorizeRequest = { challenge: string; state: string; redirectUri: string };
+
 export type OAuthLoginConfig = {
   label: string;
+  prompt: string;
   authorizeURL: string;
-  clientId: string;
-  scope: string;
+  query: (request: AuthorizeRequest) => Record<string, string>;
+  denialOmitsState: boolean;
   port: number;
   callbackPath: string;
-  extraParams?: Record<string, string>;
   exchange: (body: Record<string, string>, fetcher: Fetch, signal: AbortSignal) => Promise<Result<null>>;
 };
+
+export const subscriptionPrompt = (label: string): string => `sign in with your ${label} subscription in your browser:`;
+
+export function standardQuery(clientId: string, scope: string, extraParams: Record<string, string>): OAuthLoginConfig["query"] {
+  return ({ challenge, state, redirectUri }) => ({
+    ...extraParams, client_id: clientId, response_type: "code", scope,
+    code_challenge: challenge, code_challenge_method: "S256", state, redirect_uri: redirectUri,
+  });
+}
 
 function isShortLink(request: Request, url: URL, nonce: string): boolean {
   return request.method === "GET" && url.pathname === `/login/${nonce}`;
@@ -140,8 +152,8 @@ async function writeLoginUrlFile(path: string, url: string): Promise<boolean> {
 
 const present = (value: string | undefined): boolean => value !== undefined && value !== "";
 
-function loginMessage(label: string, shortLink: string, port: number | undefined, urlFile?: string): string {
-  const lines = [`sign in with your ${label} subscription in your browser:`, shortLink];
+function loginMessage(prompt: string, shortLink: string, port: number | undefined, urlFile?: string): string {
+  const lines = [prompt, shortLink];
   if (present(process.env.SSH_CONNECTION) || present(process.env.SSH_TTY)) lines.push(`over ssh, first run: ssh -L ${port}:localhost:${port} <this-host>`);
   if (urlFile !== undefined && urlFile !== "") lines.push(`if the link does not work, the full url is in ${urlFile}`);
   lines.push("waiting for login…");
@@ -166,9 +178,16 @@ export async function loginOAuth(config: OAuthLoginConfig, options: LoginOptions
       const url = new URL(request.url);
       if (isShortLink(request, url, nonce)) return new Response(null, { status: 302, headers: { location: authorizeURL } });
       if (request.method !== "GET" || url.pathname !== config.callbackPath) return new Response("not found", { status: 404 });
-      if (url.searchParams.get("state") !== state) return new Response("invalid oauth state", { status: 400 });
-      if (received) return new Response("login already received", { status: 409 });
       const code = url.searchParams.get("code");
+      const returned = url.searchParams.get("state");
+      if (returned !== state) {
+        const denied = config.denialOmitsState && returned === null && (url.searchParams.has("error") || code === null || code === "");
+        if (!denied) return new Response("invalid oauth state", { status: 400 });
+        if (received) return new Response("login already received", { status: 409 });
+        result.resolve(fail(`${config.label} login was cancelled or denied; try logging in again.`));
+        return new Response("login was not completed.", { status: 400 });
+      }
+      if (received) return new Response("login already received", { status: 409 });
       if (code === null || code === "" || url.searchParams.has("error")) {
         result.resolve(fail(`${config.label} login was cancelled or denied; try logging in again.`));
         return new Response("login was not completed.", { status: 400 });
@@ -182,10 +201,7 @@ export async function loginOAuth(config: OAuthLoginConfig, options: LoginOptions
   }); } catch (error) { return fail(`${config.label} login could not listen on port ${port}: ${errorMessage(error)}`); }
   const redirectUri = `http://localhost:${server.port}${config.callbackPath}`;
   const url = new URL(config.authorizeURL);
-  url.search = new URLSearchParams({
-    ...config.extraParams, client_id: config.clientId, response_type: "code", scope: config.scope,
-    code_challenge: challenge, code_challenge_method: "S256", state, redirect_uri: redirectUri,
-  }).toString();
+  url.search = new URLSearchParams(config.query({ challenge, state, redirectUri })).toString();
   authorizeURL = url.toString();
   const shortLink = `http://localhost:${server.port}/login/${nonce}`;
   const urlFile = join(paths.runtime, "login-url.txt");
@@ -202,7 +218,7 @@ export async function loginOAuth(config: OAuthLoginConfig, options: LoginOptions
     else {
       urlFileAttempted = true;
       const savedUrl = await writeLoginUrlFile(urlFile, authorizeURL);
-      options.write(loginMessage(config.label, shortLink, server.port, savedUrl ? urlFile : undefined));
+      options.write(loginMessage(config.prompt, shortLink, server.port, savedUrl ? urlFile : undefined));
       void Promise.resolve().then(() => (options.openBrowser ?? openBrowser)(authorizeURL)).catch(() => {});
     }
     return await result.promise;

@@ -29,7 +29,6 @@ export type CompleteRequest = {
 export type Provider = {
   name: ProviderName;
   account?: string;
-  summaryModel?: string | null;
   complete(req: CompleteRequest): Promise<Turn>;
   search?(req: SearchRequest): Promise<SearchResult>;
   models(): Promise<string[]>;

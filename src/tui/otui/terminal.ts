@@ -1,6 +1,6 @@
 import { errorMessage, fail, ok, type Result } from "../../config";
 import { createCliRenderer, NativeSession, type CliRenderer, type CliRendererConfig, type KeyEvent, type PasteEvent } from "@opentui/core";
-import { BG_REPLY_MS, imageProtocol, keyLog, plainText, useTerminalBackground, type Key, type Terminal, type screens } from "../components";
+import { BG_REPLY_MS, imageProtocol, keyLog, keyLogRedacted, plainText, useTerminalBackground, type Key, type Terminal, type screens } from "../components";
 import { Display, type ScrollBy } from "./display";
 import { keyFrom, pasteFrom } from "./keys";
 
@@ -120,12 +120,12 @@ class OpenTuiTerminal implements PaintingTerminal {
     return this.live !== null && this.live.renderer.copyToClipboardOSC52(text);
   }
 
-  async handOver(argv: string[]): Promise<number> {
+  async handOver(argv: string[], directory: string): Promise<number> {
     const renderer = this.live?.renderer ?? null;
     if (renderer !== null) await renderer.suspend();
     try {
       const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== "TMUX" && key !== "TMUX_PANE"));
-      return await Bun.spawn(argv, { stdin: "inherit", stdout: "inherit", stderr: "inherit", env }).exited;
+      return await Bun.spawn(argv, { cwd: directory, stdin: "inherit", stdout: "inherit", stderr: "inherit", env }).exited;
     } finally {
       if (renderer !== null) await renderer.resume();
       if (this.latest !== null) this.live?.display.show(this.latest);
@@ -198,7 +198,8 @@ class OpenTuiTerminal implements PaintingTerminal {
 
   private key(event: KeyEvent): void {
     const key = keyFrom(event);
-    keyLog(`key raw=${JSON.stringify(event.raw)} name=${event.name} ctrl=${String(event.ctrl)} alt=${String(event.meta || event.option)} shift=${String(event.shift)} super=${String(event.super === true)} type=${event.eventType} source=${event.source} -> ${JSON.stringify(key)}`);
+    if (keyLogRedacted()) keyLog(`key redacted type=${event.eventType} source=${event.source}`);
+    else keyLog(`key raw=${JSON.stringify(event.raw)} name=${event.name} ctrl=${String(event.ctrl)} alt=${String(event.meta || event.option)} shift=${String(event.shift)} super=${String(event.super === true)} type=${event.eventType} source=${event.source} -> ${JSON.stringify(key)}`);
     this.emit(key);
   }
 

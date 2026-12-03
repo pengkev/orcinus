@@ -1,8 +1,10 @@
+import { runAntigravityChat } from "./antigravity-chat";
 import { rename } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { modelProvider } from "../api";
-import { catalogLimitEntries, catalogReported, contextWindow, knownEfforts, modelContextLimit, prefetchContextLimits, validateSettings, type RequestSettings } from "../api/model";
+import { provider as loadProvider } from "../api";
+import { catalogLimitEntries, catalogReported, contextWindow, knownEfforts, modelContextLimit, prefetchContextLimits, providerFor, validateSettings, type RequestSettings } from "../api/model";
 import type { Provider } from "../api";
+import { configuredProfile } from "../api/auth";
 import { fail, loadConfig, ok, paths, type Result } from "../config";
 import { ensureDataDirs } from "./bubbles";
 import { readConversation } from "./conversations";
@@ -10,7 +12,7 @@ import { referenceSections } from "./knowledge";
 import { createAgent, type Resolved, type RunResult } from "./loop/agent";
 import { RollingCompactor } from "./loop/rolling";
 import { assemble, type Assembled } from "./plugins/assemble";
-import { backgroundContext } from "./plugins/context";
+import { memoryText } from "./host/remote";
 import type { Runtime } from "./tools/registry";
 import { openTranscript, type Transcript } from "./transcript";
 import { trustState } from "./trust";
@@ -45,16 +47,14 @@ export async function resolveModel(conversation: string, override: string | null
   const model = override ?? workerModel ?? meta?.model ?? config.model;
   const scripted = process.env.ORCA_SCRIPTED;
   if (scripted !== undefined && scripted.length > 0) return ok({ model, provider: scriptedProvider(scripted), settings: null, contextLimit: null });
-  const provider = await modelProvider(model, config);
+  const name = providerFor(model);
+  const provider = await loadProvider(name, { profile: configuredProfile(config, name) });
   if (!provider.ok) return provider;
-  const configuredLimit = workerModel === null ? config.modelContextTokens : config.workerContextTokens;
-  const contextLimit = configuredLimit > 0 ? configuredLimit : null;
-  if (config.modelTransport === "chat") return ok({ model, provider: provider.data, settings: null, contextLimit });
   const effort = workerModel === null ? meta?.effort ?? null : null;
   const fast = workerModel === null && meta?.fast === true;
   const unsure = contextWindow({}, model).estimated || (effort !== null && !knownEfforts(model).includes(effort)) || fast;
   await learnCatalog(model, provider.data, unsure);
-  return ok({ model, provider: provider.data, settings: requestSettings(model, effort, fast), contextLimit: contextLimit ?? modelContextLimit(model) ?? null });
+  return ok({ model, provider: provider.data, settings: requestSettings(model, effort, fast), contextLimit: modelContextLimit(model) ?? null });
 }
 
 export const CATALOG_WAIT_MS = 5000;
@@ -102,6 +102,12 @@ async function assembleSession(input: SessionInput, spans: Spans): Promise<Resul
   if (input.fresh && existsSync(path)) await rename(path, path.replace(/\.jsonl$/, `.${Date.now()}.jsonl`));
   const transcript = input.keep?.transcript ?? openTranscript(path);
   transcript.refresh();
+  const selected = meta.antigravity;
+  if (selected !== null && input.agent === "orchestrator" && assembled.bundle.role === "orchestrator") {
+    input.keep?.rolling?.dispose();
+    const native = input.model === null ? selected : { ...selected, model: input.model === "default" ? null : input.model };
+    return ok({ assembled, transcript, rolling: null, run: () => runAntigravityChat(input, native, meta.directory, trusted, transcript, assembled, spans) });
+  }
   const dataDirs = await ensureDataDirs(input.conversation);
   if (!dataDirs.ok) input.emit({ kind: "notice", text: dataDirs.error });
   const data = dataDirs.ok ? dataDirs.data : paths.data(input.conversation);
@@ -109,22 +115,17 @@ async function assembleSession(input: SessionInput, spans: Spans): Promise<Resul
   const config = await loadConfig();
   let rolling: RollingCompactor | null = input.keep?.rolling ?? null;
   if (assembled.bundle.role === "orchestrator" && rolling === null) {
-    const sections = [];
-    for (const loaded of assembled.plugins) {
-      const background = await loaded.background();
-      if (!background.ok) { input.emit({ kind: "notice", text: `plugin ${loaded.plugin.name}: ${background.error}` }); continue; }
-      const memory = background.data?.memory ?? null;
-      if (memory === null) continue;
-      const ctx = backgroundContext(input.conversation, loaded.plugin.name, meta.directory);
-      sections.push({ title: memory.title, text: () => memory.text(ctx) });
-    }
+    const sections = assembled.plugins.flatMap(plugin => {
+      const memory = plugin.manifest.contributes.memory;
+      return memory === null ? [] : [{ title: memory.title, text: () => memoryText(input.conversation, plugin.name) }];
+    });
     rolling = new RollingCompactor(input.conversation, transcript, { small: config.smallSummaries, triggerTokens: null, tailTokens: null, sections });
   }
   const resolve = input.resolve ?? (() => resolveModel(input.conversation, input.model, assembled.bundle.role));
   const resolved = await resolve();
   if (!resolved.ok) return resolved;
   const first = resolved.data;
-  const plugins = assembled.plugins.map(p => p.plugin.name);
+  const plugins = assembled.plugins.map(p => p.name);
   const last = transcript.all().findLast(entry => entry.type === "meta");
   if (last?.type !== "meta" || last.model !== first.model || last.plugins.join(",") !== plugins.join(","))
     await transcript.append({ type: "meta", role: assembled.bundle.role, agent: input.agent, model: first.model, plugins });

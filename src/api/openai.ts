@@ -14,6 +14,7 @@ import type { Provider, Turn } from "./provider";
 import { rememberCatalogLimits } from "./model";
 import { codexCatalogEfforts, codexCatalogFast, rememberCatalogEfforts, rememberCatalogFast } from "./model";
 import { fail, ok, type Result } from "../config";
+import { OPENAI_API_BASE_URL } from "./auth/api-keys";
 
 export const CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex";
 
@@ -121,6 +122,28 @@ function summaryCompletion(output: ResponseOutputItem[]): string {
   return "completed";
 }
 
+export type ResponsesAuth = { kind: "codex"; credentials: ReturnType<typeof codexCredentials> } | { kind: "key"; key: string };
+
+function keyClient(key: string): OpenAI {
+  return new OpenAI({
+    apiKey: key, adminAPIKey: null, baseURL: OPENAI_API_BASE_URL, organization: null, project: null,
+    fetchOptions: { redirect: "error" }, defaultHeaders: { "x-api-key": null, "api-key": null },
+  });
+}
+
+const reasoningModel = (model: string): boolean => /^(o\d|gpt-5|gpt-6|codex)/.test(model) && !/-chat/.test(model);
+
+function keyRequestSettings(settings: Pick<CodexRequestBody, "reasoning" | "service_tier">, reasoning: boolean): Pick<CodexRequestBody, "reasoning" | "service_tier" | "include"> {
+  const effort = settings.reasoning?.effort;
+  return {
+    ...(reasoning ? { include: ["reasoning.encrypted_content"] } : {}),
+    ...(reasoning && effort !== undefined && effort !== null ? { reasoning: { effort } } : {}),
+    ...(settings.service_tier !== undefined ? { service_tier: settings.service_tier } : {}),
+  };
+}
+const chatModel = (model: string): boolean => /^(gpt-|o\d|codex|chatgpt)/.test(model) && !/(audio|realtime|tts|transcribe|image|search|embedding|instruct|moderation)/.test(model);
+const apiModels = z.object({ data: z.array(z.object({ id: z.string(), created: z.number().nullish() }).loose()) });
+
 function clientFor(tokens: CodexTokens): OpenAI {
   return new OpenAI({
     apiKey: tokens.accessToken, adminAPIKey: null, baseURL: CODEX_BASE_URL, organization: null, project: null,
@@ -132,26 +155,41 @@ function clientFor(tokens: CodexTokens): OpenAI {
 }
 
 export function openai(credentials: ReturnType<typeof codexCredentials>, options: { recovery?: RecoveryPolicy; retry?: Pick<RetryOptions, "backoffMs"> } = {}): Provider {
+  return responsesProvider({ kind: "codex", credentials }, options);
+}
+
+export function openaiApiKey(key: string, options: { recovery: RecoveryPolicy }): Provider {
+  return responsesProvider({ kind: "key", key }, options);
+}
+
+function responsesProvider(auth: ResponsesAuth, options: { recovery?: RecoveryPolicy; retry?: Pick<RetryOptions, "backoffMs"> }): Provider {
   const standaloneScope = crypto.randomUUID();
-  const request = <T>(run: (client: OpenAI) => Promise<T>) => authorizedRequest(credentials, run);
-  return {
+  const authorized = <T>(run: (client: OpenAI) => Promise<T>, signal?: AbortSignal, allowRefresh?: () => boolean): Promise<T> => {
+    if (auth.kind === "codex") return authorizedRequest(auth.credentials, run, signal, allowRefresh);
+    signal?.throwIfAborted();
+    return run(keyClient(auth.key));
+  };
+  const request = <T>(run: (client: OpenAI) => Promise<T>) => authorized(run);
+  const provider: Pick<Provider, "name" | "complete"> = {
     name: "openai",
     async complete(req) {
       const input = toResponses(req.messages), settings = codexRequestSettings(req.model, req.settings);
       const cacheKey = createHash("sha256").update(JSON.stringify([req.cacheScope ?? standaloneScope, req.model, req.system ?? "", req.tools])).digest("hex");
       const system = req.system;
+      const instructions = auth.kind === "key" ? (system !== undefined && system !== "" ? { instructions: system } : {})
+        : { instructions: system !== undefined && system !== "" ? `You are Codex, an AI coding agent.\n\n${system}` : "You are Codex, an AI coding agent." };
       const body: CodexRequestBody = {
-        model: req.model, input, instructions: system !== undefined && system !== "" ? `You are Codex, an AI coding agent.\n\n${system}` : "You are Codex, an AI coding agent.",
+        model: req.model, input, ...instructions,
         store: false, stream: true, parallel_tool_calls: true,
         prompt_cache_key: cacheKey,
-        ...settings, include: ["reasoning.encrypted_content"],
+        ...(auth.kind === "codex" ? { ...settings, include: ["reasoning.encrypted_content"] } : keyRequestSettings(settings, reasoningModel(req.model))),
         ...(req.tools.length > 0 ? { tools: toResponseTools(req.tools), tool_choice: "auto" } : {}),
       };
       let refreshed = false;
       return providerRequest(options.recovery, async (started, scope) => {
         const signal = scope?.signal ?? req.signal;
         const allowRefresh = scope !== undefined ? () => { if (refreshed) return false; refreshed = true; return true; } : undefined;
-        const stream = await authorizedRequest(credentials, (client) => {
+        const stream = await authorized((client) => {
           const active = scope !== undefined ? client.withOptions({ fetch: (url, init) => scope.fetch(url, { ...init, signal: scope.signal }), maxRetries: 0, logLevel: "off" }) : client;
           return active.post<Stream<ResponseStreamEvent>>("/responses", { body, stream: true, signal, maxRetries: 0, headers: { "session-id": cacheKey, "thread-id": cacheKey } });
         }, signal, allowRefresh);
@@ -163,6 +201,11 @@ export function openai(credentials: ReturnType<typeof codexCredentials>, options
         return { completion, content, ...(usage !== undefined ? { usage, inputTokens: usage.input } : {}), stop: completion === "refusal" ? "refusal" : content.some((block) => block.type === "tool_use") ? "tool_use" : completion === "nontext" ? "error" : "end" };
       }, { signal: req.signal, what: "codex", model: req.model, notice: req.onNotice, ...options.retry });
     },
+  };
+  if (auth.kind === "key") return { ...provider, models: async () => keyModels(auth.key) };
+  const credentials = auth.credentials;
+  return {
+    ...provider,
     async search(req) {
       req.signal.throwIfAborted();
       const settings = codexRequestSettings(req.model, req.settings);
@@ -205,6 +248,14 @@ export function openai(credentials: ReturnType<typeof codexCredentials>, options
         .sort((a, b) => priority(a.priority) - priority(b.priority)).map((model) => model.slug);
     },
   };
+}
+
+async function keyModels(key: string): Promise<string[]> {
+  const response = await keyClient(key).get<unknown>("/models", { signal: AbortSignal.timeout(15_000) });
+  const listed = apiModels.safeParse(response);
+  if (!listed.success) throw new Error("openai returned an invalid model list.");
+  return listed.data.data.filter(model => chatModel(model.id))
+    .sort((a, b) => (b.created ?? 0) - (a.created ?? 0)).map(model => model.id);
 }
 
 export function codexRequestSettings(model: string, settings: RequestSettings = {}): Pick<CodexRequestBody, "reasoning" | "service_tier"> {
