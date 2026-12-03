@@ -7,7 +7,7 @@ import { lockHeld, lockOwner, pidAlive, tryStorageLock } from "../lock";
 import { OpenSpanRecord } from "../spans";
 import type { OpenSpan } from "../types";
 
-export const ANTIGRAVITY_REVISION = 2;
+export const ANTIGRAVITY_REVISION = 3;
 export type DaemonStatus = { pid: number; run: string; build: string; antigravity: boolean; antigravityRevision: number; state: "idle" | "turn" | "stopped"; since: string; turns: number; error: string | null; contextTokens: number | null; phase: OpenSpan | null; plugins: Record<string, string> };
 export type Command = { id: string; kind: "cancel" | "compact" | "stop" | "reload"; at: string; run: string | null };
 const StatusRecord = z.object({ pid: z.number(), run: z.string(), build: z.string().default("unknown"), antigravity: z.boolean().default(false), antigravityRevision: z.number().int().nonnegative().default(0), state: z.enum(["idle", "turn", "stopped"]), since: z.string(), turns: z.number(),

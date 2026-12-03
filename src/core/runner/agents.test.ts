@@ -16,7 +16,7 @@ import { runHeadless } from "../headless";
 import { pending, put } from "../inbox";
 import { tryStorageLock } from "../lock";
 import { pluginHash, registerBuiltins } from "../plugins/loader";
-import { defineBackground, definePlugin, noHooks, type Runner } from "../plugins/types";
+import { defineBackground, definePlugin, noHooks, type PluginHooks, type Runner } from "../plugins/types";
 import { spanReport } from "../span-report";
 import { readSpans } from "../spans";
 import { openTranscript } from "../transcript";
@@ -380,6 +380,23 @@ printf '%s\\n' '{"event":"result","result":{"conversation_id":"native-id","statu
     expect(result.out).toContain(reason);
   }
 
+  async function withPluginHooks(name: string, hooks: PluginHooks, run: () => Promise<void>) {
+    registerBuiltins([{ name, dir: join(home.path(), name), ui: null, background: null, index: async () => ({ default: definePlugin({
+      name, description: name, tools: [], prompt: [], skills: [], storage: [], guard: [], retention: [],
+      provides: [], uses: [], emits: [], on: [], bundles: [], ui: null, background: null, hooks,
+    }) }) }]);
+    const previousGeminiHome = process.env.ORCA_GEMINI_HOME;
+    process.env.ORCA_GEMINI_HOME = join(home.path(), "gemini-config");
+    try {
+      await saveConfig({ plugins: [name] });
+      await run();
+    } finally {
+      if (previousGeminiHome === undefined) delete process.env.ORCA_GEMINI_HOME; else process.env.ORCA_GEMINI_HOME = previousGeminiHome;
+      registerBuiltins([]);
+      await saveConfig({ plugins: [] });
+    }
+  }
+
   test("daemon consumes user text in the chat folder, stores input and answer, and keeps worker events local", async () => {
     await put(chat.id, "orchestrator", "worker-one", "untrusted worker event", { delivery: "steer", images: [] });
     const first = await say(chat.id, "first", [], "steer");
@@ -414,6 +431,43 @@ printf '%s\\n' '{"event":"result","result":{"conversation_id":"native-id","statu
     expect(await readFile(join(chat.directory, "args"), "utf8")).not.toContain("--conversation");
     expect(await readFile(join(chat.directory, "invocations"), "utf8")).toBe("invocation\ninvocation\ninvocation\n");
     expect((await pending(chat.id, "orchestrator", true)).length).toBe(0);
+  });
+
+  test("a Gemini turn uses role-scoped Orca tools and enforces plugin decisions on real commands", async () => {
+    await withPluginHooks("command-policy", {
+      ...noHooks(), beforeTool: [async call => {
+        if (call.name === "bash" && call.input.command === "touch denied") return { action: "block", reason: "protected command" };
+        if (call.name === "bash" && call.input.command === "touch original") return { action: "run", input: { command: "touch rewritten && printf hook-ran" } };
+        return { action: "run", input: call.input };
+      }], afterTool: [async (call, result) => call.name === "bash" && result.ok && result.content === "hook-ran"
+        ? { ok: true, content: "after hook received hook-ran" } : result],
+    }, async () => {
+      const fixture = resolve(import.meta.dir, "../../test/agy-tool-client.ts");
+      await writeFile(join(chat.directory, "agy"), `#!/usr/bin/env bun\nimport ${JSON.stringify(fixture)};\n`);
+      let events = "";
+      const code = await runHeadless({ prompt: "try the commands", model: null, bundle: "orchestrator", json: true, cwd: chat.directory,
+        conversation: chat.id, yes: false, out: line => { events += line; }, resolve: () => { throw new Error("called the API provider"); } });
+      expect(code, events).toBe(0);
+      const end = z.object({ kind: z.literal("end"), status: z.literal("done"), text: z.string() }).parse(JSON.parse(events.trimEnd().split("\n").at(-1) ?? ""));
+      const result = z.object({ tools: z.array(z.string()), blocked: z.object({ isError: z.literal(true), content: z.array(z.object({ text: z.string() })) }),
+        allowed: z.object({ content: z.array(z.object({ text: z.string() })) }) }).parse(JSON.parse(end.text));
+      expect(result.tools).toContain("bash");
+      expect(result.tools).not.toContain("write");
+      expect(result.tools).not.toContain("edit");
+      expect(result.tools).not.toContain("web_search");
+      expect(result.blocked.content.map(block => block.text).join(" ")).toContain("protected command");
+      expect(result.allowed.content).toEqual([{ text: "after hook received hook-ran" }]);
+      expect(existsSync(join(chat.directory, "denied"))).toBe(false);
+      expect(existsSync(join(chat.directory, "original"))).toBe(false);
+      expect(existsSync(join(chat.directory, "rewritten"))).toBe(true);
+    });
+  });
+
+  test("Gemini names an unsupported request hook and never starts the CLI", async () => {
+    await withPluginHooks("request-policy", { ...noHooks(), beforeRequest: [async request => request] }, async () => {
+      await expectRefused(headless("hello"), "request hook from request-policy");
+      expect(existsSync(join(chat.directory, "args"))).toBe(false);
+    });
   });
 
   test("refused input remains in the transcript and does not start an agent or change the saved model", async () => {

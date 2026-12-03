@@ -1,52 +1,34 @@
 import type { ContentBlock, ContentBlockParam, MessageParam, ToolResultBlockParam } from "@anthropic-ai/sdk/resources/messages";
-import { linksFor } from "../plugins/context";
 import type { CompleteRequest, Provider, Turn } from "../../api";
 import { restartable } from "../../api/errors";
 import type { RequestSettings } from "../../api/model";
-import { asRecord, errorMessage, fail, ok, type Result, usageEvent } from "../../config";
+import { errorMessage, fail, ok, type Result } from "../../config";
 import { emitCore } from "../events";
 import { materialize, withImages } from "../images";
 import { consume, format } from "../inbox";
-import type { GuardRule } from "../tools/bash/guard";
-import { ToolRefusal, type Runtime, type Tool, type ToolContext, type ToolResult } from "../tools/registry";
-import { cut, flushSpans, type Spans } from "../spans";
-import { toolArgs } from "../toolview";
+import { cut, flushSpans } from "../spans";
 import { closeInterrupted, type Transcript } from "../transcript";
-import type { AgentEvent, Message, Role, ToolCall } from "../types";
+import type { Message } from "../types";
 import type { Window } from "./budget";
 import { compact, type Compactor } from "./compaction";
 import { appendContext } from "./context";
-import { afterTool, beforeRequest, beforeTool, onInput, type LoopHooks } from "./hooks";
+import { beforeRequest, onInput } from "./hooks";
+import { createToolDispatch, type ToolDispatchSetup } from "./dispatch";
 import type { RollingCompactor } from "./rolling";
 import { budget, replyCap, requireFits } from "./budget";
 import { scheduleTools } from "./schedule";
 
 export type Resolved = { model: string; provider: Provider; settings: RequestSettings | null; contextLimit: number | null };
 
-export type AgentSetup = {
-  conversation: string;
-  agent: string;
-  role: Role;
-  branch: string | null;
-  cwd: string;
-  data: string;
-  trusted: boolean;
-  pluginSkills: string[];
+export type AgentSetup = ToolDispatchSetup & {
   transcript: Transcript;
-  tools: Tool[];
   system: string;
   resolve: () => Promise<Result<Resolved>>;
   context: (query: string) => Promise<Record<string, string>>;
-  hooks: LoopHooks;
-  guard: GuardRule[];
-  runtime: Runtime;
-  emit: (event: AgentEvent) => void;
-  signal: AbortSignal;
   concurrency: number;
   rolling: RollingCompactor | null;
   requireInput: boolean;
   compactRequested: () => boolean;
-  spans: Spans;
 };
 
 export type RunResult = { status: "done" | "cancelled" | "failed"; text: string; error: string | null };
@@ -68,13 +50,11 @@ export async function completeRestarting(provider: Provider, request: CompleteRe
   }
 }
 
-const resultText = (content: ToolResult): string => typeof content === "string" ? content : content.map(block => block.type === "text" ? block.text : "[image]").join("\n");
-
 export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> } {
   const seen = new Set<string>();
   for (const entry of setup.transcript.all()) if (entry.type === "message") for (const message of entry.inbox) seen.add(message.id);
   const window: Window = { model: "", system: setup.system, tools: setup.tools.map(tool => tool.spec), contextLimit: null, measured: null };
-  const byName = new Map(setup.tools.map(tool => [tool.spec.name, tool]));
+  const dispatch = createToolDispatch(setup);
   let resolved: Resolved | null = null;
   let lastText = "";
   let failedCompaction = false;
@@ -184,42 +164,6 @@ export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> 
     return turn;
   }
 
-  async function runTool(model: Resolved, block: ToolUse): Promise<ToolResultBlockParam> {
-    const call: ToolCall = { id: block.id, name: block.name, input: block.input };
-    setup.emit({ kind: "tool_start", call });
-    const args = toolArgs(block.name, block.input);
-    const timing = setup.spans.begin("tool", args.length > 0 ? `${block.name}: ${cut(args, 80)}` : block.name, null, block.id);
-    const started = performance.now();
-    try {
-      const raw = asRecord(block.input) ?? {};
-      let result: { ok: boolean; content: ToolResult };
-      let refused: string | null = null;
-      const tool = byName.get(block.name);
-      if (tool === undefined) result = { ok: false, content: `unknown tool: ${block.name}` };
-      else {
-        const decision = await beforeTool(setup.hooks, block.name, raw, question => setup.spans.time("wait-inbox", "user confirmation", () => setup.runtime.confirm(question), yes => ({ answer: yes ? "yes" : "no" })));
-        if (decision.action === "block") result = { ok: false, content: decision.reason };
-        else {
-          const ctx: ToolContext = { conversation: setup.conversation, agent: setup.agent, role: setup.role, branch: setup.branch, cwd: setup.cwd, data: setup.data,
-            trusted: setup.trusted, pluginSkills: setup.pluginSkills, guard: setup.guard, callId: block.id, signal: setup.signal, model: model.model, provider: model.provider, settings: model.settings, runtime: setup.runtime, links: linksFor(setup.conversation, "core") };
-          try {
-            const content = await tool.run(decision.input, ctx);
-            result = { ok: !(typeof content === "string" && content.startsWith("refused:")), content };
-          } catch (error) {
-            if (setup.signal.aborted) throw error;
-            result = { ok: false, content: errorMessage(error) };
-            if (error instanceof ToolRefusal) refused = error.rule;
-          }
-          if (refused === null) result = await afterTool(setup.hooks, block.name, decision.input, result);
-        }
-      }
-      timing.end({ tool: block.name, ok: result.ok ? "yes" : "no", ...(refused === null ? {} : { refused }) });
-      await usageEvent({ kind: "tool", project: setup.conversation, agent: setup.agent, tool: block.name, call: block.id, ok: result.ok, durationMs: Math.round(performance.now() - started) });
-      setup.emit({ kind: "tool_end", call, outcome: { id: block.id, ok: result.ok, text: resultText(result.content) } });
-      return { type: "tool_result", tool_use_id: block.id, content: result.content, ...(result.ok ? {} : { is_error: true }) };
-    } finally { timing.end({ tool: block.name, ok: "interrupted" }); }
-  }
-
   async function loop(): Promise<Result<null>> {
     const started = await readInbox([], true);
     if (setup.requireInput && !started) return ok(null);
@@ -243,8 +187,10 @@ export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> 
       }
       if (turn.stop === "tool_use") {
         limits = 0;
-        const results = await scheduleTools(calls, call => byName.get(call.name)?.parallel(asRecord(call.input) ?? {}) ?? false,
-          call => runTool(model, call), setup.concurrency);
+        const results = await scheduleTools(calls, dispatch.parallel, async (call): Promise<ToolResultBlockParam> => {
+          const result = await dispatch.run(call, model);
+          return { type: "tool_result", tool_use_id: call.id, content: result.content, ...(result.ok ? {} : { is_error: true }) };
+        }, setup.concurrency);
         setup.signal.throwIfAborted();
         await readInbox(results, false);
         continue;

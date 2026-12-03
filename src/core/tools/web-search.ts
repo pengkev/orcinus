@@ -17,7 +17,7 @@ export const web_search: Tool = {
     const parsed = parseSearchInput(input);
     if (!parsed.ok) throw parsed.error;
     const { query, maxResults } = parsed.data;
-    const search = ctx.provider.search;
+    const search = ctx.provider?.search;
     if (search === undefined) throw new SearchError("unsupported");
     const result = await searchOperation(ctx.signal, async signal => {
       const found = await search.call(ctx.provider, { query, maxResults, signal, model: ctx.model, settings: ctx.settings ?? {} });

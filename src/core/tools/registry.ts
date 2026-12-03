@@ -45,7 +45,7 @@ export type ToolContext = {
   callId: string;
   signal: AbortSignal;
   model: string;
-  provider: Provider;
+  provider: Provider | null;
   settings: RequestSettings | null;
   runtime: Runtime;
   links: Links;
