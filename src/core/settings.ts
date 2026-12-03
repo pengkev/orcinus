@@ -135,6 +135,19 @@ export async function setFast(conversation: Conversation, on: boolean): Promise<
   return ok(next);
 }
 
+const variant = (id: string): boolean => /:(free|batch)$/.test(id);
+
+export function defaultModel(name: ProviderName, offered: string[]): string | undefined {
+  switch (name) {
+    case "openrouter": {
+      const plain = offered.filter(id => !variant(id));
+      return plain.find(id => /^anthropic\/claude-(sonnet|opus)/.test(id)) ?? plain.find(id => id.startsWith("openai/gpt-")) ?? plain.at(0) ?? offered.at(0);
+    }
+    case "openai": return offered.find(id => !/(-pro|deep-research|-preview)/.test(id)) ?? offered.at(0);
+    case "anthropic": return offered.at(0);
+  }
+}
+
 async function keyModels(account: Account): Promise<string[] | null> {
   const loaded = await provider(account.provider, { profile: account.profile });
   return loaded.ok ? loaded.data.models().catch(() => null) : null;
@@ -155,14 +168,7 @@ export async function useAccount(conversation: Conversation, account: Account): 
   const loaded = await provider(account.provider, { profile: account.profile });
   if (!loaded.ok) return loaded;
   const offered = await loaded.data.models().catch((): string[] => []);
-  if (keyed) {
-    await saveConfig(accountPatch(account.provider, account.profile));
-    const examples = offered.slice(0, 3).join(", ");
-    const kept = { ...conversation, antigravity: null };
-    if (conversation.antigravity !== null) await saveConversation(kept);
-    return ok({ conversation: kept, note: `${account.id} selected; this chat keeps ${model} until you pick a model for it with /model <id>${examples.length > 0 ? ` (for example ${examples})` : ""}` });
-  }
-  const next = offered.at(0);
+  const next = keyed ? defaultModel(account.provider, offered) : offered.at(0);
   if (next === undefined) return fail(`${account.provider} offers no models for ${account.id}; this chat keeps ${model}`);
   await saveConfig(accountPatch(account.provider, account.profile));
   const moved = await setModel({ ...conversation, antigravity: null }, next);

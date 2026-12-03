@@ -1,5 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { main } from "../cli/main";
@@ -332,6 +332,35 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       } finally {
         mock.mockRestore();
         if (before === undefined) delete process.env.ORCA_KEYLOG; else process.env.ORCA_KEYLOG = before;
+      }
+    });
+
+    test("logging in to OpenRouter switches the chat to an OpenRouter model and the header to openrouter:<name>", async () => {
+      const directory = mkdtempSync(join(home.path(), "openrouter-ui-"));
+      const mock = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
+        async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+          if (request.url === "https://openrouter.ai/api/v1/key") return Response.json({ data: {} });
+          if (request.url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: [
+            { id: "acme/fresh:free", supported_parameters: ["tools"] },
+            { id: "anthropic/claude-sonnet-4.5", context_length: 200000, supported_parameters: ["tools"] },
+          ] });
+          return new Response("unexpected", { status: 500 });
+        }, { preconnect: fetch.preconnect },
+      ));
+      try {
+        const t = await app(directory);
+        expect(t.header()).toContain("anthropic:default · claude-sonnet-5-5");
+        await t.command("/login openrouter work --key");
+        expect(await t.shows("API key for openrouter:work")).toContain("API key for openrouter:work");
+        await t.press({ name: "paste", text: "sk-or-ui" }, { name: "enter" });
+        expect((await t.shows("the model changed")).replace(/\s+/g, " ")).toContain("using openrouter:work; the model changed from claude-sonnet-5-5 to anthropic/claude-sonnet-4.5");
+        expect(t.header()).toContain("openrouter:work · anthropic/claude-sonnet-4.5");
+        t.app.stop();
+      } finally {
+        mock.mockRestore();
+        rmSync(join(paths.runtime, "auth", "api-keys", "openrouter"), { recursive: true, force: true });
+        await saveConfig({ openrouterAccount: "" });
       }
     });
 

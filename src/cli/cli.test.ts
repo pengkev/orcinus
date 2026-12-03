@@ -14,7 +14,8 @@ import { withInstallation } from "../core/install/installation";
 import { availablePlugins, loadForCheck, registerBuiltins } from "../core/plugins";
 import { tempHome } from "../test/home";
 import { EXAMPLE } from "../test/plugins";
-import { modelChoices } from "../core/settings";
+import type { ProviderName } from "../api/auth";
+import { defaultModel, modelChoices } from "../core/settings";
 import { cliContext, runCommand } from "./commands";
 import { agentGuide, USAGE } from "./guide";
 import { main } from "./main";
@@ -396,6 +397,19 @@ describe("orca logout gemini", () => {
 describe("API-key accounts", () => {
   const home = tempHome("cli-api-keys");
 
+  test.each([
+    ["openrouter", ["acme/new:free", "acme/new:batch", "anthropic/claude-sonnet-4.5:free", "openai/gpt-5", "anthropic/claude-sonnet-4.5"], "anthropic/claude-sonnet-4.5"],
+    ["openrouter", ["acme/new:free", "openai/gpt-5:batch", "openai/gpt-5"], "openai/gpt-5"],
+    ["openrouter", ["acme/new:free", "acme/other"], "acme/other"],
+    ["openrouter", ["acme/new:free"], "acme/new:free"],
+    ["openai", ["o3-deep-research", "gpt-5-pro", "gpt-5.1-preview", "gpt-5", "gpt-4.1"], "gpt-5"],
+    ["openai", ["gpt-5-pro"], "gpt-5-pro"],
+    ["anthropic", ["claude-new", "claude-old"], "claude-new"],
+    ["openai", [], undefined],
+  ] satisfies [ProviderName, string[], string | undefined][])("a %s key account starts on a sensible model from %p", (name, offered, expected) => {
+    expect(defaultModel(name, offered)).toBe(expected);
+  });
+
   test("login openrouter --key checks and saves the key, selects it for the chat, /model lists OpenRouter models, effort is refused and logout removes it", async () => {
     const run = (name: string) => {
       const found = command(name)?.run ?? null;
@@ -408,6 +422,7 @@ describe("API-key accounts", () => {
         const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
         if (request.url === "https://openrouter.ai/api/v1/key") return request.headers.get("authorization") === "Bearer sk-or-good" ? Response.json({ data: {} }) : Response.json({}, { status: 401 });
         if (request.url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: [
+          { id: "acme/fresh:free", supported_parameters: ["tools"] },
           { id: "acme/coder", context_length: 100000, supported_parameters: ["tools"] },
           { id: "acme/chat-only", supported_parameters: ["temperature"] },
         ] });
@@ -420,13 +435,15 @@ describe("API-key accounts", () => {
       expect(await run("login")(["openrouter", "work", "--key"], ctx("sk-or-bad"))).toEqual(fail("OpenRouter rejected this API key; nothing was saved."));
       expect(existsSync(join(paths.runtime, "auth", "api-keys", "openrouter", "work.json"))).toBe(false);
       const saved = await run("login")(["openrouter", "work", "--key"], ctx("sk-or-good"));
-      expect(saved).toEqual(ok("signed in to openrouter:work; openrouter:work selected; this chat keeps claude-sonnet-5-5 until you pick a model for it with /model <id> (for example acme/coder)"));
+      expect(saved).toEqual(ok("signed in to openrouter:work; using openrouter:work; the model changed from claude-sonnet-5-5 to acme/coder (model picks another)"));
       expect(written.join("")).not.toContain("sk-or-good");
-      expect((await readConversation(chat.id))?.model).toBeNull();
+      expect((await readConversation(chat.id))?.model).toBe("acme/coder");
       expect((await loadConfig()).openrouterAccount).toBe("work");
       expect((await loadConfig()).account).toBe("");
-      expect(await run("model")(["acme/coder"], ctx(""))).toEqual(ok("model acme/coder from the next request"));
-      expect(await modelChoices("acme/coder")).toEqual(ok([{ value: "acme/coder", label: "acme/coder", detail: "openrouter", current: true }]));
+      expect(await modelChoices("acme/coder")).toEqual(ok([
+        { value: "acme/fresh:free", label: "acme/fresh:free", detail: "openrouter", current: false },
+        { value: "acme/coder", label: "acme/coder", detail: "openrouter", current: true },
+      ]));
       expect(await run("accounts")(["openrouter:work"], ctx(""))).toEqual(ok("using openrouter:work from the next request"));
       expect(await run("model")(["acme/retired"], ctx(""))).toEqual(ok("model acme/retired from the next request"));
       expect(await run("accounts")(["openrouter:work"], ctx(""))).toEqual(ok("using openrouter:work from the next request; acme/retired is not in this key's model list, pick one with /model"));
