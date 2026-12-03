@@ -3,6 +3,7 @@ import { z } from "zod";
 import { runAntigravityAcp } from "../api/antigravity-acp";
 import { runAntigravityTurn, type AntigravityTurn, type AntigravityReply } from "../api/antigravity-turn";
 import { checkAntigravityProfile } from "../api/auth/antigravity-profiles";
+import type { Provider } from "../api/provider";
 import { errorCode, errorMessage, fail, ok, paths, type Result } from "../config";
 import { writeAtomic, type Conversation } from "./conversations";
 import { openGeminiBridge } from "./antigravity-bridge";
@@ -23,6 +24,9 @@ import { web_search } from "./tools/web-search";
 const Resume = z.array(z.object({ profile: z.string(), id: z.string().min(1), transport: z.enum(["cli", "acp"]).default("cli") }));
 const failed = (error: string): RunResult => ({ status: "failed", text: "", error });
 const done = (text: string): RunResult => ({ status: "done", text, error: null });
+const unmanaged = (): Promise<never> => Promise.reject(new Error("Gemini chats have no Orca-managed model for plugin requests."));
+
+export const geminiToolProvider: Provider = { name: "anthropic", complete: unmanaged, models: unmanaged };
 
 async function readResume(file: string): Promise<Result<z.infer<typeof Resume>>> {
   let data: unknown;
@@ -42,7 +46,7 @@ async function runWithTools(turn: AntigravityTurn, input: SessionInput, assemble
     conversation: input.conversation, agent: input.agent, role: assembled.bundle.role, branch: input.branch, cwd: turn.cwd,
     data: data.data, trusted, pluginSkills, guard: assembled.guard, runtime: input.runtime, hooks: assembled.hooks, emit: input.emit, signal: input.signal, tools, spans,
   });
-  const toolModel = { model: turn.model ?? "Gemini default", provider: null, settings: null };
+  const toolModel = { model: turn.model ?? "Gemini default", provider: geminiToolProvider, settings: null };
   const bridge = await openGeminiBridge({
     specs: tools.map(tool => tool.spec), system: assembled.system, signal: input.signal,
     historyDir: join(paths.conversation(input.conversation), "gemini", profile),
