@@ -18,8 +18,9 @@ import { runAntigravityTurn } from "./antigravity-turn";
 import { ModelRequestError } from "./errors/bounded-request";
 import { modelCapabilities } from "./model/capabilities";
 import { clearCatalogLimits, contextWindow } from "./model/context-window";
-import { codexRequestSettings, fromResponses, openai, toResponses, toResponseTools } from "./openai";
-import type { CompleteRequest } from "./provider";
+import { codexRequestSettings, fromResponses, openai, openaiApiKey, toResponses, toResponseTools } from "./openai";
+import { chatMessages, openrouter, readChatStream } from "./openrouter";
+import type { CompleteRequest, Turn } from "./provider";
 import { metered, recordRetry, usageScope } from "./usage";
 
 describe("Codex requests and replies", () => {
@@ -923,5 +924,139 @@ for await (const line of console) {
   test("aborting a stalled process releases the turn", async () => {
     await fixture('if (r.method === "session/prompt") await Bun.sleep(100000);');
     expect(await run(null, [], AbortSignal.timeout(250))).toEqual({ ok: false, error: "Gemini turn was cancelled." });
+  });
+});
+
+describe("OpenRouter chat completions", () => {
+  let mockFetch: ReturnType<typeof spyOn<typeof globalThis, "fetch">> | undefined;
+  afterEach(() => { mockFetch?.mockRestore(); mockFetch = undefined; clearCatalogLimits(); });
+  function intercept(handler: (request: Request) => Promise<Response>) {
+    mockFetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
+      async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => handler(input instanceof Request ? new Request(input, init) : new Request(String(input), init)),
+      { preconnect: fetch.preconnect },
+    ));
+  }
+  const sse = (chunks: unknown[]): Response => new Response([...chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`), ": OPENROUTER PROCESSING\n\n", "data: [DONE]\n\n"].join(""), { headers: { "content-type": "text/event-stream" } });
+  async function* stream(chunks: unknown[]): AsyncIterable<unknown> { for (const chunk of chunks) { await Promise.resolve(); yield chunk; } }
+  const delta = (value: object, finish: string | null = null) => ({ choices: [{ delta: value, finish_reason: finish }] });
+  const call = (index: number, id: string | null, name: string | null, args: string) => delta({ tool_calls: [{ index, ...(id === null ? {} : { id }), function: { ...(name === null ? {} : { name }), arguments: args } }] });
+  const usage = { choices: [], usage: { prompt_tokens: 120, completion_tokens: 7, prompt_tokens_details: { cached_tokens: 100 }, completion_tokens_details: { reasoning_tokens: 3 } } };
+  const recovery = { enabled: true as const, account: "openrouter:work" };
+
+  const cases: [string, unknown[], { stop: Turn["stop"]; tools: string[]; text: string; completion: string | null }][] = [
+    ["text that stops", [delta({ content: "hel" }), delta({ content: "lo" }, "stop"), usage], { stop: "end", tools: [], text: "hello", completion: "completed" }],
+    ["tool calls split across chunks with finish tool_calls", [delta({ content: "checking" }), call(1, "call_b", "read", '{"path":'), call(0, "call_a", "bash", '{"command":"pwd"}'), call(1, null, null, '"a.ts"}'), delta({}, "tool_calls")], { stop: "tool_use", tools: ["call_a:bash", "call_b:read"], text: "checking", completion: "tool_calls" }],
+    ["tool calls with finish stop", [call(0, "call_a", "bash", '{"command":"ls"}'), delta({}, "stop")], { stop: "tool_use", tools: ["call_a:bash"], text: "", completion: "stop" }],
+    ["tool calls with no finish reason", [call(0, "call_a", "bash", '{"command":"ls"}')], { stop: "tool_use", tools: ["call_a:bash"], text: "", completion: "tool_calls" }],
+    ["repeated ids and names are not doubled", [call(0, "call_a", "bash", '{"command":'), call(0, "call_a", "bash", '"ls"}'), delta({}, "tool_calls")], { stop: "tool_use", tools: ["call_a:bash"], text: "", completion: "tool_calls" }],
+    ["empty arguments mean no arguments", [call(0, "call_a", "list", ""), delta({}, "tool_calls")], { stop: "tool_use", tools: ["call_a:list"], text: "", completion: "tool_calls" }],
+    ["bad tool arguments", [delta({ content: "partial" }), call(0, "call_a", "bash", '{"command":'), delta({}, "tool_calls")], { stop: "error", tools: [], text: "partial", completion: "openrouter returned invalid arguments for bash; no tools were run." }],
+    ["array tool arguments", [call(0, "call_a", "bash", "[1]"), delta({}, "tool_calls")], { stop: "error", tools: [], text: "", completion: "openrouter returned invalid arguments for bash; no tools were run." }],
+    ["a tool call without an id", [call(0, null, "bash", "{}"), delta({}, "tool_calls")], { stop: "error", tools: [], text: "", completion: "openrouter returned a tool call without a unique id and name; no tools were run." }],
+    ["the output limit", [delta({ content: "cut" }, "length")], { stop: "limit", tools: [], text: "cut", completion: "length" }],
+    ["a content filter", [delta({}, "content_filter")], { stop: "refusal", tools: [], text: "", completion: "content_filter" }],
+    ["text with no finish reason", [delta({ content: "trailing" })], { stop: "error", tools: [], text: "trailing", completion: "openrouter stream ended without a finish reason" }],
+    ["an unreadable chunk", [delta({ content: "ok" }), { choices: "nope" }], { stop: "error", tools: [], text: "ok", completion: "openrouter sent an unreadable stream chunk; no tools were run." }],
+    ["an error chunk", [delta({ content: "a" }), { error: { message: "upstream overloaded" }, choices: [{ delta: {}, finish_reason: "error" }] }], { stop: "error", tools: [], text: "a", completion: "openrouter: upstream overloaded" }],
+  ];
+
+  test.each(cases)("a streamed reply with %s", async (_name, chunks, expected) => {
+    const streamed: string[] = [];
+    const turn = await readChatStream(stream(chunks), text => { streamed.push(text); }, () => {});
+    expect(turn.stop).toBe(expected.stop);
+    expect(turn.completion ?? null).toBe(expected.completion);
+    expect(turn.content.flatMap(block => block.type === "tool_use" ? [`${block.id}:${block.name}`] : [])).toEqual(expected.tools);
+    expect(turn.content.flatMap(block => block.type === "text" ? [block.text] : []).join("")).toBe(expected.text);
+    expect(streamed.join("")).toBe(expected.text);
+  });
+
+  test("usage, cached input and parsed tool input come from the stream", async () => {
+    const turn = await readChatStream(stream([call(0, "call_a", "read", '{"path":"a.ts"}'), delta({}, "tool_calls"), usage]), () => {}, () => {});
+    expect(turn.usage).toEqual({ input: 120, output: 7, cachedInput: 100, reasoning: 3 });
+    expect(turn.inputTokens).toBe(120);
+    expect(turn.content).toEqual([{ type: "tool_use", id: "call_a", name: "read", input: { path: "a.ts" }, caller: { type: "direct" } }]);
+  });
+
+  test("history maps to Chat Completions messages with paired tool results; a bad image is an error, not a throw", () => {
+    const messages: MessageParam[] = [
+      { role: "user", content: "run pwd" },
+      { role: "assistant", content: [{ type: "thinking", thinking: "x", signature: "s" }, { type: "text", text: "sure" }, { type: "tool_use", id: "call_1", name: "bash", input: { command: "pwd" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "call_1", content: "failed", is_error: true }, { type: "text", text: "again" }] },
+    ];
+    expect(chatMessages({ system: "be brief", messages })).toEqual({ ok: true, data: [
+      { role: "system", content: "be brief" },
+      { role: "user", content: "run pwd" },
+      { role: "assistant", content: "sure", tool_calls: [{ type: "function", id: "call_1", function: { name: "bash", arguments: '{"command":"pwd"}' } }] },
+      { role: "tool", tool_call_id: "call_1", content: "Error: failed" },
+      { role: "user", content: "again" },
+    ] });
+    const broken = chatMessages({ messages: [{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "bm90IGFuIGltYWdl" } }] }] });
+    expect(broken.ok).toBe(false);
+  });
+
+  test("requests go to openrouter.ai over https with the key, streamed usage and tools; models keep tool-capable ids and cap output", async () => {
+    const seen: Request[] = [];
+    intercept(async request => {
+      seen.push(request);
+      if (request.url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: [
+        { id: "acme/coder", context_length: 100000, top_provider: { max_completion_tokens: 4096 }, supported_parameters: ["tools", "temperature"], pricing: {} },
+        { id: "acme/chat-only", context_length: 8000, supported_parameters: ["temperature"] },
+      ] });
+      return sse([delta({ content: "hi" }), call(0, "call_a", "bash", '{"command":"pwd"}'), delta({}, "tool_calls"), usage]);
+    });
+    const provider = openrouter("sk-or-test-key", { recovery, retry: null });
+    expect(provider.name).toBe("openrouter");
+    expect(provider.search).toBeUndefined();
+    expect(await provider.models()).toEqual(["acme/coder"]);
+    expect(contextWindow({}, "acme/coder")).toEqual({ limit: 100000, estimated: false });
+    const turn = await provider.complete({ model: "acme/coder", system: "sys", messages: [{ role: "user", content: "hi" }], maxTokens: 20000, onText() {},
+      tools: [{ name: "bash", description: "run", input_schema: { type: "object", properties: { command: { type: "string" } } } }] });
+    expect(turn.stop).toBe("tool_use");
+    expect(turn.usage?.input).toBe(120);
+    const sent = seen.at(-1);
+    if (sent === undefined) throw new Error("no request");
+    expect(sent.url).toBe("https://openrouter.ai/api/v1/chat/completions");
+    expect(sent.redirect).toBe("error");
+    expect(sent.headers.get("authorization")).toBe("Bearer sk-or-test-key");
+    const body = z.record(z.string(), z.unknown()).parse(await sent.json());
+    expect(body).toMatchObject({ model: "acme/coder", stream: true, stream_options: { include_usage: true }, max_tokens: 4096,
+      tools: [{ type: "function", function: { name: "bash", description: "run" } }] });
+    expect(JSON.stringify(body)).not.toContain("sk-or-test-key");
+  });
+});
+
+describe("OpenAI API keys", () => {
+  let mockFetch: ReturnType<typeof spyOn<typeof globalThis, "fetch">> | undefined;
+  afterEach(() => { mockFetch?.mockRestore(); mockFetch = undefined; clearCatalogLimits(); });
+
+  test("an API key uses the Responses API on api.openai.com without Codex identity or search, and lists chat models", async () => {
+    const seen: Request[] = [];
+    mockFetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
+      async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+        seen.push(request);
+        if (request.url === "https://api.openai.com/v1/models") return Response.json({ object: "list", data: [
+          { id: "gpt-4.1", created: 2 }, { id: "text-embedding-3-small", created: 3 }, { id: "gpt-5", created: 4 }, { id: "gpt-4o-realtime-preview", created: 5 }, { id: "whisper-1", created: 1 },
+        ] });
+        return codexSSE([{ type: "response.completed", response: { status: "completed", output: [{ type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "hello", annotations: [] }] }] } }]);
+      }, { preconnect: fetch.preconnect },
+    ));
+    const provider = openaiApiKey("sk-test-key", { recovery: { enabled: true, account: "openai:work" } });
+    expect(provider.search).toBeUndefined();
+    expect(await provider.models()).toEqual(["gpt-5", "gpt-4.1"]);
+    expect((await provider.complete({ model: "gpt-4.1", system: "sys", messages: [{ role: "user", content: "hi" }], tools: [], maxTokens: 100, onText() {} })).stop).toBe("end");
+    await provider.complete({ model: "gpt-5", messages: [{ role: "user", content: "hi" }], tools: [], maxTokens: 100, onText() {} });
+    const [plain, reasoning] = seen.filter(request => request.url.endsWith("/responses"));
+    if (plain === undefined || reasoning === undefined) throw new Error("missing responses requests");
+    expect(plain.url).toBe("https://api.openai.com/v1/responses");
+    expect(plain.headers.get("authorization")).toBe("Bearer sk-test-key");
+    expect(plain.headers.get("chatgpt-account-id")).toBeNull();
+    const body = z.record(z.string(), z.unknown()).parse(await plain.json());
+    expect(body.instructions).toBe("sys");
+    expect(body.reasoning).toBeUndefined();
+    expect(body.include).toBeUndefined();
+    const second = z.record(z.string(), z.unknown()).parse(await reasoning.json());
+    expect(second.instructions).toBeUndefined();
+    expect(second.include).toEqual(["reasoning.encrypted_content"]);
   });
 });

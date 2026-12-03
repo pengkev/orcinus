@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -7,14 +7,15 @@ import { readAntigravityProfiles, selectAntigravityProfile } from "../api/auth/a
 import { fail, loadConfig, ok, paths } from "../config";
 import { ensureBubble } from "../core/bubbles";
 import { ensureBuiltinSkills } from "../core/builtin-skills";
-import { command, COMMANDS, commandUsage } from "../core/commands";
+import { command, COMMANDS, commandUsage, type CommandContext } from "../core/commands";
 import { createConversation, markDeleting, readConversation } from "../core/conversations";
 import { pending } from "../core/inbox";
 import { withInstallation } from "../core/install/installation";
 import { availablePlugins, loadForCheck, registerBuiltins } from "../core/plugins";
 import { tempHome } from "../test/home";
 import { EXAMPLE } from "../test/plugins";
-import { runCommand } from "./commands";
+import { modelChoices } from "../core/settings";
+import { cliContext, runCommand } from "./commands";
 import { agentGuide, USAGE } from "./guide";
 import { main } from "./main";
 import { MCP_USAGE } from "./mcp";
@@ -389,5 +390,54 @@ describe("orca logout gemini", () => {
     expect(await readAntigravityProfiles()).toEqual({ profiles: ["personal"], selected: "personal" });
     expect(await loadConfig()).toEqual(config);
     expect(await readConversation(chat.id)).toEqual(chat);
+  });
+});
+
+describe("API-key accounts", () => {
+  const home = tempHome("cli-api-keys");
+
+  test("login openrouter checks and saves the key, selects it for the chat, /model lists OpenRouter models, effort is refused and logout removes it", async () => {
+    const run = (name: string) => {
+      const found = command(name)?.run ?? null;
+      if (found === null) throw new Error(`missing ${name} command`);
+      return found;
+    };
+    const chat = await createConversation(home.path(), "keys");
+    const mock = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
+      async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+        if (request.url === "https://openrouter.ai/api/v1/key") return request.headers.get("authorization") === "Bearer sk-or-good" ? Response.json({ data: {} }) : Response.json({}, { status: 401 });
+        if (request.url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: [
+          { id: "acme/coder", context_length: 100000, supported_parameters: ["tools"] },
+          { id: "acme/chat-only", supported_parameters: ["temperature"] },
+        ] });
+        return new Response("unexpected", { status: 500 });
+      }, { preconnect: fetch.preconnect },
+    ));
+    try {
+      const written: string[] = [];
+      const ctx = (key: string): CommandContext => ({ ...cliContext(chat.id, home.path(), text => { written.push(text); }), secret: async () => ok(key) });
+      expect(await run("login")(["openrouter", "work"], ctx("sk-or-bad"))).toEqual(fail("OpenRouter rejected this API key; nothing was saved."));
+      expect(existsSync(join(paths.runtime, "auth", "api-keys", "openrouter", "work.json"))).toBe(false);
+      const saved = await run("login")(["openrouter", "work"], ctx("sk-or-good"));
+      expect(saved.ok && saved.data).toContain("signed in to openrouter:work");
+      expect(saved.ok && saved.data).toContain("acme/coder");
+      expect(written.join("")).not.toContain("sk-or-good");
+      expect((await readConversation(chat.id))?.model).toBe("acme/coder");
+      expect((await loadConfig()).openrouterAccount).toBe("work");
+      expect((await loadConfig()).account).toBe("");
+      expect(await modelChoices("acme/coder")).toEqual(ok([{ value: "acme/coder", label: "acme/coder", detail: "openrouter", current: true }]));
+      expect(await run("accounts")(["openrouter:work"], ctx(""))).toEqual(ok("using openrouter:work from the next request"));
+      expect(await run("effort")(["high"], ctx(""))).toEqual(fail("OpenRouter accounts do not support reasoning effort. Use /model to choose a model."));
+      expect(await run("fast")(["on"], ctx(""))).toEqual(fail("OpenRouter accounts do not support fast mode. Use /model to choose a model."));
+    } finally { mock.mockRestore(); }
+    const messages: string[] = [];
+    const write = (s: string) => { messages.push(s); };
+    const logout = command("logout");
+    if (logout === null) throw new Error("missing logout command");
+    expect(await runCommand(logout, ["openrouter", "work", "--conversation", chat.id], write, write)).toBe(0);
+    expect(messages.at(-1)).toBe("removed API-key account openrouter:work\n");
+    expect(await runCommand(logout, ["openrouter", "work", "--conversation", chat.id], write, write)).toBe(1);
+    expect(messages.at(-1)).toContain("no API-key account openrouter:work");
   });
 });

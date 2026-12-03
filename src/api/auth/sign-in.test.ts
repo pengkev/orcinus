@@ -13,6 +13,7 @@ import { CLAUDE_BETAS } from "../anthropic";
 import { clearCatalogEfforts, modelCapabilities } from "../model/capabilities";
 import type { CompleteRequest, Provider } from "../provider";
 import { accounts } from "./accounts";
+import { apiKeyPath, forgetApiKey, readApiKey, saveApiKey } from "./api-keys";
 import { runAntigravity } from "./antigravity";
 import { loginAntigravityBrowser, logoutAntigravity } from "./antigravity-browser";
 import { checkAntigravityProfile, forgetAntigravityProfile, readAntigravityProfiles, selectAntigravityProfile } from "./antigravity-profiles";
@@ -28,10 +29,15 @@ describe("/login arguments", () => {
     [["anthropic", "personal"], { provider: "anthropic", profile: "personal", imported: false }],
     [["openai", "work", "--import"], { provider: "openai", profile: "work", imported: true }],
     [["anthropic", "work", "--import"], { provider: "anthropic", profile: "work", imported: true }],
+    [["openai", "work", "--key"], { provider: "openai", profile: "work", apiKey: true }],
+    [["anthropic", "work", "--key"], { provider: "anthropic", profile: "work", apiKey: true }],
+    [["openrouter", "work"], { provider: "openrouter", profile: "work", apiKey: true }],
+    [["openrouter", "work", "--key"], { provider: "openrouter", profile: "work", apiKey: true }],
   ];
   const refused = [[], ["google", "work"], ["openai"], ["anthropic"],
     ["gemini"], ["gemini", "work", "--import"], ["antigravity", "work"], ["claude", "work"], ["codex", "work"],
-    ["openai", "--import"], ["anthropic", "work", "--from-claude-code"], ["openai", "a", "b"], ["gemini", "../work"]];
+    ["openai", "--import"], ["anthropic", "work", "--from-claude-code"], ["openai", "a", "b"], ["gemini", "../work"],
+    ["openrouter"], ["openrouter", "work", "--import"], ["gemini", "work", "--key"], ["openai", "work", "--key", "sk-x"], ["openrouter", "../work"]];
 
   test.each(accepted)("parseLogin accepts a named account: %p", (args, data) => {
     expect(parseLogin(args)).toEqual({ ok: true, data });
@@ -597,6 +603,11 @@ describe("accounts and the provider they select", () => {
     rmSync(home, { recursive: true, force: true });
   });
 
+  async function writeKey(name: Parameters<typeof apiKeyPath>[0], profile: string, key: string) {
+    await mkdir(dirname(apiKeyPath(name, profile)), { recursive: true });
+    await writeFile(apiKeyPath(name, profile), JSON.stringify({ apiKey: key }), { mode: 0o600 });
+  }
+
   async function saveProfile(name: string, token = "subscription-access") {
     await saveClaudeTokens(name, { accessToken: token, refreshToken: "subscription-refresh", expiresAt: Date.now() + 3_600_000 });
   }
@@ -732,6 +743,59 @@ describe("accounts and the provider they select", () => {
     });
     expect(await (await provider("openai", { profile: "work" })).models()).toEqual(["gpt-test"]);
     expect(await refusal("openai", { profile: "missing" })).toContain("not signed in");
+  });
+
+  test("API keys are checked once, saved privately per provider and name, listed as API-key accounts and removable", async () => {
+    const checks: { url: string; headers: Headers; redirect: RequestInit["redirect"] }[] = [];
+    const fetcher = async (url: string, init: RequestInit): Promise<Response> => {
+      const headers = new Headers(init.headers);
+      checks.push({ url, headers, redirect: init.redirect });
+      const sent = headers.get("x-api-key") ?? headers.get("authorization") ?? "";
+      return sent.includes("good") ? Response.json({ data: [] }) : Response.json({ error: { message: "invalid key" } }, { status: 401 });
+    };
+    expect(await saveApiKey("openrouter", "work", "sk-or-bad", fetcher, null)).toEqual(fail("OpenRouter rejected this API key; nothing was saved."));
+    expect(existsSync(apiKeyPath("openrouter", "work"))).toBe(false);
+    expect(await saveApiKey("openai", "work", "two words", fetcher, null)).toEqual(fail("the OpenAI API key must be one line of printable characters; nothing was saved."));
+    expect(checks).toHaveLength(1);
+    expect(await saveApiKey("openrouter", "work", " sk-or-good ", fetcher, null)).toEqual(ok(null));
+    expect(await saveApiKey("openai", "work", "sk-good", fetcher, null)).toEqual(ok(null));
+    expect(await saveApiKey("anthropic", "work", "sk-ant-good", fetcher, null)).toEqual(ok(null));
+    expect(checks.map(check => check.url)).toEqual(["https://openrouter.ai/api/v1/key", "https://openrouter.ai/api/v1/key", "https://api.openai.com/v1/models", "https://api.anthropic.com/v1/models?limit=1"]);
+    expect(checks.every(check => check.redirect === "error")).toBe(true);
+    expect(checks.at(-1)?.headers.get("x-api-key")).toBe("sk-ant-good");
+    expect(statSync(apiKeyPath("openrouter", "work")).mode & 0o777).toBe(0o600);
+    expect(await readApiKey("openrouter", "work")).toBe("sk-or-good");
+    const listed = await accounts({ provider: "openrouter", profile: "work" });
+    expect(listed.map(account => [account.id, account.source, account.active])).toEqual([
+      ["anthropic:work", "anthropic (API key)", false], ["openai:work", "openai (API key)", false], ["openrouter:work", "openrouter (API key)", true]]);
+    expect(await forgetApiKey("openai", "work")).toEqual(ok("removed API-key account openai:work"));
+    expect(await forgetApiKey("openai", "work")).toEqual(fail("no API-key account openai:work"));
+    expect((await accounts()).map(account => account.id)).toEqual(["anthropic:work", "openrouter:work"]);
+  });
+
+  test("an Anthropic API key uses the native Messages client with x-api-key and no subscription headers", async () => {
+    await writeKey("anthropic", "work", "sk-ant-test");
+    process.env.ANTHROPIC_AUTH_TOKEN = "wrong-platform-token";
+    let request: Request | undefined;
+    interceptFetch(async (incoming) => { request = incoming; return streamResponse(); });
+    const keyed = await provider("anthropic", { profile: "work" });
+    expect(keyed.account).toBe("anthropic:work");
+    expect(keyed.search).toBeDefined();
+    expect((await keyed.complete(turn())).stop).toBe("tool_use");
+    expect(required(request).url).toBe("https://api.anthropic.com/v1/messages");
+    expect(required(request).headers.get("x-api-key")).toBe("sk-ant-test");
+    expect(required(request).headers.get("authorization")).toBeNull();
+    expect(required(request).headers.get("anthropic-beta")).toBeNull();
+  });
+
+  test("an environment OpenRouter key cannot authenticate; only a saved account can", async () => {
+    process.env.OPENROUTER_API_KEY = "sk-or-env";
+    try {
+      expect(await refusal("openrouter", { profile: "work" })).toBe("openrouter profile 'work' is not signed in; run /login openrouter work.");
+      expect(await accounts()).toEqual([]);
+      await writeKey("openrouter", "work", "sk-or-saved");
+      expect((await provider("openrouter", { profile: "work" })).name).toBe("openrouter");
+    } finally { delete process.env.OPENROUTER_API_KEY; }
   });
 
   test("custom Anthropic Authorization headers cannot select a different authentication flow", async () => {
